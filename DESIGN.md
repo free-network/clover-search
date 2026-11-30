@@ -192,7 +192,10 @@ the crawler never fetches github.com pages. Each site gets a *source* repo,
 stored as `sources(contract_id, repo_url, method, confidence)`, found by:
 1. **known apps**: a `[[source]]` table in `seeds.toml` (confidence high);
 2. **GitHub code search** for the contract id (needs `GITHUB_TOKEN`,
-   rate-limited, cached; confidence high when the id appears in the repo);
+   rate-limited, cached). A repo found for more than 20 searched contract
+   ids is a directory (an app list, a client bundling many ids) and ignored
+   for all of them. Of the rest, a single repo is high; of several, those the
+   site links to are high and the others low (user decision, 2026-11-30);
 3. **Atlas entries** that carry a source URL (medium);
 4. **links on the site**: `package.json` `repository`, footer and about-page
    links (low, high when exactly one repo is linked).
@@ -218,11 +221,23 @@ How it is implemented:
   with `Retry-After`, or with `X-RateLimit-Remaining: 0`, waits and retries
   (up to 3 times); a used-up quota after a success waits for
   `X-RateLimit-Reset`. The parsed first page (`total_count`, distinct repos) is
-  cached in `code_search`. Every repo hit is a source with confidence high.
+  cached in `code_search`. The `code-search` sources are derived from that
+  cache, never stored on their own: per contract, repos that appear in the
+  cached hits of more than `DIRECTORY_THRESHOLD` (20) distinct contracts are
+  dropped (`directory ignored`); one repo left is high (`code-search
+  unique`); of several, a repo in the site's `code_links` (which include
+  `package.json` `repository`) is high (`code-search linked-by-site`) and the
+  others low (`code-search ambiguous`). All of them are re-derived at the
+  start of every crawl, before the first search of `sources search` and
+  after each search; one contract's are re-derived when its site is
+  extracted, with the new code links. No re-query is needed.
   The token is `GITHUB_TOKEN`, read from the environment or a gitignored
   `.env` at the working directory (loaded with `dotenvy`; real environment
   variables win); it is never logged.
-* `clover-search sources list [id]` prints the sources, best first (`*`).
+* `clover-search sources list [id]` prints the sources, best first (`*`),
+  with the reason of each code-search source, then the hits ignored as
+  directories. A code-search row that no longer matches the cache (before the
+  next crawl or `sources search`) is marked `stale`.
 
 **Apps without source (e.g. Freefold `BQSfdAxj…`).** Many apps ship their
 contract wasm inside their site archive (Freefold has `community_shard.wasm`,
@@ -541,6 +556,16 @@ Smaller choices made during implementation and accepted in bulk
 * Code links are lowercased in full and cut to `owner/repo` (GitLab subgroups
   become `group/sub`). Subdomains such as `gist.github.com` are skipped, and a
   fixed list of non-repo paths is excluded.
+* A code link must be followed by text (end of input, printable ASCII,
+  whitespace, NUL or a valid UTF-8 char). In a wasm data section string
+  literals sit back to back, so a URL runs into the next literals and ends
+  only at binary data; such a link is dropped. (Freebird's UI wasm gave
+  `skandragon/freenet-freebird_blanknoopener` from the literals
+  `…/freenet-freebird`, `_blank`, `noopener`.) A URL followed by text in wasm
+  still counts, and may still have absorbed a following literal.
+* GitHub links must be names GitHub allows: owner 1–39 letters, digits and
+  hyphens, not starting with a hyphen; repo 1–100 letters, digits, `.`, `-`,
+  `_`. Other hosts are not checked beyond the scanner's character set.
 * The `repository` field of the root `package.json` is read, including npm
   shorthands.
 
@@ -552,6 +577,17 @@ Smaller choices made during implementation and accepted in bulk
 * Targets are checked with FreeNames' loose `is_id`. Signatures are not
   verified; we only use the names as labels.
 * Two records pointing at the same target give that target both aliases.
+
+**Sources**
+* The directory threshold counts every contract whose cached first page of
+  hits names the repo, the contract itself included; at 21 the repo is a
+  directory. Only the first page (GitHub's default, 30 hits) is cached, so a repo past
+  it isn't counted.
+* "Linked by the site" compares normalized repo URLs with the site's
+  `code_links` (any host); several linked repos are all high.
+* The reason is not stored: `sources list` derives it from the cache, so the
+  `sources` table and the builder are unchanged.
+* Directory hits are not sources at all (not even low).
 
 **Crawler**
 * Contract statuses: `pending | candidate | ok | failed | dropped`. A

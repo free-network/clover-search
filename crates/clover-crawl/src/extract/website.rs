@@ -410,6 +410,20 @@ mod tests {
         );
     }
 
+    /// Needs a local node that can fetch Freebird's site. Its only GitHub URL is in its UI
+    /// wasm, run together with the next string literals (see `links::tests::
+    /// code_link_in_wasm_data_is_dropped`); it used to come out as
+    /// `skandragon/freenet-freebird_blanknoopener`.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn live_freebird_code_links() {
+        const FREEBIRD: &str = "8nXH9SDHE28yPVbudRJDnf3mJi1AFZeV9EYGsqeya1Nv";
+        let node = crate::node::Node::new(crate::node::DEFAULT_URL, 1, std::time::Duration::from_secs(120));
+        let site = node.get(FREEBIRD, false).await.unwrap().expect("Freebird site not found");
+        let out = extract(FREEBIRD, &site.state).unwrap();
+        assert!(out.code_links.is_empty(), "{:?}", out.code_links);
+    }
+
     /// Needs a local node that can fetch Freefold's site. Checks that the BLAKE3 of the
     /// shipped wasm equals the code hashes Freefold's JS uses, and that the node reports
     /// the same code hash for a live contract derived from one of them.

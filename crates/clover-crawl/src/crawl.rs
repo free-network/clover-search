@@ -357,6 +357,12 @@ impl<'a> Crawler<'a> {
         if n > 0 {
             info!(contracts = n, "known sources changed; re-indexed");
         }
+        // Cached code searches are re-derived (directories, confidence) at every run start.
+        let n = sources::refresh_code_search(self.store, self.index, &self.writer)?;
+        self.writer.commit()?;
+        if n > 0 {
+            info!(contracts = n, "code-search sources re-derived; re-indexed");
+        }
 
         for pointer in [river::ROOM_POINTER_ID, atlas::INDEX_POINTER_ID] {
             self.store.add_pointer(pointer)?;
@@ -893,6 +899,9 @@ impl<'a> Crawler<'a> {
             Vec::new()
         };
         store.replace_sources(Method::SiteLinks, Some(a.id), &site_links)?;
+        // Code-search confidence depends on which repos the site links to.
+        let code_search = sources::code_search_sources_of(store, a.id, &extracted.code_links)?;
+        store.replace_sources(Method::CodeSearch, Some(a.id), &code_search)?;
         let source = store.best_source(a.id)?;
         let source_changed = source != source_before;
         let source_terms = sources::source_terms(source.as_ref());

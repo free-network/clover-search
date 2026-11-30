@@ -107,6 +107,205 @@ pub fn replace_and_reindex(
     reindex_changed(store, index, writer, &before)
 }
 
+// ---- Code-search confidence ----
+
+/// A repo in the cached code-search hits of more than this many distinct contracts is a
+/// directory (an app list, a client bundling many ids), not anyone's source; it is ignored
+/// as a source for all of them. Applied when sources are derived, so it takes effect as
+/// searches accumulate.
+pub const DIRECTORY_THRESHOLD: usize = 20;
+
+/// Why a code-search hit got its confidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum HitReason {
+    /// The only repo left after removing directories: high.
+    Unique,
+    /// One of several, and the site links to it (its `code_links`): high.
+    LinkedBySite,
+    /// One of several, not linked by the site: low.
+    Ambiguous,
+    /// A directory: not a source.
+    DirectoryIgnored,
+}
+
+impl HitReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HitReason::Unique => "code-search unique",
+            HitReason::LinkedBySite => "code-search linked-by-site",
+            HitReason::Ambiguous => "code-search ambiguous",
+            HitReason::DirectoryIgnored => "directory ignored",
+        }
+    }
+
+    /// `None` for a directory, which is not a source.
+    pub fn confidence(self) -> Option<Confidence> {
+        match self {
+            HitReason::Unique | HitReason::LinkedBySite => Some(Confidence::High),
+            HitReason::Ambiguous => Some(Confidence::Low),
+            HitReason::DirectoryIgnored => None,
+        }
+    }
+}
+
+/// One repo in one contract's cached code-search result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodeSearchHit {
+    pub contract_id: String,
+    pub repo_url: String,
+    pub reason: HitReason,
+}
+
+/// Classify cached code-search hits (`contract id → repos`). `code_links` gives a
+/// contract's code links (normalized repo URLs).
+pub fn classify_hits(
+    results: &BTreeMap<String, BTreeSet<String>>,
+    mut code_links: impl FnMut(&str) -> Result<BTreeSet<String>>,
+) -> Result<Vec<CodeSearchHit>> {
+    let mut contracts_per_repo: BTreeMap<&str, usize> = BTreeMap::new();
+    for repos in results.values() {
+        for repo in repos {
+            *contracts_per_repo.entry(repo).or_default() += 1;
+        }
+    }
+    let is_directory = |repo: &str| contracts_per_repo[repo] > DIRECTORY_THRESHOLD;
+    let mut hits = Vec::new();
+    for (contract, repos) in results {
+        let hit = |repo: &String, reason| CodeSearchHit {
+            contract_id: contract.clone(),
+            repo_url: repo.clone(),
+            reason,
+        };
+        let (dirs, kept): (Vec<&String>, Vec<&String>) =
+            repos.iter().partition(|r| is_directory(r));
+        hits.extend(
+            dirs.into_iter()
+                .map(|r| hit(r, HitReason::DirectoryIgnored)),
+        );
+        match kept.as_slice() {
+            [] => {}
+            [only] => hits.push(hit(only, HitReason::Unique)),
+            several => {
+                let links = code_links(contract)?;
+                hits.extend(several.iter().map(|r| {
+                    let reason = if links.contains(*r) {
+                        HitReason::LinkedBySite
+                    } else {
+                        HitReason::Ambiguous
+                    };
+                    hit(r, reason)
+                }));
+            }
+        }
+    }
+    Ok(hits)
+}
+
+/// Classify every cached code search. `fresh_links` overrides the stored code links of
+/// one contract (the ones of an extraction not yet recorded).
+pub fn code_search_hits(
+    store: &Store,
+    fresh_links: Option<(&str, &[String])>,
+) -> Result<Vec<CodeSearchHit>> {
+    let mut results = BTreeMap::new();
+    for (contract, json) in store.code_search_results()? {
+        let r: SearchResult = serde_json::from_str(&json)
+            .with_context(|| format!("cached code search of {contract} does not parse"))?;
+        results.insert(contract, r.repos.into_iter().collect());
+    }
+    classify_hits(&results, |contract| match fresh_links {
+        Some((c, links)) if c == contract => Ok(links.iter().cloned().collect()),
+        _ => Ok(store.code_links_of(contract)?.into_iter().collect()),
+    })
+}
+
+/// The `code-search` sources of these hits (directories are left out).
+pub fn hit_sources<'a>(hits: impl IntoIterator<Item = &'a CodeSearchHit>) -> Vec<Source> {
+    hits.into_iter()
+        .filter_map(|h| {
+            Some(Source {
+                contract_id: h.contract_id.clone(),
+                repo_url: h.repo_url.clone(),
+                method: Method::CodeSearch,
+                confidence: h.reason.confidence()?,
+            })
+        })
+        .collect()
+}
+
+/// The `code-search` sources of one contract whose code links are now `code_links`.
+pub fn code_search_sources_of(
+    store: &Store,
+    contract_id: &str,
+    code_links: &[String],
+) -> Result<Vec<Source>> {
+    let hits = code_search_hits(store, Some((contract_id, code_links)))?;
+    Ok(hit_sources(
+        hits.iter().filter(|h| h.contract_id == contract_id),
+    ))
+}
+
+/// Re-derive every `code-search` source from the cached searches and re-index the
+/// contracts whose best source changed. Returns how many. The caller commits the writer.
+pub fn refresh_code_search(
+    store: &mut Store,
+    index: &TextIndex,
+    writer: &IndexWriter,
+) -> Result<usize> {
+    let rows = hit_sources(&code_search_hits(store, None)?);
+    replace_and_reindex(store, index, writer, Method::CodeSearch, None, &rows)
+}
+
+/// `clover-search sources list`: the sources of one contract (or all), best first (`*`),
+/// each code-search source with its reason, then the hits ignored as directories.
+pub fn list_lines(store: &Store, contract_id: Option<&str>) -> Result<Vec<String>> {
+    let hits = code_search_hits(store, None)?;
+    let reasons: BTreeMap<(&str, &str), HitReason> = hits
+        .iter()
+        .map(|h| ((h.contract_id.as_str(), h.repo_url.as_str()), h.reason))
+        .collect();
+    let mut by_contract: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for s in store.sources(contract_id)? {
+        let lines = by_contract.entry(s.contract_id.clone()).or_default();
+        let reason = match s.method {
+            Method::CodeSearch => match reasons.get(&(s.contract_id.as_str(), s.repo_url.as_str()))
+            {
+                Some(r) if r.confidence() == Some(s.confidence) => r.as_str(),
+                _ => "stale: re-derived at the next crawl or sources search",
+            },
+            _ => "",
+        };
+        lines.push(format!(
+            "{} {}  {:<11} {:<6} {}  {reason}",
+            if lines.is_empty() { '*' } else { ' ' },
+            s.contract_id,
+            s.method.as_str(),
+            s.confidence.as_str(),
+            s.repo_url,
+        ));
+    }
+    for h in hits.iter().filter(|h| {
+        h.reason == HitReason::DirectoryIgnored && contract_id.is_none_or(|c| c == h.contract_id)
+    }) {
+        by_contract
+            .entry(h.contract_id.clone())
+            .or_default()
+            .push(format!(
+                "  {}  {:<11} {:<6} {}  {}",
+                h.contract_id,
+                Method::CodeSearch.as_str(),
+                "-",
+                h.repo_url,
+                h.reason.as_str(),
+            ));
+    }
+    Ok(by_contract
+        .into_values()
+        .flatten()
+        .map(|l| l.trim_end().to_owned())
+        .collect())
+}
+
 // ---- GitHub code search ----
 
 /// Re-search a contract only after this long.
@@ -310,9 +509,9 @@ fn unix_now() -> i64 {
 }
 
 /// Search GitHub for the ids of up to `limit` website contracts not searched in the last
-/// 30 days. Each hit's repo becomes a `code-search` source, confidence high; results are
-/// cached in `code_search`, and the docs of contracts whose best source changed are
-/// re-indexed.
+/// 30 days. Results are cached in `code_search`; the `code-search` sources of every
+/// contract are re-derived from the cache (see [`classify_hits`]) before the first search
+/// and after each, and the docs of contracts whose best source changed are re-indexed.
 pub async fn search<A: SearchApi>(
     store: &mut Store,
     index: &TextIndex,
@@ -321,6 +520,11 @@ pub async fn search<A: SearchApi>(
 ) -> Result<SearchStats> {
     let ids = store.code_search_due(unix_now() - SEARCH_TTL_SECS, limit)?;
     let mut writer = index.writer()?;
+    // Cached results are re-derived even when nothing is due.
+    let n = refresh_code_search(store, index, &writer)?;
+    if n > 0 {
+        info!(contracts = n, "code-search sources re-derived; re-indexed");
+    }
     let mut stats = SearchStats::default();
     let mut last: Option<tokio::time::Instant> = None;
     for id in ids {
@@ -349,19 +553,10 @@ pub async fn search<A: SearchApi>(
         };
         let result = parse_search(&reply.body).with_context(|| format!("code search for {id}"))?;
         store.record_code_search(&id, unix_now(), &serde_json::to_string(&result)?)?;
-        let rows: Vec<Source> = result
-            .repos
-            .iter()
-            .map(|repo| Source {
-                contract_id: id.clone(),
-                repo_url: repo.clone(),
-                method: Method::CodeSearch,
-                confidence: Confidence::High,
-            })
-            .collect();
-        replace_and_reindex(store, index, &writer, Method::CodeSearch, Some(&id), &rows)?;
+        // A new result can make a repo a directory for every contract: re-derive them all.
+        refresh_code_search(store, index, &writer)?;
         stats.searched += 1;
-        stats.found += !rows.is_empty() as usize;
+        stats.found += !result.repos.is_empty() as usize;
         stats.remaining = reply.remaining;
         info!(%id, hits = result.total_count, repos = ?result.repos, remaining = ?reply.remaining, "code search");
         if let Some(wait) = wait_after(&reply, unix_now()) {
@@ -639,10 +834,11 @@ mod tests {
         assert_eq!(*api.asked.borrow(), [site, site]);
         let sources = store.sources(Some(site)).unwrap();
         assert_eq!(sources.len(), 2);
+        // Two repos and the site links to neither: both ambiguous.
         assert!(
             sources
                 .iter()
-                .all(|s| s.method == Method::CodeSearch && s.confidence == Confidence::High)
+                .all(|s| s.method == Method::CodeSearch && s.confidence == Confidence::Low)
         );
         let (_, json) = store.code_search_result(site).unwrap().unwrap();
         assert_eq!(
@@ -658,6 +854,202 @@ mod tests {
         // Cached for 30 days: nothing to search now.
         let stats = search(&mut store, &index, &api, 5).await.unwrap();
         assert_eq!(stats.searched, 0);
+    }
+
+    const MAIL: &str = "122f6AR7PyF8d8mhczuNQM4xrLtBf5t8g2iB7PEVT7KC";
+    const MAIL_REPO: &str = "https://github.com/freenet/mail";
+    const ANDROID: &str = "https://github.com/blue-terminal/freenet-android";
+    const CORE: &str = "https://github.com/freenet/freenet-core";
+
+    /// Trimmed from the real `GET /search/code?q=122f6AR7…` (Freenet Mail's site): its own
+    /// repo, a client that bundles many app ids, and the node's home page.
+    const MAIL_FIXTURE: &str = r#"{
+      "total_count": 5,
+      "incomplete_results": false,
+      "items": [
+        {"name": "home.html", "path": "crates/core/src/server/home_page/assets/home.html",
+         "repository": {"full_name": "freenet/freenet-core", "html_url": "https://github.com/freenet/freenet-core"}},
+        {"name": "container-id.txt", "path": "published-contract/container-id.txt",
+         "repository": {"full_name": "freenet/mail", "html_url": "https://github.com/freenet/mail"}},
+        {"name": "README.md", "path": "README.md",
+         "repository": {"full_name": "freenet/mail", "html_url": "https://github.com/freenet/mail"}},
+        {"name": "fn-api.js", "path": "app/src/main/assets/fn-api.js",
+         "repository": {"full_name": "blue-terminal/freenet-android", "html_url": "https://github.com/blue-terminal/freenet-android"}}
+      ]
+    }"#;
+
+    /// Contract id number `n` (not Mail's).
+    fn other(n: u8) -> String {
+        freenet_stdlib::prelude::ContractInstanceId::new([n; 32]).encode()
+    }
+
+    /// Mail's cached result plus `others` contracts whose hits are the two directories.
+    fn mail_results(others: u8) -> BTreeMap<String, BTreeSet<String>> {
+        let mut r = BTreeMap::new();
+        r.insert(
+            MAIL.to_owned(),
+            parse_search(MAIL_FIXTURE)
+                .unwrap()
+                .repos
+                .into_iter()
+                .collect(),
+        );
+        for n in 0..others {
+            r.insert(other(n), [ANDROID, CORE].map(String::from).into());
+        }
+        r
+    }
+
+    fn mail_hits(
+        results: &BTreeMap<String, BTreeSet<String>>,
+        links: &[&str],
+    ) -> Vec<(String, HitReason)> {
+        let links: BTreeSet<String> = links.iter().map(|l| l.to_string()).collect();
+        classify_hits(results, |c| {
+            Ok(if c == MAIL {
+                links.clone()
+            } else {
+                BTreeSet::new()
+            })
+        })
+        .unwrap()
+        .into_iter()
+        .filter(|h| h.contract_id == MAIL)
+        .map(|h| (h.repo_url, h.reason))
+        .collect()
+    }
+
+    #[test]
+    fn code_search_confidence() {
+        use HitReason::*;
+        let hits = |r: &[(&str, HitReason)]| {
+            r.iter()
+                .map(|(u, h)| (u.to_string(), *h))
+                .collect::<Vec<_>>()
+        };
+        // 20 contracts (Mail and 19 others) mention the clients: not yet directories.
+        let few = mail_results(19);
+        assert_eq!(
+            mail_hits(&few, &[MAIL_REPO]),
+            hits(&[
+                (ANDROID, Ambiguous),
+                (CORE, Ambiguous),
+                (MAIL_REPO, LinkedBySite)
+            ])
+        );
+        assert_eq!(
+            mail_hits(&few, &[]),
+            hits(&[
+                (ANDROID, Ambiguous),
+                (CORE, Ambiguous),
+                (MAIL_REPO, Ambiguous)
+            ])
+        );
+        // 21: both are directories, and Mail's own repo is left alone.
+        let many = mail_results(20);
+        assert_eq!(
+            mail_hits(&many, &[]),
+            hits(&[
+                (ANDROID, DirectoryIgnored),
+                (CORE, DirectoryIgnored),
+                (MAIL_REPO, Unique)
+            ])
+        );
+        // The others have only directory hits: no sources.
+        let all = classify_hits(&many, |_| Ok(BTreeSet::new())).unwrap();
+        assert!(hit_sources(&all).iter().all(|s| s.contract_id == MAIL));
+        assert_eq!(
+            hit_sources(&all),
+            [src(MAIL, MAIL_REPO, Method::CodeSearch, Confidence::High)]
+        );
+    }
+
+    /// Cached results are re-derived without a new search as more searches arrive, and
+    /// with the site's recorded code links.
+    #[test]
+    fn rederives_cached_results() {
+        use crate::store::FetchOutcome;
+        let mut store = Store::open_in_memory().unwrap();
+        let index = TextIndex::open_in_ram().unwrap();
+        let fetch = |store: &mut Store, id: &str, code_links: &[String]| {
+            store.add_seed(id).unwrap();
+            store
+                .record_fetch(&FetchOutcome {
+                    id,
+                    code_hash: "C",
+                    kind: "website",
+                    state_hash: "S",
+                    now: 0,
+                    next_fetch: 0,
+                    docs: &[],
+                    discovered: &[],
+                    title: None,
+                    aliases: &[],
+                    code_links,
+                    app_code: &[],
+                })
+                .unwrap();
+        };
+        let cache = |store: &Store, id: &str, json: &str| {
+            let r = serde_json::to_string(&parse_search(json).unwrap()).unwrap();
+            store.record_code_search(id, 0, &r).unwrap();
+        };
+        let refresh = |store: &mut Store| {
+            let w = index.writer().unwrap();
+            refresh_code_search(store, &index, &w).unwrap();
+        };
+        fetch(&mut store, MAIL, &[MAIL_REPO.into()]);
+        cache(&store, MAIL, MAIL_FIXTURE);
+        // As stored by the old code: every hit high.
+        store
+            .replace_sources(
+                Method::CodeSearch,
+                None,
+                &[ANDROID, CORE, MAIL_REPO]
+                    .map(|r| src(MAIL, r, Method::CodeSearch, Confidence::High)),
+            )
+            .unwrap();
+        assert!(list_lines(&store, Some(MAIL)).unwrap()[0].contains("stale"));
+        refresh(&mut store);
+        let best = store.best_source(MAIL).unwrap().unwrap();
+        assert_eq!(
+            (best.repo_url.as_str(), best.confidence),
+            (MAIL_REPO, Confidence::High)
+        );
+        let lines = list_lines(&store, Some(MAIL)).unwrap();
+        assert!(
+            lines[0].starts_with('*')
+                && lines[0]
+                    .ends_with("https://github.com/freenet/mail  code-search linked-by-site"),
+            "{lines:?}"
+        );
+        assert!(lines[1].ends_with("code-search ambiguous"), "{lines:?}");
+
+        // A site that links nowhere, whose search found only the two clients.
+        let clients = r#"{"total_count": 2, "incomplete_results": false, "items": [
+            {"repository": {"html_url": "https://github.com/freenet/freenet-core"}},
+            {"repository": {"html_url": "https://github.com/blue-terminal/freenet-android"}}]}"#;
+        for n in 0..DIRECTORY_THRESHOLD as u8 {
+            cache(&store, &other(n), clients);
+        }
+        refresh(&mut store);
+        // Mail's site no longer needs to link its repo: it's the only one left.
+        fetch(&mut store, MAIL, &[]);
+        refresh(&mut store);
+        let sources = store.sources(Some(MAIL)).unwrap();
+        assert_eq!(
+            sources,
+            [src(MAIL, MAIL_REPO, Method::CodeSearch, Confidence::High)]
+        );
+        assert!(store.sources(Some(&other(0))).unwrap().is_empty());
+        let lines = list_lines(&store, Some(MAIL)).unwrap();
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines[0].ends_with("code-search unique"), "{lines:?}");
+        assert!(
+            lines[1..].iter().all(|l| l.ends_with("directory ignored")),
+            "{lines:?}"
+        );
+        assert_eq!(code_search_sources_of(&store, MAIL, &[]).unwrap(), sources);
     }
 
     #[test]

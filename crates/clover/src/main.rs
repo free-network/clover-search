@@ -138,7 +138,8 @@ enum SourcesCommand {
         #[arg(long, default_value_t = 10)]
         limit: usize,
     },
-    /// Print source repos, best first per contract (marked `*`).
+    /// Print source repos, best first per contract (marked `*`), with the reason for each
+    /// code-search source and the code-search hits ignored as directories.
     List { id_or_link: Option<String> },
 }
 
@@ -158,18 +159,8 @@ async fn sources_command(cli: &Cli, command: &SourcesCommand) -> Result<()> {
         }
         SourcesCommand::List { id_or_link } => {
             let id = id_or_link.as_deref().map(seeds::parse_id).transpose()?;
-            let mut last = None;
-            for s in open_store(cli)?.sources(id.as_deref())? {
-                let best = last.as_ref() != Some(&s.contract_id);
-                println!(
-                    "{} {}  {:<11} {:<6} {}",
-                    if best { '*' } else { ' ' },
-                    s.contract_id,
-                    s.method.as_str(),
-                    s.confidence.as_str(),
-                    s.repo_url
-                );
-                last = Some(s.contract_id);
+            for line in clover_crawl::sources::list_lines(&open_store(cli)?, id.as_deref())? {
+                println!("{line}");
             }
         }
     }
