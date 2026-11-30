@@ -1,17 +1,20 @@
 //! Ranking (DESIGN §4) and the query-side merge (DESIGN §6).
 //!
-//! Postings carry pure BM25. The query runs in the network round trips the UI
-//! makes: [`term_shards`] → [`candidates`] (top-n by BM25) → [`factor_shards`] →
-//! [`rerank`] (`bm25 · (1 + α·pagerank) · freshness(kind, ts)`) → [`doc_shards`].
+//! Postings carry weighted term frequencies and a doc-local proxy, not scores: BM25 is
+//! computed here, from the term's `df`, the manifest's `n_docs` and `avgdl`, and each
+//! doc's length from its factor shard. The query runs in the network round trips the
+//! UI makes: [`term_shards`] → [`candidates`] (top-n by the proxy, weighted by idf) →
+//! [`factor_shards`] → [`rerank`] (exact `bm25 · (1 + α·pagerank) · freshness(kind,
+//! ts)`) → [`doc_shards`].
 
 use std::collections::HashMap;
 
 use crate::format::{
-    DocKind, FactorShard, Manifest, TermShard, Weights, dequantize_pagerank, dequantize_score,
-    doc_shard_of, factor_shard_of, term_shard_of,
+    BM25_K1, DocKind, FactorShard, Manifest, TermShard, Weights, bm25_tf, dequantize_pagerank,
+    dequantize_proxy, doc_shard_of, factor_shard_of, idf, term_shard_of,
 };
 
-/// Default number of BM25 candidates handed to [`rerank`] (DESIGN §6).
+/// Default number of candidates handed to [`rerank`] (DESIGN §6).
 pub const N_CANDIDATES: usize = 200;
 
 /// Freshness factor: peeps decay with half-life `w.peep_half_life_ms` from `now_ms`;
@@ -36,11 +39,23 @@ pub fn term_shards(manifest: &Manifest, terms: &[String]) -> Vec<u32> {
     )
 }
 
-/// BM25 candidates from [`candidates`].
+/// One doc matching the query, before its length is known.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Candidate {
+    pub doc: u32,
+    /// `Σ idf · (k1+1) · proxy` over the query terms: BM25 with the fixed reference
+    /// length in place of the doc's own length and the corpus average.
+    pub approx: f32,
+    /// `(idf, weighted tf)` of every query term the doc's postings hold, for the exact
+    /// BM25 in [`rerank`].
+    pub matches: Vec<(f32, u16)>,
+}
+
+/// Candidates from [`candidates`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct Candidates {
-    /// `(doc_id, bm25)`, best first; ties broken by ascending doc id.
-    pub hits: Vec<(u32, f32)>,
+    /// Best [`Candidate::approx`] first; ties broken by ascending doc id.
+    pub hits: Vec<Candidate>,
     /// A term shard used carries a different generation than the manifest lists for
     /// it, or a requested term shard was missing.
     pub stale: bool,
@@ -57,8 +72,10 @@ pub struct Hits {
     pub stale: bool,
 }
 
-/// Top-`n` docs by summed BM25 for `terms` (from [`crate::tokenize_query`]), given
-/// the fetched term shards keyed by shard id. Repeated terms count once.
+/// Top-`n` docs by summed idf-weighted proxy for `terms` (from
+/// [`crate::tokenize_query`]), given the fetched term shards keyed by shard id.
+/// Repeated terms count once. Each term's idf comes from its `df` and the manifest's
+/// `n_docs`.
 ///
 /// A term whose shard is missing from `shards` contributes nothing and marks the
 /// result stale, like a missing factor shard in [`rerank`]. This is for library
@@ -75,7 +92,7 @@ pub fn candidates(
     unique.sort_unstable();
     unique.dedup();
 
-    let mut scores: HashMap<u32, f32> = HashMap::new();
+    let mut acc: HashMap<u32, Candidate> = HashMap::new();
     let mut stale = false;
     for term in unique {
         let i = term_shard_of(term, manifest.n_term_shards);
@@ -84,20 +101,25 @@ pub fn candidates(
             continue;
         };
         stale |= !manifest.term_current(i, shard.generation);
-        for &(doc, q) in shard
-            .terms
-            .get(term)
-            .map(|p| p.as_slice())
-            .unwrap_or_default()
-        {
-            *scores.entry(doc).or_default() += dequantize_score(q, manifest.score_max);
+        let Some(entry) = shard.terms.get(term) else {
+            continue;
+        };
+        let idf = idf(manifest.n_docs, entry.df);
+        for p in entry.postings.as_slice() {
+            let c = acc.entry(p.doc).or_insert_with(|| Candidate {
+                doc: p.doc,
+                approx: 0.0,
+                matches: Vec::new(),
+            });
+            c.approx += idf * (BM25_K1 + 1.0) * dequantize_proxy(p.proxy);
+            c.matches.push((idf, p.tf));
         }
     }
 
-    Candidates {
-        hits: top(scores.into_iter().collect(), n),
-        stale,
-    }
+    let mut hits: Vec<Candidate> = acc.into_values().collect();
+    hits.sort_unstable_by(|a, b| b.approx.total_cmp(&a.approx).then(a.doc.cmp(&b.doc)));
+    hits.truncate(n);
+    Candidates { hits, stale }
 }
 
 /// Distinct factor-shard ids covering the candidates.
@@ -106,12 +128,13 @@ pub fn factor_shards(manifest: &Manifest, candidates: &Candidates) -> Vec<u32> {
         candidates
             .hits
             .iter()
-            .map(|&(doc, _)| factor_shard_of(doc, manifest.n_factor_shards)),
+            .map(|c| factor_shard_of(c.doc, manifest.n_factor_shards)),
     )
 }
 
-/// Apply PageRank and freshness to the candidates and keep the top `k`.
-/// A candidate whose factor shard or entry is missing keeps its BM25 score
+/// Score the candidates with exact BM25 (their lengths from the factor shards, the
+/// manifest's `avgdl`), PageRank and freshness, and keep the top `k`.
+/// A candidate whose factor shard or entry is missing keeps its approximate score
 /// (pagerank 0, no decay) and marks the result stale; so does a factor shard whose
 /// generation differs from the manifest's entry for it.
 pub fn rerank(
@@ -126,21 +149,26 @@ pub fn rerank(
     let scored = candidates
         .hits
         .into_iter()
-        .map(|(doc, bm25)| {
-            let k = factor_shard_of(doc, manifest.n_factor_shards);
+        .map(|c| {
+            let k = factor_shard_of(c.doc, manifest.n_factor_shards);
             let shard = shards.get(&k);
             if let Some(shard) = shard {
                 stale |= !manifest.factor_current(k, shard.generation);
             }
-            match shard.and_then(|s| s.docs.get(&doc)) {
+            match shard.and_then(|s| s.docs.get(&c.doc)) {
                 Some(f) => {
+                    let bm25: f32 = c
+                        .matches
+                        .iter()
+                        .map(|&(idf, tf)| idf * bm25_tf(f32::from(tf), f.dl as f32, manifest.avgdl))
+                        .sum();
                     let pr = dequantize_pagerank(f.pagerank);
                     let score = bm25 * (1.0 + w.alpha * pr) * freshness(f.kind, f.ts, now_ms, w);
-                    (doc, score)
+                    (c.doc, score)
                 }
                 None => {
                     stale = true;
-                    (doc, bm25)
+                    (c.doc, c.approx)
                 }
             }
         })
@@ -179,8 +207,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        Factors, Postings, ShardGenerations, quantize_pagerank, quantize_score, tokenize,
-        tokenize_query,
+        FORMAT_VERSION, Factors, Posting, Postings, ShardGenerations, TermEntry, proxy,
+        quantize_pagerank, quantize_proxy, tokenize, tokenize_query,
     };
 
     const NOW: u64 = 1_790_000_000_000;
@@ -210,29 +238,36 @@ mod tests {
         shard
     }
 
-    /// Tiny builder: term frequency normalized by doc length stands in for BM25.
+    /// Tiny builder, like the real one with a single field of weight 1: raw term
+    /// frequencies, token counts as lengths, the mean length as `avgdl`.
     fn build(docs: &[TestDoc], generation: u64) -> Index {
-        let mut scored: BTreeMap<String, Vec<(u32, f32)>> = BTreeMap::new();
+        let mut postings: BTreeMap<String, Vec<Posting>> = BTreeMap::new();
+        let mut dls = Vec::new();
         for (id, d) in docs.iter().enumerate() {
             let terms = tokenize(d.text);
+            let dl = terms.len() as u32;
+            dls.push(dl);
+            let mut tfs: BTreeMap<&String, u16> = BTreeMap::new();
             for t in &terms {
-                let tf = terms.iter().filter(|x| *x == t).count() as f32 / terms.len() as f32;
-                let list = scored.entry(t.clone()).or_default();
-                if !list.iter().any(|(doc, _)| *doc == id as u32) {
-                    list.push((id as u32, tf));
-                }
+                *tfs.entry(t).or_default() += 1;
+            }
+            for (t, tf) in tfs {
+                postings.entry(t.clone()).or_default().push(Posting {
+                    doc: id as u32,
+                    tf,
+                    proxy: quantize_proxy(proxy(tf, dl)),
+                });
             }
         }
-        let score_max = scored.values().flatten().map(|p| p.1).fold(0.0, f32::max);
         let manifest = Manifest {
+            format_version: FORMAT_VERSION,
             generation,
             tokenizer_version: crate::TOKENIZER_VERSION,
             n_term_shards: 4,
             n_doc_shards: 2,
             n_factor_shards: 2,
             n_docs: docs.len() as u64,
-            avgdl: 4.0,
-            score_max,
+            avgdl: dls.iter().sum::<u32>() as f32 / docs.len().max(1) as f32,
             weights: Weights::default(),
             built_at: NOW,
             shard_generations: ShardGenerations {
@@ -242,12 +277,11 @@ mod tests {
             },
         };
         let mut terms: HashMap<u32, TermShard> = HashMap::new();
-        for (term, list) in scored {
-            let postings = Postings::new(
-                list.iter()
-                    .map(|&(d, s)| (d, quantize_score(s, score_max)))
-                    .collect(),
-            );
+        for (term, list) in postings {
+            let entry = TermEntry {
+                df: list.len() as u32,
+                postings: Postings::new(list),
+            };
             terms
                 .entry(term_shard_of(&term, manifest.n_term_shards))
                 .or_insert_with(|| TermShard {
@@ -255,7 +289,7 @@ mod tests {
                     terms: BTreeMap::new(),
                 })
                 .terms
-                .insert(term, postings);
+                .insert(term, entry);
         }
         let mut factors: HashMap<u32, FactorShard> = HashMap::new();
         for (id, d) in docs.iter().enumerate() {
@@ -273,6 +307,7 @@ mod tests {
                         pagerank: quantize_pagerank(d.pagerank),
                         kind: d.kind,
                         ts: d.ts,
+                        dl: dls[id as usize],
                     },
                 );
         }
@@ -294,6 +329,15 @@ mod tests {
 
     fn ids(hits: &[(u32, f32)]) -> Vec<u32> {
         hits.iter().map(|h| h.0).collect()
+    }
+
+    fn cand_ids(c: &Candidates) -> Vec<u32> {
+        c.hits.iter().map(|c| c.doc).collect()
+    }
+
+    /// Candidates as `(doc, approximate score)`.
+    fn approx(c: &Candidates) -> Vec<(u32, f32)> {
+        c.hits.iter().map(|c| (c.doc, c.approx)).collect()
     }
 
     /// The whole two-stage pipeline, fetching only the shards each step asks for.
@@ -328,7 +372,7 @@ mod tests {
         assert_eq!(term_shards(m, &q).len(), 1);
         let c = candidates(m, &q, &ix.terms, N_CANDIDATES);
         assert!(!c.stale);
-        assert_eq!(ids(&c.hits), [2, 0, 1]);
+        assert_eq!(cand_ids(&c), [2, 0, 1]);
         assert_eq!(factor_shards(m, &c), [0, 1]);
         let h = search(&ix, "Freenet", 10);
         assert!(!h.stale);
@@ -345,7 +389,7 @@ mod tests {
         let h2 = search(&ix, "freenet FREENET", 2);
         assert_eq!(h1, h2);
         assert_eq!(ids(&h1.hits), [2, 0]);
-        assert_eq!(ids(&candidates(m, &q, &ix.terms, 1).hits), [2]);
+        assert_eq!(cand_ids(&candidates(m, &q, &ix.terms, 1)), [2]);
 
         assert!(search(&ix, "absent", 10).hits.is_empty());
     }
@@ -395,7 +439,7 @@ mod tests {
         let m = &ix.manifest;
         let q = tokenize_query("freenet");
         let c = candidates(m, &q, &ix.terms, N_CANDIDATES);
-        let bm25 = c.hits.clone();
+        let bm25 = approx(&c);
 
         let h = rerank(m, c.clone(), &HashMap::new(), NOW, 10);
         assert!(h.stale);
@@ -437,13 +481,13 @@ mod tests {
         ix.manifest.generation = 2;
         let c = candidates(&ix.manifest, &q, &ix.terms, N_CANDIDATES);
         assert!(!c.stale);
-        assert_eq!(ids(&c.hits), [0]);
+        assert_eq!(cand_ids(&c), [0]);
 
         // The manifest expects a newer version of the shard than we have.
         ix.manifest.shard_generations.term[i as usize] = 2;
         let c = candidates(&ix.manifest, &q, &ix.terms, N_CANDIDATES);
         assert!(c.stale);
-        assert_eq!(ids(&c.hits), [0]);
+        assert_eq!(cand_ids(&c), [0]);
 
         // Another shard's generation does not matter.
         ix.manifest.shard_generations.term[i as usize] = 1;
@@ -461,5 +505,61 @@ mod tests {
         );
         // No terms, nothing requested: not stale.
         assert!(!candidates(&ix.manifest, &[], &HashMap::new(), N_CANDIDATES).stale);
+    }
+
+    /// Final scores are exact BM25 with the manifest's corpus stats and each doc's
+    /// own length, whatever the proxy's fixed reference length.
+    #[test]
+    fn exact_bm25_at_query_time() {
+        let docs = [
+            page("freenet search engine", 0.0),
+            page("freenet", 0.0),
+            page("cooking recipes for a long evening at home", 0.0),
+        ];
+        let ix = build(&docs, 1);
+        let m = &ix.manifest;
+        assert_eq!(m.avgdl, (3 + 1 + 8) as f32 / 3.0);
+        let h = search(&ix, "freenet search", 10);
+        assert_eq!(ids(&h.hits), [0, 1]);
+        let freenet = idf(3, 2) * bm25_tf(1.0, 3.0, m.avgdl);
+        let search_ = idf(3, 1) * bm25_tf(1.0, 3.0, m.avgdl);
+        assert!((h.hits[0].1 - (freenet + search_)).abs() < 1e-5);
+        assert!((h.hits[1].1 - idf(3, 2) * bm25_tf(1.0, 1.0, m.avgdl)).abs() < 1e-5);
+
+        // The same postings under other corpus stats: the scores follow the manifest.
+        let mut ix = ix;
+        ix.manifest.n_docs = 1000;
+        ix.manifest.avgdl = 50.0;
+        let h = search(&ix, "freenet", 10);
+        assert!((h.hits[0].1 - idf(1000, 2) * bm25_tf(1.0, 1.0, 50.0)).abs() < 1e-5);
+    }
+
+    /// Ranking sanity: a match on a rare term beats one on a common term, and of two
+    /// docs with the same matches the shorter wins.
+    #[test]
+    fn rare_terms_and_short_docs_win() {
+        let docs = [
+            page("common words here", 0.0),       // 0
+            page("common words there", 0.0),      // 1
+            page("common words everywhere", 0.0), // 2
+            page("rare words here", 0.0),         // 3
+            page("common", 0.0),                  // 4
+            page(
+                "common and a great many other words that make this page long",
+                0.0,
+            ), // 5
+        ];
+        let ix = build(&docs, 1);
+        let h = search(&ix, "common rare", 10);
+        assert_eq!(ids(&h.hits)[0], 3, "rare-term doc first: {:?}", h.hits);
+        let h = search(&ix, "common", 10);
+        let order = ids(&h.hits);
+        assert_eq!(order[0], 4, "the shortest doc first: {order:?}");
+        assert_eq!(*order.last().unwrap(), 5, "the longest doc last: {order:?}");
+        // The approximate candidate order agrees here.
+        let q = tokenize_query("common");
+        let c = candidates(&ix.manifest, &q, &ix.terms, N_CANDIDATES);
+        assert_eq!(cand_ids(&c)[0], 4);
+        assert_eq!(*cand_ids(&c).last().unwrap(), 5);
     }
 }

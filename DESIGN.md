@@ -264,16 +264,36 @@ content is not indexed, but its links are still followed.
 
 ## 4. Ranking
 
-* **BM25** per term, computed at build time.
+* **BM25** (k1 = 1.2, b = 0.75), computed **at query time** (user decision,
+  2026-11-30).
 * **PageRank** over the contract graph `edges`, 20 iterations of power
   iteration in plain Rust.
 * **Freshness** decay for peeps.
 
-Final score: `bm25 · (1 + α·pagerank) · freshness(kind, ts)`. BM25 is baked
-into the postings at build time. PageRank and freshness are applied **at query
-time** from the factor shards (§5), with the weights read from the manifest.
-That way they can be tuned without rebuilding, and freshness is always
-current.
+Final score: `bm25 · (1 + α·pagerank) · freshness(kind, ts)`, all of it at
+query time, with the weights read from the manifest. That way the weights can
+be tuned without rebuilding, and freshness is always current.
+
+**Why query-time BM25.** BM25 depends on corpus statistics (`N`, `avgdl`, each
+term's `df`). Baked into the postings, they made nearly every term shard change
+on every rebuild. Now the postings hold only what depends on the docs that
+contain the term, and the statistics come from the manifest (`N`, `avgdl`),
+the term's entry (`df`) and the doc's factor shard (its length `dl`):
+
+* **Weighted tf and dl.** A doc's term frequency is the sum over its fields
+  (title, text, aliases, source) of the raw frequency times a fixed field
+  weight: title 2, text 1, aliases 2, source 1. Its length `dl` is the same
+  sum over all its tokens. Both are exact integers (the builder reads raw
+  frequencies from tantivy's postings and adds them up per doc, so no lossy
+  fieldnorms).
+* **Proxy.** Postings are ordered (and cut to K = 1000) by a doc-local stand-in
+  for BM25's tf part: `tf / (tf + k1·(1 − b + b·dl/128))`, i.e. BM25 saturation
+  with a fixed reference length of 128 weighted tokens in place of `avgdl`.
+  It is stored in each posting, quantized linearly to a `u16`.
+* **Candidates** are the top 200 by `Σ idf · (k1+1) · proxy`, with
+  `idf = ln(1 + (N − df + 0.5)/(df + 0.5))`. Their factor shards then give each
+  one's `dl`, and the exact BM25 `Σ idf · (k1+1)·tf / (tf + k1·(1 − b +
+  b·dl/avgdl))` replaces the approximation.
 
 ## 5. Published index format
 
@@ -306,11 +326,16 @@ pure-Rust `ruzstd`. Both use the same format.
 
 | Name | Content |
 |---|---|
-| `manifest` | Index generation (the build), tokenizer version, `n_term_shards`, `n_factor_shards`, `n_doc_shards`, corpus stats (`N`, `avgdl`), `score_max`, ranking weights, build time, and the expected generation of every shard (`shard_generations`: one `Vec<u64>` per kind, indexed by shard number) |
-| `t/<i>`, i = `xxh3(term) mod n_term_shards` | `term → postings`: up to K = 1000 docs per term, sorted by descending score, each `(doc_id u32 varint-delta, score u16)` |
-| `f/<k>`, k = `doc_id mod n_factor_shards` | `doc_id → {pagerank u8 (normalized 0–1, quantized), kind, ts?}`, a few bytes per doc |
+| `manifest` | Format version (`format_version`, now 2), index generation (the build), tokenizer version, `n_term_shards`, `n_factor_shards`, `n_doc_shards`, corpus stats (`N`, `avgdl` in weighted tokens), ranking weights, build time, and the expected generation of every shard (`shard_generations`: one `Vec<u64>` per kind, indexed by shard number) |
+| `t/<i>`, i = `xxh3(term) mod n_term_shards` | `term → {df, postings}`: `df` counts every indexed doc with the term; the postings hold up to K = 1000 of them, sorted by descending proxy (§4), then doc id, each `(doc_id u32 varint-delta, tf u16, proxy u16)` with `tf` the weighted term frequency (saturating) |
+| `f/<k>`, k = `doc_id mod n_factor_shards` | `doc_id → {pagerank u8 (normalized 0–1, quantized), kind, ts?, dl u32}`, a few bytes per doc |
 | `d/<j>`, j = `doc_id mod n_doc_shards` | `doc_id → {link, title, snippet ≤ 200 chars, kind, ts, author?, source?, aliases}` |
 
+* **Format version.** Readers (the UI, `clover-search query --built`) read the
+  manifest's `format_version` before anything else and refuse any version but
+  their own with an error saying so; a manifest without the field is v1 (BM25
+  scores in the postings). A change to the meaning or layout of any shard
+  bumps it.
 * **Every shard payload** carries the generation in which its content last
   changed, not the current build's.
 * **Shard counts** are powers of two, chosen so that p95 shard size is
@@ -346,12 +371,14 @@ updating". An unchanged shard from an older build is current, not stale.
 This is deliberate: updating in place keeps the replication each shard has
 built up, which new keys per generation would throw away.
 
-**What changes in a rebuild.** Every posting score depends on the corpus
-statistics (`N`, `avgdl`, each term's document frequency) and on
-`score_max`. Adding, removing or re-indexing a doc usually shifts them, so
-most term shards change too. Before a segment merge, tantivy also still
-counts a replaced doc's tokens. Doc and factor shards change only where
-their docs did.
+**What changes in a rebuild.** A term entry depends only on the docs that
+contain the term (their weighted tf and length), so a term shard changes only
+when a doc containing one of its terms is added, removed or changed. Doc and
+factor shards change only where their docs did, except that a change in the
+contract graph moves PageRank, which can touch many factor shards. The
+manifest changes on every build (`N`, `avgdl`, generations). Deleted copies
+of replaced docs that tantivy has not merged away yet are skipped, so they
+don't count either.
 
 **Signing key.** A dedicated ed25519 key, stored outside the repo. Its public
 key is compiled into the UI and documented in `FREENET.md`.
@@ -360,11 +387,12 @@ key is compiled into the UI and documented in `FREENET.md`.
 
 **Building with tantivy.** The builder uses tantivy as its local index:
 
-* It stores the doc text and computes the corpus statistics and BM25 scores,
-  so we don't write our own.
-* `clover-search query` runs against it for local testing.
+* It stores the doc text and inverts it, so we don't write our own indexer.
+* `clover-search query` runs against it for local testing (tantivy's own BM25,
+  unweighted fields; `query --built` runs the published ranking instead).
 * To emit term shards, `clover-search build` walks tantivy's term dictionary and
-  postings and scores each posting with tantivy's BM25 weight.
+  postings, reading raw term frequencies (the fields index frequencies and
+  positions) and weighting them per field (§4).
 * `clover-index` defines the tokenizer, and the builder registers it in
   tantivy through `tantivy-tokenizer-api`. Builder and UI therefore split text
   the same way, and the UI doesn't have to link tantivy.
@@ -392,8 +420,10 @@ segments over HTTP range requests, but that doesn't carry over to Freenet:
 2. Tokenize the query with the same tokenizer as the builder. Terms map to
    term shard ids; GET the distinct shards in parallel.
 3. Merge postings with a top-k accumulator (WAND isn't worth it at K = 1000)
-   and keep the top 200 candidates by BM25.
-4. GET the factor shards covering those candidates, apply PageRank and
+   and keep the top 200 candidates by `Σ idf · proxy` (§4), `idf` from each
+   term's `df` and the manifest's `N`.
+4. GET the factor shards covering those candidates, compute exact BM25 from
+   each candidate's `dl` and the manifest's `avgdl`, apply PageRank and
    freshness, and re-rank.
 5. GET the doc shards for the top 20 results and render title, snippet, link
    and source badge.
@@ -408,11 +438,14 @@ for the session.
   doesn't check out fails the whole search with an error naming the shard.
 * A shard whose generation differs from the manifest's entry for it is used,
   and the results show "index updating".
+* A manifest of another format version fails the search with "The index has
+  format vX, this UI reads vY; a matching UI has to be published".
 * The library functions (`candidates`, `rerank`) also mark results stale
   when a requested term or factor shard is missing from the map they get.
   That case is for callers that read a partial set of shards:
   `clover-search query --built` on a directory missing some term or factor
-  files. The manifest and doc shards are still required there.
+  files. The manifest and doc shards are still required there. A candidate
+  without factors keeps its approximate score.
 
 **Name.** The product is called **clover-search**: that is the UI wordmark, the page title and the CLI binary. Internal crates keep the `clover-*` names.
 
@@ -516,14 +549,20 @@ Smaller choices made during implementation and accepted in bulk
 (2026-11-30). Veto any of them and it gets changed.
 
 **Index (`clover-index`)**
-* Score quantization: one log scale for all terms, as a `u16`,
-  `q = round(65535·ln(1+s)/ln(1+score_max))`, with `score_max` in the
-  manifest. Each step is a ~0.007% change at `score_max` = 100, so close
-  scores such as 0.256 and 0.264 no longer tie, as they did with one byte
-  (user decision, 2026-11-30). On the wire, scores are a byte string of
-  big-endian `u16`s.
+* ~~Score quantization on a log scale against `score_max`~~: replaced by
+  query-time BM25 (format v2, user decision, 2026-11-30, §4). Postings carry
+  `tf` and the proxy as `u16`s (on the wire, byte strings of big-endian
+  `u16`s), the proxy quantized linearly over `[0, 1]`.
+* Query-time BM25 details (2026-11-30, awaiting approval): field weights
+  title 2, text 1, aliases 2, source 1 (integers, so `tf` and `dl` stay exact);
+  the proxy is stored in each posting next to `tf` (the term shard alone must
+  rank candidates, and `dl` is only in the factor shards), +2 bytes per posting
+  before compression; proxy = BM25 saturation with reference length 128;
+  `dl` is a plain `u32` in the factor shards; `k1`, `b` and the reference
+  length are code constants, not manifest fields, because the stored proxy
+  depends on them.
 * Default weights: α = 1.0; the peep freshness half-life is 30 days.
-* Postings are sorted by score descending, then doc id, and truncated to 1000.
+* Postings are sorted by proxy descending, then doc id, and truncated to 1000.
 * `candidates` skips a term whose shard is missing and marks the result
   stale, as `rerank` does for missing factors (user decision, 2026-11-30).
 * Per-shard generations: every shard carries the generation in which its
