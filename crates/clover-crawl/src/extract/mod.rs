@@ -59,6 +59,8 @@ pub struct Extracted {
     pub code_links: Vec<String>,
     /// Contract wasm shipped inside a site archive: lets contracts with this code hash be attributed to the site's app.
     pub app_code: Vec<AppCode>,
+    /// FreeNames-style links (`freenet:name[/sub]`, `fn:name[/sub]`) as found; resolved by the crawler.
+    pub name_links: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
