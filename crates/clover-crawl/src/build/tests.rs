@@ -554,3 +554,17 @@ fn field_weights_and_lengths() {
     let total: u32 = factors.docs.values().map(|f| f.dl).sum();
     assert_eq!(m.avgdl, total as f32 / 3.0);
 }
+
+#[test]
+fn every_doc_kind_round_trips_through_the_index() {
+    use crate::text_index::doc_kind_str;
+    for kind in [
+        DocKind::Page,
+        DocKind::Peep,
+        DocKind::Profile,
+        DocKind::Room,
+        DocKind::App,
+    ] {
+        assert_eq!(super::parse_kind(doc_kind_str(kind)).unwrap(), kind);
+    }
+}

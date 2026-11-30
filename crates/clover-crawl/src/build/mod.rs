@@ -291,6 +291,7 @@ fn parse_kind(s: &str) -> Result<DocKind> {
         "peep" => DocKind::Peep,
         "profile" => DocKind::Profile,
         "room" => DocKind::Room,
+        "app" => DocKind::App,
         other => bail!("unknown doc kind {other:?} in the tantivy index"),
     })
 }
