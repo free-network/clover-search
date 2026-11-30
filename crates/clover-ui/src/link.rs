@@ -101,6 +101,21 @@ pub fn state_hash(q: &str, idx: Option<&str>) -> String {
     hash
 }
 
+/// The URL hash of the search tips page: `#help`, with the trust list's
+/// `idx=` kept (`#help&idx=…`).
+pub fn help_hash(idx: Option<&str>) -> String {
+    match idx {
+        Some(idx) => format!("#help&idx={idx}"),
+        None => "#help".to_owned(),
+    }
+}
+
+/// The hash asks for the search tips page.
+pub fn is_help(hash: &str) -> bool {
+    let hash = hash.strip_prefix('#').unwrap_or(hash);
+    hash.split('&').any(|kv| kv == "help")
+}
+
 /// The query in a URL hash written by [`query_hash`] (or by hand: `+` is a
 /// space). `None` if there is no `q=`.
 pub fn hash_query(hash: &str) -> Option<String> {
@@ -261,6 +276,17 @@ mod tests {
         assert_eq!(hash_query(&h).as_deref(), Some("a&b"));
         assert_eq!(hash_param(&h, "idx"), Some("X:l%2C"));
         assert_eq!(hash_param("#q=1", "idx"), None);
+    }
+
+    #[test]
+    fn help_route() {
+        assert_eq!(help_hash(None), "#help");
+        let h = help_hash(Some("X:l"));
+        assert_eq!(h, "#help&idx=X:l");
+        assert!(is_help(&h) && is_help("#help") && is_help("help"));
+        assert_eq!(hash_param(&h, "idx"), Some("X:l"), "the trust list is kept");
+        assert_eq!(hash_query(&h), None);
+        assert!(!is_help("#q=help") && !is_help("#") && !is_help("#helpme"));
     }
 
     #[test]

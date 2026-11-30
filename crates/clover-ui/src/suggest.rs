@@ -117,6 +117,23 @@ pub fn complete_last_word(draft: &str, completion: &str) -> String {
     format!("{head}{completion} ")
 }
 
+/// The types to suggest after `type:` (or `-type:`): those of `known` that
+/// start with `typed`, the value typed so far, in `known`'s order.
+pub fn type_suggestions(known: &[String], typed: &str) -> Vec<String> {
+    known.iter().filter(|t| t.starts_with(typed)).cloned().collect()
+}
+
+/// `draft` with a chosen suggestion put in: a type completes the unfinished
+/// `type:` filter, a word the unfinished last word. Either way a space
+/// follows.
+pub fn apply_choice(draft: &str, choice: &str) -> String {
+    if clover_index::type_prefix(draft).is_some() {
+        clover_index::complete_type(draft, choice)
+    } else {
+        complete_last_word(draft, choice)
+    }
+}
+
 /// The option's text split into the typed prefix and the rest, for emphasis.
 /// The whole text is the rest if it doesn't start with the prefix.
 pub fn split_completion<'a>(prefix: &str, item: &'a str) -> (&'a str, &'a str) {
@@ -222,6 +239,22 @@ mod tests {
         assert_eq!(complete_last_word("Fre", "freenet"), "freenet ");
         assert_eq!(complete_last_word("a-gr", "größe"), "a-größe ");
         assert_eq!(complete_last_word("", "x"), "x ");
+    }
+
+    #[test]
+    fn type_completion() {
+        let known: Vec<String> =
+            ["page", "peep", "profile", "room", "app", "website", "freebird", "freefold"]
+                .iter()
+                .map(|t| t.to_string())
+                .collect();
+        assert_eq!(type_suggestions(&known, "p"), ["page", "peep", "profile"]);
+        assert_eq!(type_suggestions(&known, "free"), ["freebird", "freefold"]);
+        assert_eq!(type_suggestions(&known, "").len(), known.len());
+        assert!(type_suggestions(&known, "x").is_empty());
+        assert_eq!(apply_choice("freenet type:pe", "peep"), "freenet type:peep ");
+        assert_eq!(apply_choice("freenet -type:", "room"), "freenet -type:room ");
+        assert_eq!(apply_choice("type:peep fre", "freenet"), "type:peep freenet ");
     }
 
     #[test]

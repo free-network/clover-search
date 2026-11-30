@@ -394,6 +394,96 @@ a.source:hover { text-decoration: underline; }
 
 .index-progress { list-style: none; margin: -0.6rem 0 1rem 1.95rem; padding: 0; color: var(--muted); font-size: 0.88rem; }
 
+/* ---- type filter chips and the search tips link ---- */
+
+.search-extras {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem 0.75rem;
+  margin: -0.35rem 0 0.6rem;
+  font-size: 0.85rem;
+}
+.home .search-extras { justify-content: center; margin-top: 0.4rem; }
+
+.chips { display: flex; flex-wrap: wrap; gap: 0.35rem; list-style: none; margin: 0; padding: 0; }
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.15rem;
+  padding: 0.05rem 0.2rem 0.05rem 0.65rem;
+  border-radius: 999px;
+  background: var(--green-soft);
+  color: var(--green);
+  font-weight: 600;
+}
+.chip-not { background: var(--red-soft); color: var(--red-strong); }
+.chip-remove {
+  font: inherit;
+  font-size: 1rem;
+  line-height: 1;
+  width: 1.5rem;
+  height: 1.5rem;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+.chip-remove:hover { background: var(--card); }
+
+.tips-link { margin-left: auto; color: var(--green); display: inline-flex; align-items: center; gap: 0.3rem; }
+.home .tips-link { margin-left: 0; }
+.tips-mark {
+  display: inline-grid;
+  place-items: center;
+  width: 1.15rem;
+  height: 1.15rem;
+  border-radius: 999px;
+  border: 1.5px solid currentColor;
+  font-weight: 700;
+  font-size: 0.75rem;
+  line-height: 1;
+}
+
+/* ---- search tips page ---- */
+
+.help {
+  background: var(--card);
+  border: 1px solid var(--card-border);
+  border-radius: 14px;
+  box-shadow: var(--shadow);
+  padding: 1rem 1.25rem 0.5rem;
+  margin-bottom: 1.5rem;
+}
+.help h1 { margin: 0 0 0.25rem; font-size: 1.5rem; color: var(--red-strong); }
+.help h2 { margin: 1.2rem 0 0.3rem; font-size: 1.1rem; color: var(--red-strong); }
+.help h3 { margin: 0.8rem 0 0.2rem; font-size: 0.95rem; color: var(--green); }
+.help ul { margin: 0; padding-left: 1.2rem; }
+.help li { margin: 0.2rem 0; }
+.help .hint { color: var(--muted); font-size: 0.88rem; margin: 0.2rem 0 0.4rem; }
+.help code, .help kbd { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.88em; overflow-wrap: anywhere; }
+.help kbd {
+  padding: 0 0.3rem;
+  border: 1px solid var(--card-border);
+  border-bottom-width: 2px;
+  border-radius: 4px;
+  background: var(--field);
+}
+.help .example code {
+  padding: 0.05rem 0.4rem;
+  border-radius: 6px;
+  background: var(--green-soft);
+  color: var(--green);
+}
+.help .example { text-decoration: none; }
+.help .example:hover code { text-decoration: underline; }
+.types { display: grid; grid-template-columns: max-content 1fr; gap: 0.2rem 0.8rem; margin: 0; }
+.types div { display: contents; }
+.types dd { margin: 0; }
+.type-list { display: flex; flex-wrap: wrap; gap: 0.35rem; margin: 0.2rem 0; }
+
 /* ---- footer ---- */
 
 footer {

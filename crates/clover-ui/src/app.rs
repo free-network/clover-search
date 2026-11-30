@@ -1,13 +1,17 @@
 //! The page: search box with autocomplete, results, index settings, footer
-//! (DESIGN §6 "Look", "Several indexes", "Prefix search"). Every index in the
-//! trust list is searched (each expands the last word with its own prefix
-//! shards); suggestions come from the built-in index only.
+//! (DESIGN §6 "Look", "Several indexes", "Prefix search", "Types"), and the
+//! search tips page (`#help`). Every index in the trust list is searched (each
+//! expands the last word with its own prefix shards and filters `type:` with
+//! its own app table); word suggestions come from the built-in index only.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use clover_index::{DocKind, Manifest, query_prefix, tokenize_query};
+use clover_index::{
+    BUILTIN_APPS, DocKind, Manifest, known_types, parse_query, query_prefix, remove_type,
+    tokenize_query, type_prefix,
+};
 use dioxus::prelude::*;
 use ed25519_dalek::VerifyingKey;
 use wasm_bindgen::JsCast;
@@ -20,8 +24,8 @@ use crate::link::{self, Target};
 use crate::multi::{self, MergedHit, Search};
 use crate::node::Node;
 use crate::suggest::{
-    DEBOUNCE_MS, KeyOutcome, LISTBOX_ID, Nav, Suggestions, complete_last_word, option_id,
-    split_completion,
+    DEBOUNCE_MS, KeyOutcome, LISTBOX_ID, Nav, Suggestions, apply_choice, option_id,
+    split_completion, type_suggestions,
 };
 use crate::trust::{Publisher, TrustList};
 
@@ -82,6 +86,7 @@ pub fn App() -> Element {
     let mut trust = use_signal(|| initial_trust);
     let mut trust_problems = use_signal(|| initial_problems);
     let mut settings_open = use_signal(|| false);
+    let mut help = use_signal(|| link::is_help(&initial_hash));
     // Per index, in trust-list order.
     let mut progress = use_signal(Vec::<Option<Stage>>::new);
     let mut status = use_signal(HashMap::<[u8; 32], IndexStatus>::new);
@@ -102,6 +107,14 @@ pub fn App() -> Element {
             }
             if *trust_problems.peek() != problems {
                 trust_problems.set(problems);
+            }
+            let wants_help = link::is_help(&hash);
+            if *help.peek() != wants_help {
+                help.set(wants_help);
+            }
+            if wants_help {
+                // The search behind the tips page stays as it was.
+                return;
             }
             let q = link::hash_query(&hash).unwrap_or_default();
             if *query.peek() != q {
@@ -159,6 +172,7 @@ pub fn App() -> Element {
         let q = q.trim_start().to_owned();
         typed += 1;
         suggestions.write().close();
+        help.set(false);
         set_hash(&link::state_hash(&q, trust.peek().hash_value().as_deref()));
         if *query.peek() == q {
             // Searching the same words again retries a failed search.
@@ -172,9 +186,22 @@ pub fn App() -> Element {
         run(draft.peek().clone());
     };
     let mut choose = move |completion: String| {
-        let q = complete_last_word(&draft.peek(), &completion);
+        let q = apply_choice(&draft.peek(), &completion);
         draft.set(q.clone());
         run(q);
+    };
+    // An example query on the tips page, or a filter chip's removal.
+    let run_query = move |q: String| {
+        draft.set(q.clone());
+        run(q);
+    };
+    let open_help = move |e: MouseEvent| {
+        e.prevent_default();
+        typed += 1;
+        suggestions.write().close();
+        settings_open.set(false);
+        set_hash(&link::help_hash(trust.peek().hash_value().as_deref()));
+        help.set(true);
     };
 
     let on_input = move |e: FormEvent| {
@@ -188,7 +215,34 @@ pub fn App() -> Element {
             if *typed.peek() != n {
                 return;
             }
-            let Some(prefix) = query_prefix(&value) else {
+            // After `type:`, the types the indexes know (the built-in one's,
+            // plus those of the others' manifests from earlier searches).
+            if let Some((_, typed_value)) = type_prefix(&value) {
+                let result = engine.types().await;
+                if *typed.peek() != n {
+                    return;
+                }
+                match result {
+                    Ok(mut known) => {
+                        for st in status.peek().values() {
+                            for t in st.manifest.iter().flat_map(known_types) {
+                                if !known.contains(&t) {
+                                    known.push(t);
+                                }
+                            }
+                        }
+                        let items = type_suggestions(&known, &typed_value);
+                        suggestions.set(Suggestions::show(typed_value, items));
+                        suggest_error.set(None);
+                    }
+                    Err(e) => {
+                        suggestions.set(Suggestions::default());
+                        suggest_error.set(Some(e));
+                    }
+                }
+                return;
+            }
+            let Some(prefix) = query_prefix(&parse_query(&value).text) else {
                 suggestions.set(Suggestions::default());
                 suggest_error.set(None);
                 return;
@@ -234,14 +288,22 @@ pub fn App() -> Element {
         }
     };
 
-    let home = query().trim().is_empty();
+    let home = query().trim().is_empty() && !help();
     let q = query();
     let names: Vec<String> = trust.read().all().iter().map(Publisher::name).collect();
     let n_indexes = names.len();
     let builtin_manifest = status.read().get(&PUBLISHER_VK).and_then(|s| s.manifest.clone());
 
     rsx! {
-        document::Title { if home { "clover-search — search Freenet" } else { "{q} — clover-search" } }
+        document::Title {
+            if help() {
+                "Search tips — clover-search"
+            } else if home {
+                "clover-search — search Freenet"
+            } else {
+                "{q} — clover-search"
+            }
+        }
         document::Link { rel: "icon", href: FAVICON }
         style { {CSS} }
         div { class: if home { "page home" } else { "page" },
@@ -252,6 +314,7 @@ pub fn App() -> Element {
                     aria_label: "clover home",
                     onclick: move |e| {
                         e.prevent_default();
+                        help.set(false);
                         set_hash(&link::state_hash("", trust.peek().hash_value().as_deref()));
                         typed += 1;
                         suggestions.write().close();
@@ -309,6 +372,16 @@ pub fn App() -> Element {
                     }
                 }
             }
+            div { class: "search-extras",
+                TypeChips { query: q.clone(), on_change: run_query }
+                a {
+                    class: "tips-link",
+                    href: link::help_hash(trust.read().hash_value().as_deref()),
+                    onclick: open_help,
+                    span { class: "tips-mark", "aria-hidden": "true", "?" }
+                    "Search tips"
+                }
+            }
             if settings_open() {
                 Settings {
                     trust: trust(),
@@ -321,7 +394,13 @@ pub fn App() -> Element {
                 Problems { problems: trust_problems() }
             }
             main { id: "results",
-                if !home {
+                if help() {
+                    Help {
+                        manifest: builtin_manifest.clone(),
+                        idx: trust.read().hash_value(),
+                        run_query,
+                    }
+                } else if !home {
                     match &*results.read() {
                         None => rsx! { Progress { stages: progress(), names: names.clone() } },
                         Some(None) => rsx! {},
@@ -336,7 +415,12 @@ pub fn App() -> Element {
                     }
                 }
             }
-            Footer { manifest: builtin_manifest, others: n_indexes - 1 }
+            Footer {
+                manifest: builtin_manifest,
+                others: n_indexes - 1,
+                help_href: link::help_hash(trust.read().hash_value().as_deref()),
+                on_help: open_help,
+            }
         }
     }
 }
@@ -478,7 +562,9 @@ fn Failure(errors: Vec<(String, SearchError)>, retry: EventHandler<MouseEvent>) 
 #[component]
 fn Results(search: Search, query: String, names: Vec<String>) -> Element {
     let now = js_sys::Date::now() as u64;
-    let no_words = tokenize_query(&query).is_empty();
+    let parsed = parse_query(&query);
+    let no_words = tokenize_query(&parsed.text).is_empty();
+    let (unknown, valid) = search.unknown_types();
     let count = search.hits.len();
     let several = names.len() > 1;
     rsx! {
@@ -504,10 +590,26 @@ fn Results(search: Search, query: String, names: Vec<String>) -> Element {
                 Ok(_) => rsx! {},
             }
         }
+        if !unknown.is_empty() {
+            div { class: "notice index-error", role: "alert",
+                strong {
+                    {format!("Unknown type{} ", if unknown.len() == 1 { "" } else { "s" })}
+                    {unknown.iter().map(|t| format!("“{t}”")).collect::<Vec<_>>().join(", ")}
+                    ". "
+                }
+                "Valid types: "
+                {valid.join(", ")}
+                "."
+            }
+        }
         if count == 0 {
             p { class: "empty", role: "status",
-                if no_words {
+                if no_words && parsed.include.is_empty() && parsed.has_types() {
+                    "A -type: filter only leaves types out. Add words, or a type: to list."
+                } else if no_words && parsed.include.is_empty() {
                     "“{query}” has no searchable words. Try letters or numbers."
+                } else if no_words {
+                    "Nothing of that type in the index."
                 } else {
                     "No results for “{query}”."
                 }
@@ -533,13 +635,7 @@ fn Results(search: Search, query: String, names: Vec<String>) -> Element {
 #[component]
 fn ResultItem(hit: MergedHit, found_by: Vec<String>, now: u64) -> Element {
     let m = &hit.meta;
-    let kind = match m.kind {
-        DocKind::Page => "page",
-        DocKind::Peep => "peep",
-        DocKind::Profile => "profile",
-        DocKind::Room => "room",
-        DocKind::App => "app",
-    };
+    let kind = m.kind.name();
     let title = if !m.title.trim().is_empty() {
         m.title.clone()
     } else if let Some(author) = &m.author {
@@ -786,7 +882,12 @@ fn manifest_line(m: &Manifest) -> String {
 
 /// `manifest`: the built-in index's; `others`: how many more are searched.
 #[component]
-fn Footer(manifest: Option<Manifest>, others: usize) -> Element {
+fn Footer(
+    manifest: Option<Manifest>,
+    others: usize,
+    help_href: String,
+    on_help: EventHandler<MouseEvent>,
+) -> Element {
     let vk = bs58::encode(PUBLISHER_VK).into_string();
     rsx! {
         footer {
@@ -796,6 +897,8 @@ fn Footer(manifest: Option<Manifest>, others: usize) -> Element {
             }
             p { "Shards signed by " code { "{vk}" } }
             p {
+                a { href: "{help_href}", onclick: move |e| on_help.call(e), "Search tips" }
+                " · "
                 a {
                     href: "https://github.com/free-network/clover-search",
                     target: "_blank",
@@ -805,6 +908,205 @@ fn Footer(manifest: Option<Manifest>, others: usize) -> Element {
             }
             if others > 0 {
                 p { {format!("Also searching {others} other index{}.", if others == 1 { "" } else { "es" })} }
+            }
+        }
+    }
+}
+
+/// The active `type:` filters of the submitted query, as removable chips.
+#[component]
+fn TypeChips(query: String, on_change: EventHandler<String>) -> Element {
+    let parsed = parse_query(&query);
+    if !parsed.has_types() {
+        return rsx! {};
+    }
+    let chips: Vec<(bool, String)> = parsed
+        .include
+        .iter()
+        .map(|t| (false, t.clone()))
+        .chain(parsed.exclude.iter().map(|t| (true, t.clone())))
+        .collect();
+    rsx! {
+        ul { class: "chips", aria_label: "Type filters",
+            for (negated, ty) in chips {
+                {
+                    let label = if negated { format!("not {ty}") } else { format!("type: {ty}") };
+                    let q = query.clone();
+                    rsx! {
+                        li { key: "{negated}{ty}", class: if negated { "chip chip-not" } else { "chip" },
+                            span { "{label}" }
+                            button {
+                                r#type: "button",
+                                class: "chip-remove",
+                                aria_label: "Remove filter {label}",
+                                title: "Remove filter",
+                                onclick: move |_| on_change.call(remove_type(&q, &ty, negated)),
+                                "×"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// An example query on the tips page: a link that runs it.
+#[component]
+fn Example(q: &'static str, idx: Option<String>, run_query: EventHandler<String>) -> Element {
+    let href = link::state_hash(q, idx.as_deref());
+    rsx! {
+        a {
+            class: "example",
+            href,
+            onclick: move |e: MouseEvent| {
+                e.prevent_default();
+                run_query.call(q.to_owned());
+            },
+            code { "{q}" }
+        }
+    }
+}
+
+/// The search tips page (`#help`; the same text is `docs/search.md`). The
+/// types come from the built-in index's manifest once it is loaded.
+#[component]
+fn Help(manifest: Option<Manifest>, idx: Option<String>, run_query: EventHandler<String>) -> Element {
+    let ex_idx = idx.clone();
+    let ex = move |q: &'static str| rsx! { Example { q, idx: ex_idx.clone(), run_query } };
+    let kinds: Vec<&str> = DocKind::ALL.iter().map(|k| k.name()).collect();
+    let apps: Vec<String> = match &manifest {
+        Some(m) => known_types(m).into_iter().filter(|t| !kinds.contains(&t.as_str())).collect(),
+        None => BUILTIN_APPS.iter().map(|a| a.to_string()).collect(),
+    };
+    let kind_text = [
+        ("page", "web pages, Delta pages, asocial works and playlists"),
+        ("peep", "Freebird peeps, asocial comments"),
+        ("profile", "Freebird and asocial profiles"),
+        ("room", "River rooms"),
+        ("app", "records of an app's own contracts"),
+    ];
+    rsx! {
+        article { class: "help", aria_labelledby: "help-title",
+            h1 { id: "help-title", "Search tips" }
+            p { class: "hint",
+                "Click an example to run it. "
+                "The same text is in the repository as "
+                a {
+                    href: "https://github.com/free-network/clover-search/blob/trunk/docs/search.md",
+                    target: "_blank",
+                    rel: "noopener noreferrer",
+                    "docs/search.md"
+                }
+                "."
+            }
+
+            h2 { "Words" }
+            ul {
+                li { "Type words: " {ex("freenet search")} ". Results have all or some of them." }
+                li {
+                    "They are ranked by BM25 (rare words count more, a short doc more than a long one with the same matches), "
+                    "times the doc's PageRank (contracts many others link to rank higher), and for peeps their freshness (a peep's score halves every 30 days)."
+                }
+                li { "Words are stemmed: " {ex("running")} " also finds “run” and “runs”. Case doesn't matter. A title match counts twice." }
+                li { "Other scripts are matched as written; Chinese, Japanese and Korean one character at a time." }
+            }
+
+            h2 { "Unfinished words" }
+            ul {
+                li { "The last word is also matched as the start of a longer word: " {ex("freen")} " finds “freenet”, at half weight." }
+                li { "A space at the end finishes the word: “freen ” looks for “freen” only. Choosing a suggestion adds the space." }
+            }
+
+            h2 { "Suggestions" }
+            ul {
+                li { "After a short pause, completions of the last word show under the box, most common first. They are stems, e.g. “librari”." }
+                li { kbd { "↓" } " / " kbd { "↑" } " move, " kbd { "Enter" } " chooses (with nothing highlighted it searches what you typed), " kbd { "Esc" } " closes." }
+            }
+
+            h2 { "Filter by type" }
+            ul {
+                li { {ex("type:peep freenet")} " keeps peeps that match “freenet”; " {ex("-type:website freenet")} " leaves websites out." }
+                li { "Several " code { "type:" } " are OR-ed: " {ex("type:peep type:room freenet")} ". A " code { "-type:" } " always wins: " {ex("type:asocial -type:peep")} "." }
+                li { code { "type:" } " alone lists the best docs of that type: " {ex("type:asocial")} ", " {ex("type:room")} "." }
+                li { "After " code { "type:" } " the suggestions list the types. Active filters show as chips under the box; × removes one." }
+                li { "An unknown type shows a notice with the valid ones. Only the best 200 word matches are filtered: if a filter finds nothing for a very common word, add another word." }
+            }
+            h3 { "What a doc is" }
+            dl { class: "types",
+                for (k, text) in kind_text {
+                    div { key: "{k}",
+                        dt { code { "{k}" } }
+                        dd { "{text}" }
+                    }
+                }
+            }
+            h3 { "Where it comes from" }
+            p { class: "type-list",
+                for a in apps.iter() {
+                    {
+                        let q = format!("type:{a}");
+                        let href = link::state_hash(&q, idx.as_deref());
+                        rsx! {
+                            a {
+                                key: "{a}",
+                                class: "example",
+                                href,
+                                onclick: move |e: MouseEvent| {
+                                    e.prevent_default();
+                                    run_query.call(q.clone());
+                                },
+                                code { "{a}" }
+                            }
+                            " "
+                        }
+                    }
+                }
+            }
+            p { class: "hint",
+                if manifest.is_some() {
+                    "The apps of the built-in index. "
+                } else {
+                    "The built-in apps; the index's own list shows here after your first search. "
+                }
+                "An app's own contracts are named after the app: lowercase letters and digits, anything else becomes “-” (“My App” → my-app)."
+            }
+
+            h2 { "Several indexes" }
+            ul {
+                li { "Anyone can publish an index under their own key. Add one with the gear next to the search box: its key and an optional label." }
+                li { "The list is kept in the page address (" code { "idx=" } "): bookmark or share the link to keep it." }
+                li { "Every index is searched at once. Scores are scaled to each index's best, a doc found by several indexes is one result, and each result names the indexes that found it." }
+                li { "An index that fails shows a notice; the others' results still show. Each index filters types with its own app list." }
+            }
+
+            h2 { "What is indexed" }
+            ul {
+                li { "Websites and web apps on Freenet, Freebird peeps and profiles, River rooms, Delta pages, asocial works, comments and profiles, and records of other apps' contracts." }
+                li { "River: room names and descriptions only, never messages." }
+                li { "Never private or encrypted content: nothing is decrypted." }
+                li {
+                    "Opt out with " code { "<meta name=\"robots\" content=\"noindex\">" } ", a root robots.txt with "
+                    code { "Disallow: /" } ", or " code { "#noindex" } " in a Freebird bio."
+                }
+            }
+
+            h2 { "Results" }
+            ul {
+                li { "Badges show the kind, the source repository when known, and FreeNames names pointing at the contract." }
+                li { "Links open on your own Freenet node, Freenet share links (" code { "freenet.org/open#…" } ") too." }
+                li { "“Index updating”: a new index build is going out shard by shard, so a few results may be missing or ranked slightly off for a while." }
+            }
+
+            h2 { "More" }
+            ul {
+                li {
+                    a { href: "https://github.com/free-network/clover-search", target: "_blank", rel: "noopener noreferrer", "Source on GitHub" }
+                }
+                li {
+                    a { href: "https://github.com/free-network/clover-search/blob/trunk/DESIGN.md", target: "_blank", rel: "noopener noreferrer", "DESIGN.md" }
+                    ": ranking, index format and crawler."
+                }
             }
         }
     }
