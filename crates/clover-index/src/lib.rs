@@ -4,6 +4,7 @@ mod format;
 mod prefix;
 mod query;
 mod tokenize;
+mod types;
 
 pub use format::{
     BM25_B, BM25_K1, DecodeError, DocKind, DocMeta, DocShard, FORMAT_VERSION, FactorShard, Factors,
@@ -21,6 +22,10 @@ pub use prefix::{
 };
 pub use query::{
     Candidate, Candidates, Hits, N_CANDIDATES, candidates, candidates_weighted, doc_shards,
-    factor_shards, freshness, rerank, term_shards,
+    factor_shards, freshness, rerank, rerank_filtered, term_shards,
 };
 pub use tokenize::{TOKENIZER_VERSION, query_prefix, tokenize, tokenize_query};
+pub use types::{
+    BUILTIN_APPS, ParsedQuery, TYPE_TERM_PREFIX, TypeFilter, app_slug, complete_type, known_types,
+    parse_query, remove_type, type_candidates, type_prefix, type_shards, type_term,
+};

@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 
+use crate::types::TypeFilter;
 use crate::format::{
     BM25_K1, DocKind, FactorShard, Manifest, TermShard, Weights, bm25_tf, dequantize_pagerank,
     dequantize_proxy, doc_shard_of, factor_shard_of, idf, term_shard_of,
@@ -157,12 +158,28 @@ pub fn rerank(
     now_ms: u64,
     k: usize,
 ) -> Hits {
+    rerank_filtered(manifest, candidates, shards, now_ms, k, &TypeFilter::default())
+}
+
+/// [`rerank`], keeping only the candidates whose factors pass `filter` (`type:`
+/// search). With a non-empty filter a candidate without factors can't be checked: it
+/// is dropped, and the result marked stale. A candidate without term matches (from
+/// [`crate::type_candidates`], a query without words) scores `(1 + α·pagerank) ·
+/// freshness`, i.e. as if its BM25 were 1.
+pub fn rerank_filtered(
+    manifest: &Manifest,
+    candidates: Candidates,
+    shards: &HashMap<u32, FactorShard>,
+    now_ms: u64,
+    k: usize,
+    filter: &TypeFilter,
+) -> Hits {
     let w = &manifest.weights;
     let mut stale = candidates.stale;
     let scored = candidates
         .hits
         .into_iter()
-        .map(|c| {
+        .filter_map(|c| {
             let k = factor_shard_of(c.doc, manifest.n_factor_shards);
             let shard = shards.get(&k);
             if let Some(shard) = shard {
@@ -170,18 +187,26 @@ pub fn rerank(
             }
             match shard.and_then(|s| s.docs.get(&c.doc)) {
                 Some(f) => {
-                    let bm25: f32 = c
-                        .matches
-                        .iter()
-                        .map(|&(idf, tf)| idf * bm25_tf(f32::from(tf), f.dl as f32, manifest.avgdl))
-                        .sum();
+                    if !filter.matches(manifest, f) {
+                        return None;
+                    }
+                    let bm25: f32 = if c.matches.is_empty() {
+                        1.0
+                    } else {
+                        c.matches
+                            .iter()
+                            .map(|&(idf, tf)| {
+                                idf * bm25_tf(f32::from(tf), f.dl as f32, manifest.avgdl)
+                            })
+                            .sum()
+                    };
                     let pr = dequantize_pagerank(f.pagerank);
                     let score = bm25 * (1.0 + w.alpha * pr) * freshness(f.kind, f.ts, now_ms, w);
-                    (c.doc, score)
+                    Some((c.doc, score))
                 }
                 None => {
                     stale = true;
-                    (c.doc, c.approx)
+                    filter.is_empty().then_some((c.doc, c.approx))
                 }
             }
         })
@@ -290,6 +315,7 @@ mod tests {
                 doc: vec![generation; 2],
                 prefix: vec![generation],
             },
+            apps: vec!["website".into()],
         };
         let mut terms: HashMap<u32, TermShard> = HashMap::new();
         for (term, list) in postings {
@@ -323,6 +349,7 @@ mod tests {
                         kind: d.kind,
                         ts: d.ts,
                         dl: dls[id as usize],
+                        app: Some(0),
                     },
                 );
         }
@@ -616,5 +643,117 @@ mod tests {
         // Unweighted `candidates` is weight 1.
         let plain = candidates(m, &tokenize_query("freedom"), &ix.terms, N_CANDIDATES);
         assert_eq!(plain, full);
+    }
+
+    /// `type:` with words: the filter is exact, applied at rerank to the factors.
+    #[test]
+    fn type_filter_at_rerank() {
+        let peep = |text| TestDoc {
+            text,
+            pagerank: 0.0,
+            kind: DocKind::Peep,
+            ts: Some(NOW),
+        };
+        let docs = [
+            page("freenet page", 0.0),
+            peep("freenet peep"),
+            page("cooking", 0.0),
+        ];
+        let ix = build(&docs, 1);
+        let m = &ix.manifest;
+        let run = |q: &str| {
+            let p = crate::parse_query(q);
+            let terms = tokenize_query(&p.text);
+            let c = candidates(m, &terms, &ix.terms, N_CANDIDATES);
+            rerank_filtered(m, c, &ix.factors, NOW, 10, &p.filter())
+        };
+        assert_eq!(ids(&run("freenet").hits).len(), 2);
+        assert_eq!(ids(&run("type:peep freenet").hits), [1]);
+        assert_eq!(ids(&run("freenet -type:peep").hits), [0]);
+        assert_eq!(ids(&run("type:page type:peep freenet").hits).len(), 2);
+        assert_eq!(ids(&run("type:website freenet").hits).len(), 2);
+        assert!(run("type:river freenet").hits.is_empty());
+        // The filter doesn't change scores.
+        let unfiltered = search(&ix, "freenet", 10);
+        let peep_hit = unfiltered.hits.iter().find(|h| h.0 == 1).copied().unwrap();
+        assert_eq!(run("type:peep freenet").hits[0], peep_hit);
+
+        // Missing factors: dropped (and stale) when filtering, kept otherwise.
+        let p = crate::parse_query("type:peep freenet");
+        let c = candidates(m, &tokenize_query(&p.text), &ix.terms, N_CANDIDATES);
+        let h = rerank_filtered(m, c.clone(), &HashMap::new(), NOW, 10, &p.filter());
+        assert!(h.stale && h.hits.is_empty());
+        assert_eq!(rerank(m, c, &HashMap::new(), NOW, 10).hits.len(), 2);
+    }
+
+    /// `type:` alone: the type term's postings are the candidates, ranked by PageRank
+    /// and freshness.
+    #[test]
+    fn type_only_listing() {
+        let peep = |ts| TestDoc {
+            text: "hello",
+            pagerank: 0.0,
+            kind: DocKind::Peep,
+            ts: Some(ts),
+        };
+        let docs = [
+            page("a", 0.0),
+            page("b", 1.0),
+            peep(NOW - 30 * DAY),
+            peep(NOW),
+        ];
+        let mut ix = build(&docs, 1);
+        let m = ix.manifest.clone();
+        // Type terms (all with the same stored quality: the ranking comes from the
+        // factors at query time).
+        let mut by_type: BTreeMap<String, Vec<Posting>> = BTreeMap::new();
+        for (id, d) in docs.iter().enumerate() {
+            for t in [d.kind.name(), "website"] {
+                by_type.entry(t.into()).or_default().push(Posting {
+                    doc: id as u32,
+                    tf: 0,
+                    proxy: 1,
+                });
+            }
+        }
+        for (t, p) in by_type {
+            let term = crate::type_term(&t);
+            ix.terms
+                .entry(term_shard_of(&term, m.n_term_shards))
+                .or_insert_with(|| TermShard {
+                    generation: 1,
+                    terms: BTreeMap::new(),
+                })
+                .terms
+                .insert(
+                    term,
+                    TermEntry {
+                        df: p.len() as u32,
+                        postings: Postings::new(p),
+                    },
+                );
+        }
+        let list = |q: &str| {
+            let f = crate::parse_query(q).filter();
+            assert!(crate::type_shards(&m, &f).len() <= f.include.len());
+            let c = crate::type_candidates(&m, &f, &ix.terms, N_CANDIDATES);
+            rerank_filtered(&m, c, &ix.factors, NOW, 10, &f)
+        };
+        let h = list("type:peep");
+        assert!(!h.stale);
+        assert_eq!(ids(&h.hits), [3, 2]);
+        assert!(
+            (h.hits[1].1 - 0.5).abs() < 1e-5,
+            "one half-life: {:?}",
+            h.hits
+        );
+        assert_eq!(ids(&list("type:page").hits), [1, 0]);
+        assert_eq!(ids(&list("type:website").hits), [1, 0, 3, 2]);
+        assert_eq!(ids(&list("type:website -type:peep").hits), [1, 0]);
+        assert_eq!(ids(&list("type:page type:peep").hits), [1, 0, 3, 2]);
+        assert!(list("type:room").hits.is_empty());
+        // A missing type-term shard marks stale.
+        let f = crate::parse_query("type:peep").filter();
+        assert!(crate::type_candidates(&m, &f, &HashMap::new(), 10).stale);
     }
 }

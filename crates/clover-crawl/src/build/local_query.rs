@@ -1,6 +1,8 @@
 //! `clover-search query --built <dir>`: the UI's two-stage query (DESIGN §6) over the shard
 //! files of a build output, reading only the shards each step asks for. Like the UI, an
-//! unfinished last word (no trailing space) is also matched as a prefix.
+//! unfinished last word (no trailing space) is also matched as a prefix, and `type:` /
+//! `-type:` filter by doc kind or source app (a query of only `type:` filters lists
+//! that type's best docs).
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -9,8 +11,9 @@ use anyhow::{Context, Result, ensure};
 use clover_index::{
     DocMeta, DocShard, FactorShard, MANIFEST_SHARD, Manifest, N_CANDIDATES, PrefixShard,
     TOKENIZER_VERSION, TermShard, candidates_weighted, decode, decode_manifest, doc_shard_name,
-    doc_shard_of, doc_shards, expand, factor_shard_name, factor_shards, prefix_shard,
-    prefix_shard_name, query_prefix, rerank, term_shard_name, term_shards, tokenize_query,
+    doc_shard_of, doc_shards, expand, factor_shard_name, factor_shards, known_types,
+    parse_query, prefix_shard, prefix_shard_name, query_prefix, rerank_filtered, term_shard_name,
+    term_shards, tokenize_query, type_candidates, type_shards,
 };
 use serde::de::DeserializeOwned;
 
@@ -29,6 +32,10 @@ pub struct BuiltResults {
     pub stale: bool,
     /// Shard files read, in order (manifest first).
     pub shards_read: Vec<String>,
+    /// `type:` values the index doesn't know; [`Self::known_types`] lists the valid ones.
+    pub unknown_types: Vec<String>,
+    /// Every type the index knows (`clover_index::known_types`).
+    pub known_types: Vec<String>,
 }
 
 /// Search the build in `dir` for `query`, returning the top `k` at time `now_ms`.
@@ -71,8 +78,10 @@ pub fn query_built(dir: &Path, query: &str, k: usize, now_ms: u64) -> Result<Bui
     manifest
         .check()
         .map_err(|e| anyhow::anyhow!("invalid manifest: {e}"))?;
-    let typed = tokenize_query(query);
-    let prefix = query_prefix(query);
+    let parsed = parse_query(query);
+    let filter = parsed.filter();
+    let typed = tokenize_query(&parsed.text);
+    let prefix = query_prefix(&parsed.text);
 
     let mut ps: HashMap<u32, PrefixShard> = HashMap::new();
     if let Some(i) = prefix.as_deref().and_then(|p| prefix_shard(&manifest, p)) {
@@ -83,14 +92,25 @@ pub fn query_built(dir: &Path, query: &str, k: usize, now_ms: u64) -> Result<Bui
     }
     let expanded = expand(&manifest, &typed, prefix.as_deref(), &ps);
 
+    // Without words, the included types' type terms give the candidates.
+    let type_only = expanded.terms.is_empty();
+    let wanted = if type_only {
+        type_shards(&manifest, &filter)
+    } else {
+        term_shards(&manifest, &expanded.names())
+    };
     let mut ts: HashMap<u32, TermShard> = HashMap::new();
-    for i in term_shards(&manifest, &expanded.names()) {
+    for i in wanted {
         let name = term_shard_name(i);
         if let Some(bytes) = load_opt(name.clone())? {
             ts.insert(i, parse(&name, &bytes)?);
         }
     }
-    let mut c = candidates_weighted(&manifest, &expanded.terms, &ts, N_CANDIDATES);
+    let mut c = if type_only {
+        type_candidates(&manifest, &filter, &ts, N_CANDIDATES)
+    } else {
+        candidates_weighted(&manifest, &expanded.terms, &ts, N_CANDIDATES)
+    };
     c.stale |= expanded.stale;
 
     let mut fs: HashMap<u32, FactorShard> = HashMap::new();
@@ -100,7 +120,7 @@ pub fn query_built(dir: &Path, query: &str, k: usize, now_ms: u64) -> Result<Bui
             fs.insert(i, parse(&name, &bytes)?);
         }
     }
-    let ranked = rerank(&manifest, c, &fs, now_ms, k);
+    let ranked = rerank_filtered(&manifest, c, &fs, now_ms, k, &filter);
 
     let mut ds: HashMap<u32, DocShard> = HashMap::new();
     for j in doc_shards(&manifest, &ranked) {
@@ -125,5 +145,7 @@ pub fn query_built(dir: &Path, query: &str, k: usize, now_ms: u64) -> Result<Bui
         hits,
         stale,
         shards_read: read,
+        unknown_types: parsed.unknown_types(&manifest),
+        known_types: known_types(&manifest),
     })
 }

@@ -3,7 +3,9 @@
 //! manifest → prefix shard (completions of an unfinished last word, OR-ed in at
 //! a lower weight) → term shards → top [`N_CANDIDATES`] by the postings' proxy →
 //! factor shards (doc lengths, PageRank, freshness) → exact BM25 and rerank →
-//! doc shards for the top [`RESULTS`]. Every shard is verified
+//! doc shards for the top [`RESULTS`]. `type:` / `-type:` filters are applied
+//! at the rerank; a query of only `type:` filters takes its candidates from the
+//! types' synthetic terms instead of words. Every shard is verified
 //! against the publisher key before it is decoded, and kept for the session.
 //!
 //! Two kinds of trouble, handled differently:
@@ -25,8 +27,9 @@ use clover_index::{
     DocMeta, DocShard, Expanded, FORMAT_VERSION, FactorShard, MANIFEST_SHARD, Manifest,
     ManifestError, N_CANDIDATES, PrefixShard, TOKENIZER_VERSION, TermShard, candidates_weighted,
     completions, decode, decode_manifest, doc_shard_name, doc_shard_of, doc_shards, expand,
-    factor_shard_name, factor_shards, prefix_shard, prefix_shard_name, query_prefix, rerank,
-    term_shard_name, term_shards, tokenize_query,
+    factor_shard_name, factor_shards, known_types, parse_query, prefix_shard, prefix_shard_name,
+    query_prefix, rerank_filtered, term_shard_name, term_shards, tokenize_query, type_candidates,
+    type_shards,
 };
 use ed25519_dalek::VerifyingKey;
 use freenet_stdlib::prelude::ContractInstanceId;
@@ -100,6 +103,8 @@ pub struct Outcome {
     /// updating".
     pub stale: bool,
     pub manifest: Manifest,
+    /// The query's `type:` values this index doesn't know.
+    pub unknown_types: Vec<String>,
 }
 
 #[derive(Default)]
@@ -151,18 +156,31 @@ impl<F: Fetch> Engine<F> {
             }
         };
 
-        let expanded = self.expand_query(&manifest, query, &mut progress).await?;
-        let ids = term_shards(&manifest, &expanded.names());
+        let parsed = parse_query(query);
+        let filter = parsed.filter();
+        let unknown_types = parsed.unknown_types(&manifest);
+        let expanded = self.expand_query(&manifest, &parsed.text, &mut progress).await?;
+        // Without words, the included types' type terms give the candidates.
+        let type_only = expanded.terms.is_empty();
+        let ids = if type_only {
+            type_shards(&manifest, &filter)
+        } else {
+            term_shards(&manifest, &expanded.names())
+        };
         self.load_all(ids, term_shard_name, |c| &mut c.terms, Stage::Terms, &mut progress)
             .await?;
-        let mut cands =
-            candidates_weighted(&manifest, &expanded.terms, &self.cache.borrow().terms, N_CANDIDATES);
+        let mut cands = if type_only {
+            type_candidates(&manifest, &filter, &self.cache.borrow().terms, N_CANDIDATES)
+        } else {
+            candidates_weighted(&manifest, &expanded.terms, &self.cache.borrow().terms, N_CANDIDATES)
+        };
         cands.stale |= expanded.stale;
 
         let ids = factor_shards(&manifest, &cands);
         self.load_all(ids, factor_shard_name, |c| &mut c.factors, Stage::Factors, &mut progress)
             .await?;
-        let ranked = rerank(&manifest, cands, &self.cache.borrow().factors, now_ms, RESULTS);
+        let ranked =
+            rerank_filtered(&manifest, cands, &self.cache.borrow().factors, now_ms, RESULTS, &filter);
 
         let ids = doc_shards(&manifest, &ranked);
         self.load_all(ids, doc_shard_name, |c| &mut c.docs, Stage::Docs, &mut progress)
@@ -181,24 +199,34 @@ impl<F: Fetch> Engine<F> {
                 None => stale = true,
             }
         }
-        Ok(Outcome { hits, stale, manifest })
+        Ok(Outcome { hits, stale, manifest, unknown_types })
+    }
+
+    /// The manifest, fetched unless cached.
+    async fn manifest_or_load(&self) -> Result<Manifest, SearchError> {
+        if let Some(m) = self.manifest() {
+            return Ok(m);
+        }
+        let m = self.load_manifest().await?;
+        self.cache.borrow_mut().manifest = Some(m.clone());
+        Ok(m)
+    }
+
+    /// Every type the index knows (kinds, then its apps), for `type:`
+    /// autocomplete. Fetches the manifest unless cached.
+    pub async fn types(&self) -> Result<Vec<String>, SearchError> {
+        Ok(known_types(&self.manifest_or_load().await?))
     }
 
     /// Completions of `query`'s unfinished last word (none after a trailing
     /// space), most frequent first, for the autocomplete list. Fetches the
-    /// manifest and one prefix shard unless cached.
+    /// manifest and one prefix shard unless cached. `type:` filters are not
+    /// words: they are left out first.
     pub async fn complete(&self, query: &str) -> Result<Vec<String>, SearchError> {
-        let Some(prefix) = query_prefix(query) else {
+        let Some(prefix) = query_prefix(&parse_query(query).text) else {
             return Ok(vec![]);
         };
-        let manifest = match self.manifest() {
-            Some(m) => m,
-            None => {
-                let m = self.load_manifest().await?;
-                self.cache.borrow_mut().manifest = Some(m.clone());
-                m
-            }
-        };
+        let manifest = self.manifest_or_load().await?;
         self.load_prefix(&manifest, &prefix, &mut |_| {}).await?;
         Ok(completions(&manifest, &prefix, &self.cache.borrow().prefixes).terms)
     }
@@ -333,7 +361,7 @@ pub(crate) mod tests {
     }
 
     impl Mem {
-        fn put<T: serde::Serialize>(&mut self, name: &str, payload: &T) {
+        pub(crate) fn put<T: serde::Serialize>(&mut self, name: &str, payload: &T) {
             let state = shard::sign(&sk(), name, NOW, &encode(payload));
             self.states.insert(shard::instance_id(&CODE, &sk().verifying_key(), name), state);
         }
@@ -373,6 +401,7 @@ pub(crate) mod tests {
                 doc: vec![generation; 2],
                 prefix: vec![generation; 2],
             },
+            apps: clover_index::BUILTIN_APPS.iter().map(|a| a.to_string()).collect(),
         };
         let mut mem = Mem::default();
         let mut terms: BTreeMap<String, Vec<Posting>> = BTreeMap::new();
@@ -390,7 +419,13 @@ pub(crate) mod tests {
                 let proxy = quantize_proxy(proxy(tf, dl));
                 terms.entry(t).or_default().push(Posting { doc: id, tf, proxy });
             }
-            let f = Factors { pagerank: quantize_pagerank(*pr), kind: DocKind::Page, ts: None, dl };
+            let f = Factors {
+                pagerank: quantize_pagerank(*pr),
+                kind: DocKind::Page,
+                ts: None,
+                dl,
+                app: Some(0),
+            };
             factors
                 .entry(factor_shard_of(id, 2))
                 .or_insert_with(|| FactorShard { generation, docs: BTreeMap::new() })
@@ -473,7 +508,7 @@ pub(crate) mod tests {
         assert!(none.hits.is_empty());
     }
 
-    fn manifest_of(mem: &Mem) -> Manifest {
+    pub(crate) fn manifest_of(mem: &Mem) -> Manifest {
         let vk = sk().verifying_key();
         let state = &mem.states[&shard::instance_id(&CODE, &vk, MANIFEST_SHARD)];
         decode(shard::verify(&vk, MANIFEST_SHARD, state).unwrap().payload).unwrap()
@@ -640,5 +675,25 @@ pub(crate) mod tests {
         assert_eq!(block_on(engine.search("fre", NOW, |_| {})).unwrap_err(), fetch_err);
         // A finished word needs no prefix shard.
         assert_eq!(titles(&block_on(engine.search("freenet ", NOW, |_| {})).unwrap()), ["freenet"]);
+    }
+
+    #[test]
+    fn type_filters() {
+        let mem = publish(&[("freenet search", 0.0), ("freenet node", 1.0), ("cooking", 0.0)], 1);
+        let engine = Engine::new(&mem, sk().verifying_key(), CODE);
+        let search = |q: &str| block_on(engine.search(q, NOW, |_| {})).unwrap();
+        assert_eq!(titles(&search("type:page freenet")), ["freenet node", "freenet search"]);
+        assert_eq!(titles(&search("type:website freenet")), ["freenet node", "freenet search"]);
+        assert!(titles(&search("type:peep freenet")).is_empty());
+        assert!(titles(&search("-type:website freenet")).is_empty());
+        let o = search("type:Nope freenet");
+        assert!(o.hits.is_empty());
+        assert_eq!(o.unknown_types, ["nope"]);
+        assert!(search("type:page freenet").unknown_types.is_empty());
+        // Words are still prefix-matched after a filter; the filter isn't a word.
+        assert_eq!(titles(&search("type:page cook")), ["cooking"]);
+        assert!(block_on(engine.complete("type:pa")).unwrap().is_empty());
+        assert_eq!(block_on(engine.complete("type:page coo")).unwrap(), ["cook"]);
+        assert!(block_on(engine.types()).unwrap().contains(&"freenames".to_string()));
     }
 }

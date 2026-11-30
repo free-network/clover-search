@@ -493,6 +493,14 @@ async fn main() -> Result<()> {
             if r.stale {
                 println!("(index updating: shards from different generations)");
             }
+            if !r.unknown_types.is_empty() {
+                println!(
+                    "unknown type{} {}; valid types: {}",
+                    if r.unknown_types.len() == 1 { "" } else { "s" },
+                    r.unknown_types.join(", "),
+                    r.known_types.join(", ")
+                );
+            }
             if r.hits.is_empty() {
                 println!("no results");
             }

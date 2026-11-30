@@ -513,6 +513,9 @@ fn new_doc_changes_only_its_terms_shards() {
         term_shard_name(term_shard_of("zebra", n_term)),
         factor_shard_name(factor_shard_of(id, n_factor)),
         doc_shard_name(doc_shard_of(id, n_doc)),
+        // The new page is listed under its kind and its app.
+        term_shard_name(term_shard_of(&clover_index::type_term("page"), n_term)),
+        term_shard_name(term_shard_of(&clover_index::type_term("website"), n_term)),
     ];
     expected.extend(
         ["ze", "zeb", "zebr"]
@@ -651,4 +654,129 @@ fn prefix_shards_and_prefix_queries() {
     let r = query_built(&c.out(), "freenet", 10, NOW).unwrap();
     assert!(r.stale);
     assert_eq!(r.hits.len(), 2);
+}
+
+/// Add contract `id`, processed as `kind`, with `docs`.
+fn add_contract(c: &Crawl, id: &str, kind: &str, docs: &[Doc]) -> Vec<u32> {
+    let mut store = Store::open(&c.crawl_db(), &c.db()).unwrap();
+    store.add_seed(id).unwrap();
+    let keys: Vec<String> = docs.iter().map(|d| d.item_key.clone()).collect();
+    let ids = store.assign_doc_ids(id, &keys).unwrap();
+    let rows: Vec<DocRow> = docs
+        .iter()
+        .zip(&ids)
+        .map(|(d, doc_id)| DocRow {
+            doc_id: *doc_id,
+            item_key: d.item_key.clone(),
+            kind: "page".into(),
+            hash: "h".into(),
+        })
+        .collect();
+    store
+        .record_processed(&ProcessedOutcome {
+            id,
+            kind,
+            state_hash: "s",
+            now: 0,
+            docs: &rows,
+            links: &[],
+            title: None,
+            aliases: &[],
+            code_links: &[],
+            app_code: &[],
+        })
+        .unwrap();
+    drop(store);
+    let index = TextIndex::open(&c.index()).unwrap();
+    let mut w = index.writer().unwrap();
+    for (doc_id, d) in ids.iter().zip(docs) {
+        index.upsert(&w, *doc_id, id, d, &[], &[]).unwrap();
+    }
+    w.commit().unwrap();
+    ids.into_iter().map(|i| i as u32).collect()
+}
+
+/// `type:` search over a build: the app table, each doc's app in the factor shards,
+/// the type terms, and `query --built` with and without words.
+#[test]
+fn types_app_table_and_type_queries() {
+    let c = crawl();
+    // A Freebird peep, an app-owned record of the app shipped by site A (aliases
+    // "bob/search" and "alice/search": the shortest names it), and an app-owned
+    // contract whose app is unknown.
+    let mut peep = doc("E/peep", "", "freenet hello from freebird", Some("alice"));
+    peep.kind = extract::DocKind::Peep;
+    add_contract(&c, "E", "freebird-feed", &[peep]);
+    let mut rec = doc("F/rec", "Record", "freenet app record", None);
+    rec.kind = extract::DocKind::App;
+    let f_ids = add_contract(&c, "F", "app-owned", &[rec.clone()]);
+    let mut orphan = rec;
+    orphan.item_key = "G/rec".into();
+    orphan.link = "freenet:G/rec".into();
+    let g_ids = add_contract(&c, "G", "app-owned", &[orphan]);
+    Connection::open(c.crawl_db())
+        .unwrap()
+        .execute_batch(
+            "UPDATE contracts SET code_hash = 'HF' WHERE id = 'F';
+             UPDATE contracts SET code_hash = 'HG' WHERE id = 'G';",
+        )
+        .unwrap();
+    Connection::open(c.db())
+        .unwrap()
+        .execute_batch("INSERT INTO app_code VALUES ('HF', 'A', 'app.wasm', 'high')")
+        .unwrap();
+
+    let state = BuildState::open_in_memory().unwrap();
+    let report = run_build(&c, &state, NOW).unwrap();
+    let mut apps: Vec<String> = BUILTIN_APPS.iter().map(|a| a.to_string()).collect();
+    apps.push("bob-search".into());
+    assert_eq!(report.apps, apps);
+    assert_eq!(report.docs_without_app, 1);
+    // Kinds page, peep, app; apps website, freebird, bob-search.
+    assert_eq!(report.n_type_terms, 6);
+
+    let read = |name: &str| std::fs::read(c.out().join(name)).unwrap();
+    let m: Manifest = clover_index::decode_manifest(&read(MANIFEST_SHARD)).unwrap();
+    assert_eq!(m.apps, apps);
+    let factors: FactorShard = clover_index::decode(&read("f/0")).unwrap();
+    assert_eq!(factors.docs[&f_ids[0]].app, Some(6));
+    assert_eq!(factors.docs[&g_ids[0]].app, None);
+    let terms: TermShard = clover_index::decode(&read("t/0")).unwrap();
+    let website = &terms.terms[&clover_index::type_term("website")];
+    assert_eq!(website.df, 3, "A/search, A/cook, B/blog");
+    // Type terms are not completions.
+    let prefixes: PrefixShard = clover_index::decode(&read("p/0")).unwrap();
+    assert!(
+        prefixes
+            .prefixes
+            .values()
+            .flatten()
+            .all(|t| !t.starts_with(TYPE_TERM_PREFIX))
+    );
+
+    let links = |q: &str| -> Vec<String> {
+        let r = query_built(&c.out(), q, 10, NOW).unwrap();
+        assert!(r.unknown_types.is_empty(), "{q}: {:?}", r.unknown_types);
+        r.hits.into_iter().map(|h| h.doc.link).collect()
+    };
+    assert_eq!(links("type:peep"), ["freenet:E/peep"]);
+    assert_eq!(links("type:freebird"), ["freenet:E/peep"]);
+    let mut all_web = links("type:website");
+    all_web.sort();
+    assert_eq!(all_web, ["freenet:A/cook", "freenet:A/search", "freenet:B/blog"]);
+    assert_eq!(links("type:website freenet"), ["freenet:A/search", "freenet:B/blog"]);
+    assert_eq!(links("type:bob-search freenet"), ["freenet:F/rec"]);
+    assert_eq!(links("type:app"), ["freenet:F/rec", "freenet:G/rec"]);
+    assert_eq!(
+        links("freenet -type:website -type:app"),
+        ["freenet:E/peep"]
+    );
+    assert_eq!(links("type:peep type:bob-search freenet").len(), 2);
+    assert!(links("type:river").is_empty(), "known, but no docs");
+
+    let r = query_built(&c.out(), "type:nope freenet", 10, NOW).unwrap();
+    assert!(r.hits.is_empty());
+    assert_eq!(r.unknown_types, ["nope"]);
+    assert!(r.known_types.contains(&"peep".to_string()));
+    assert!(r.known_types.contains(&"bob-search".to_string()));
 }

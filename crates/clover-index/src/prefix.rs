@@ -223,6 +223,7 @@ mod tests {
                 doc: vec![generation],
                 prefix: vec![generation; n as usize],
             },
+            apps: vec![],
         }
     }
 

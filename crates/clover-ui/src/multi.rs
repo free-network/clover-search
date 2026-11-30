@@ -14,11 +14,15 @@
 //! the link. Order: normalized score, then the number of indexes that found
 //! the link, then the rank within the index that gave the score, then
 //! trust-list order. The top [`RESULTS`] are kept.
+//!
+//! **Types.** Each index filters `type:` with its own manifest's app table;
+//! an index lacking a type just finds nothing for it. A type is reported as
+//! unknown only when no index that answered knows it.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use clover_index::DocMeta;
+use clover_index::{DocMeta, known_types};
 use futures::future::join_all;
 
 use crate::engine::{Engine, Fetch, Hit, Outcome, RESULTS, SearchError, Stage};
@@ -56,6 +60,27 @@ impl Search {
             .iter()
             .map(|i| i.result.as_ref().err().map(|e| (&i.publisher, e)))
             .collect()
+    }
+
+    /// The query's `type:` values that no index that answered knows (empty if
+    /// one does, or none answered), and every type those indexes know, in
+    /// trust-list order without repeats: for the "unknown type" notice.
+    pub fn unknown_types(&self) -> (Vec<String>, Vec<String>) {
+        let answered: Vec<&Outcome> = self.indexes.iter().filter_map(|i| i.result.as_ref().ok()).collect();
+        let mut unknown: Vec<String> = match answered.first() {
+            Some(o) => o.unknown_types.clone(),
+            None => return (vec![], vec![]),
+        };
+        unknown.retain(|t| answered.iter().all(|o| o.unknown_types.contains(t)));
+        let mut known: Vec<String> = vec![];
+        for o in &answered {
+            for t in known_types(&o.manifest) {
+                if !known.contains(&t) {
+                    known.push(t);
+                }
+            }
+        }
+        (unknown, known)
     }
 }
 
@@ -298,5 +323,38 @@ mod tests {
         let bad = [hit("gopher://x", "g", 1.0)];
         let m = merge(&[&bad, &bad], 20);
         assert_eq!(view(&m), [("g", 1.0, vec![0, 1])]);
+    }
+
+    #[test]
+    fn unknown_types_only_when_no_index_knows_them() {
+        use futures::executor::block_on;
+
+        use crate::engine::tests::{CODE, NOW, manifest_of, publish, sk};
+
+        let mut a = publish(&[("freenet search", 0.0)], 1);
+        let mut m = manifest_of(&a);
+        m.apps.push("freefold".into());
+        a.put(clover_index::MANIFEST_SHARD, &m);
+        let b = publish(&[("freenet node", 0.0)], 2);
+        let e_a = Engine::new(&a, sk().verifying_key(), CODE);
+        let e_b = Engine::new(&b, sk().verifying_key(), CODE);
+        let p = |n: u8, label: &str| Publisher { vk: [n; 32], label: Some(label.into()) };
+        let indexes = [(p(0, "a"), &e_a), (p(1, "b"), &e_b)];
+
+        let s = block_on(search_all(&indexes, "type:freefold type:nope freenet", NOW, |_, _| {}));
+        assert!(s.all_failed().is_none());
+        let b_outcome = s.indexes[1].result.as_ref().unwrap();
+        assert_eq!(b_outcome.unknown_types, ["freefold", "nope"]);
+        let (unknown, known) = s.unknown_types();
+        assert_eq!(unknown, ["nope"], "index a knows freefold");
+        assert!(known.contains(&"freefold".to_string()) && known.contains(&"peep".to_string()));
+        assert_eq!(known.iter().filter(|t| *t == "website").count(), 1);
+
+        // The test docs are website pages: type:page and type:website find them,
+        // type:peep finds nothing, in both indexes.
+        let s = block_on(search_all(&indexes, "type:website freenet", NOW, |_, _| {}));
+        assert_eq!(s.hits[0].found_by, [0, 1]);
+        let s = block_on(search_all(&indexes, "freenet -type:page", NOW, |_, _| {}));
+        assert!(s.hits.is_empty() && s.unknown_types().0.is_empty());
     }
 }

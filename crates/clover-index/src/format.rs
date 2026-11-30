@@ -22,8 +22,10 @@ pub const MANIFEST_SHARD: &str = "manifest";
 /// version. 1 (implied by a manifest without `format_version`): postings carried BM25
 /// scores quantized against `score_max`. 2: postings carry weighted term frequencies
 /// and a doc-local proxy, and BM25 is computed at query time (DESIGN §4). 3: adds the
-/// prefix shards `p/<i>` (completions for prefix search) and their manifest entries.
-pub const FORMAT_VERSION: u32 = 3;
+/// prefix shards `p/<i>` (completions for prefix search) and their manifest entries. 4:
+/// adds the source-app table [`Manifest::apps`], each doc's app ([`Factors::app`]) and
+/// the synthetic type terms ([`crate::type_term`]) for `type:` searches.
+pub const FORMAT_VERSION: u32 = 4;
 
 /// Format version of a manifest that predates the `format_version` field.
 fn format_version_1() -> u32 {
@@ -89,6 +91,10 @@ pub struct Manifest {
     pub built_at: u64,
     /// The generation every shard is expected to carry.
     pub shard_generations: ShardGenerations,
+    /// Source apps of the docs, the targets of [`Factors::app`]: the built-in apps
+    /// ([`crate::BUILTIN_APPS`]) in their fixed order, then the slugs
+    /// ([`crate::app_slug`]) of the app-owned contracts' apps that have docs, sorted.
+    pub apps: Vec<String>,
 }
 
 /// For each shard kind, indexed by shard number, the generation in which that shard's
@@ -121,6 +127,18 @@ impl Manifest {
                 &self.shard_generations.prefix,
             ),
         ];
+        let mut apps: Vec<&String> = self.apps.iter().collect();
+        apps.sort();
+        apps.dedup();
+        if apps.len() != self.apps.len() {
+            return Err("the app table lists an app twice".into());
+        }
+        if self.apps.iter().any(|a| a.is_empty()) {
+            return Err("the app table has an empty name".into());
+        }
+        if self.apps.len() > usize::from(u16::MAX) + 1 {
+            return Err(format!("{} apps do not fit u16 indexes", self.apps.len()));
+        }
         for (kind, n, gens) in kinds {
             if n == 0 {
                 return Err(format!("{kind} shard count is zero"));
@@ -336,6 +354,9 @@ pub struct Factors {
     /// Weighted doc length: the sum over fields of the field's token count times its
     /// weight, the length BM25 normalizes `tf` by.
     pub dl: u32,
+    /// The doc's source app: an index into [`Manifest::apps`]. `None` for a doc of an
+    /// app-owned contract whose app is no longer known.
+    pub app: Option<u16>,
 }
 
 /// Map a normalized PageRank in `[0, 1]` linearly to a byte (out-of-range clamps).
@@ -356,6 +377,27 @@ pub enum DocKind {
     Room,
     /// A record from an app-owned contract's state (generic extractor). Not decayed.
     App,
+}
+
+impl DocKind {
+    pub const ALL: [DocKind; 5] = [
+        DocKind::Page,
+        DocKind::Peep,
+        DocKind::Profile,
+        DocKind::Room,
+        DocKind::App,
+    ];
+
+    /// Lowercase name: the `type:` value and the result badge.
+    pub fn name(self) -> &'static str {
+        match self {
+            DocKind::Page => "page",
+            DocKind::Peep => "peep",
+            DocKind::Profile => "profile",
+            DocKind::Room => "room",
+            DocKind::App => "app",
+        }
+    }
 }
 
 /// BM25 parameters. Fixed, because the postings' proxy is computed with them.
@@ -485,6 +527,7 @@ mod tests {
                 doc: vec![2; 16],
                 prefix: vec![5, 6],
             },
+            apps: vec!["website".into(), "freefold".into()],
         };
         assert_eq!(decode::<Manifest>(&encode(&m)).unwrap(), m);
         assert_eq!(decode_manifest(&encode(&m)).unwrap(), m);
@@ -510,6 +553,9 @@ mod tests {
                 .unwrap_err()
                 .contains("3 prefix shard generations for 2")
         );
+        let mut bad = m.clone();
+        bad.apps.push("website".into());
+        assert!(bad.check().unwrap_err().contains("twice"));
         let mut bad = m;
         bad.n_term_shards = 0;
         assert!(bad.check().is_err());
@@ -666,6 +712,7 @@ mod tests {
                         kind: DocKind::Page,
                         ts: None,
                         dl: 0,
+                        app: Some(3),
                     },
                 ),
                 (
@@ -675,6 +722,7 @@ mod tests {
                         kind: DocKind::Peep,
                         ts: Some(1_790_000_000_000),
                         dl: u32::MAX,
+                        app: None,
                     },
                 ),
             ]),
