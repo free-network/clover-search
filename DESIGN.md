@@ -49,10 +49,11 @@ possible later step.
 ## 2. Components
 
 ```
-seeds ──► crawler ──► SQLite (frontier, contracts, docs, edges)
-            │ WS API of our own node                │
-            ▼                                       ▼
-      extractors (by type)                    index builder
+seeds ──► crawler ──► crawl data (frontier, raw blobs) ──reprocess──┐
+            │ WS API of our own node                                  ▼
+            ▼                              processed data (docs, edges, tantivy)
+      extractors (by type)                                            │
+                                                               index builder
                                                    │
                                      shards + manifest (signed)
                                                    │
@@ -66,16 +67,17 @@ Workspace crates (Rust; River and Freebird provide Rust types):
 | Crate | Role |
 |---|---|
 | `clover-index` | Index format, tokenizer, query and ranking. Used by the builder, the CLI and the UI (compiled to wasm), so all three rank identically |
-| `clover-crawl` | Frontier, fetcher, extractors, SQLite store (crawl state), tantivy (doc text, BM25) |
-| `clover-search` (bin, in `crates/clover`) | `crawl`, `build`, `publish`, `query` (local), `seeds` |
+| `clover-crawl` | Frontier, fetcher, extractors, SQLite stores (crawl and processed), tantivy (doc text, BM25) |
+| `clover-search` (bin, in `crates/clover`) | `crawl`, `reprocess`, `migrate-layout`, `build`, `publish`, `query` (local), `seeds`, `sources`, `blobs` |
 | `clover-ui` | Dioxus search UI, deployed with `deploy-tool` from `~/freenet-shared` (`type = "dioxus"`) |
 | `signed-shard-contract` | Lives in `~/freenet-shared`; reusable by other publishers |
 
 ## 3. Crawler
 
-**Store.** SQLite (`rusqlite`), with schema changes as migrations
-(`rusqlite_migration`). Next to it is a content-addressed blob store,
-`data/blobs/<first 2 hex>/<blake3 hex>.zst`, holding zstd-compressed raw
+**Store.** Two SQLite databases (`rusqlite`), each with its own schema
+migrations (`rusqlite_migration`); see "Crawled vs processed data" below for
+what goes where. Next to the crawl database is a content-addressed blob store,
+`data/crawl/blobs/<first 2 hex>/<blake3 hex>.zst`, holding zstd-compressed raw
 bytes. Each contract points at its latest state blob and its code blob. This applies to
 **every** fetched contract, whatever its kind, including unknown, noindex and
 encrypted ones (those are stored but never decoded). The bytes are stored
@@ -83,24 +85,33 @@ before extraction, so a failed extraction still leaves them on disk. A
 wasm shared by many contracts is stored once. A state blob is deleted when it
 is replaced and no other contract references it.
 
-* `contracts(id, code_hash, kind, state_hash, fetched_at, next_fetch, depth, found_via, status)`
-* `docs(doc_id, contract_id, item_key, kind, hash)` — doc ids and change detection; the text itself lives in tantivy (§5)
-* `edges(src_contract, dst_contract)` — the link graph, used for PageRank
+`crawl.sqlite`:
+* `contracts(id, code_hash, fetched_at, next_fetch, depth, found_via, status,
+  seed, failures, state_blob, code_blob, params)` — the frontier, schedule and
+  back-off; `params` are the instance parameters from the GET that returned the code
+* `doc_ids(doc_id, contract_id, item_key)` — the doc id registry (see below)
 * `blocklist(contract_id | author, reason)`
-* `freebird_authors(contract_id, author)` — the author of each Freebird feed and
-  inbox, learnt from directories, inboxes, feeds and the GET's params
-* `river_rooms(room_id, owner_vk)` — River room owners (seeds, invites, Atlas, params)
 * `pointer_floors(pointer_id, version, code_hash)` — anti-rollback floor of each
   resolved pointer record
-* `sources(contract_id, repo_url, method, confidence)` and
-  `code_search(contract_id, searched_at, result_json)` — see "Code links and sources"
+* `code_search(contract_id, searched_at, result_json)` — see "Code links and sources"
+* `migrated_freebird_authors`, `migrated_river_rooms`, `migrated_freenames_zones`
+  — filled only by `migrate-layout` (see below)
+
+`processed.sqlite`:
+* `processed(contract_id, kind, state_hash, title)` — the classification and the
+  state hash the contract's processed data comes from
+* `docs(doc_id, contract_id, item_key, kind, hash)` — change detection; the text itself lives in tantivy (§5)
+* `edges(src_contract, dst_contract)` — the link graph, used for PageRank
+* `aliases`, `code_links`, `app_code` — see the extractors and "Apps without source"
+* `freebird_authors(contract_id, author)` — the author of each Freebird feed and
+  inbox, learnt from directories, inboxes, feeds and the params
+* `river_rooms(room_id, owner_vk)` — River room owners (seeds, invites, Atlas, params)
+* `freenames_zones(zone_id, persona)` — the owner persona of each zone
+* `sources(contract_id, repo_url, method, confidence)` — see "Code links and sources"
 
 **Rebuilding the local index.** A tantivy schema change (e.g. the `source`
 field) makes the old index unreadable; `TextIndex::open` fails and says so.
-Rebuild by deleting the index directory and making every contract re-extract:
-`rm -r data/index && sqlite3 data/clover.sqlite "UPDATE contracts SET
-state_hash = NULL, next_fetch = NULL; UPDATE docs SET hash = ''"`, then
-`clover-search crawl`. This re-fetches everything.
+Rebuild with `clover-search reprocess --force`, offline.
 
 **Pointers.** At the start of every run the crawler GETs River's
 `river.room-contract` pointer and Atlas's `atlas.index-contract` pointer
@@ -128,6 +139,56 @@ be thrown away and rebuilt without re-crawling (user decision, 2026-11-30):
   `reprocess` must give the same result as the original crawl.
 * Build outputs (`data/build/`, `build.sqlite`) are derived from processed
   data and are disposable too.
+
+How it is implemented:
+* **One processing path.** The crawl loop and `reprocess` both call
+  `Crawler::process(id, code_hash, state, params)`: classify, extract,
+  enqueue what the contract leads to, index, write the processed data. The
+  crawl keeps extracting while it crawls (that is how it discovers contracts).
+* **Write order per fetch:** blobs and params, then the crawl database's fetch
+  record (status, schedule, newly discovered contracts), then tantivy, then
+  the processed database. A crash in between leaves the processed data of
+  that contract stale. The crawler skips an unchanged state only when the
+  processed database says it was processed at that state hash, so the next
+  fetch repairs it; so does `reprocess`.
+* **Doc ids** have to stay stable for the published doc shards (§5), and
+  across `rm -rf data/processed && reprocess`. They are allocated in a
+  registry in `crawl.sqlite`, `doc_ids(doc_id, contract_id, item_key)`, once
+  per item key and never reused, and processing (crawl or reprocess) looks
+  them up there. A doc that disappears and comes back keeps its id.
+* **Reprocess order:** the River and Atlas pointers (from their stored state),
+  then the `seeds.toml` River owners; then websites; the FreeNames registry;
+  zones; Freebird directories and inboxes; feeds; Atlas indexes; app-owned and
+  unknown contracts; River rooms last (an owner without stored params comes
+  from invites anywhere). Each step goes by contract id. The `known` sources
+  come from `seeds.toml` first; the `code-search` sources are derived from the
+  cache at the end. Contracts whose extractor fails are logged and counted,
+  as in the crawl. `reprocess` refuses a non-empty processed dir unless given
+  `--force`, which deletes it. It writes to the crawl database only what
+  processing always writes there: contracts it leads to are added to the
+  frontier, the Atlas pointer floor and the Atlas index seed.
+* **Order-dependent results.** The crawl can see contracts in any order, and
+  some derived values are not revisited when a later contract changes them:
+  an app-owned doc's title uses the app's label (alias or site title) as it
+  was when the doc was extracted. `reprocess` gives the value for the final
+  state, which the crawl reaches only after re-extracting that contract.
+* **CLI paths:** `--data-dir` (default `data`) holds `crawl/`, `processed/`,
+  `build/` and `build.sqlite`; `--crawl-dir`, `--processed-dir` and
+  `--build-dir` override each. `build` reads `processed.sqlite` with
+  `crawl.sqlite` attached (contracts, blocklist).
+* **`clover-search migrate-layout`** turns a single-database data dir
+  (`data/clover.sqlite`, schema version 3, and `data/blobs/`) into the new
+  layout: it copies the original data (contracts with their schedule, status
+  and blob references, doc ids with the id counter, the blocklist, pointer
+  floors, cached code searches) into `data/crawl/crawl.sqlite`, and moves
+  `data/blobs/` to `data/crawl/blobs/`. Derived tables are not copied; run
+  `reprocess`. Contract parameters were not stored in that layout, so the
+  Freebird authors, River room owners and zone personas the old crawl had
+  learnt (partly from params) are kept in the `migrated_*` tables and loaded
+  into the processed tables before every crawl or reprocess. The old
+  `clover.sqlite` and `index/` are left in place for the user to delete. Any
+  command that opens the crawl database refuses to start while
+  `data/clover.sqlite` exists and `data/crawl/crawl.sqlite` does not.
 
 **Fetching.**
 
@@ -341,8 +402,9 @@ pure-Rust `ruzstd`. Both use the same format.
 * **Shard counts** are powers of two, chosen so that p95 shard size is
   ≤ 512 KB after compression. A count only grows, and only in a new
   generation.
-* **Doc ids** are dense and stable across builds: a `doc_key → doc_id` map
-  lives in SQLite, and freed ids are reused only after a full rebuild.
+* **Doc ids** are dense and stable across builds: the `doc_ids` registry in
+  `crawl.sqlite` maps `(contract, item key)` to a doc id once and for all;
+  ids are never reused (§3, "Crawled vs processed data").
 * **Links:**
   * pages: `freenet:<site-id>/<path>`
   * peeps: `freenet:<freebird-webapp-id>/…` (whatever deep-link form Freebird
@@ -638,9 +700,9 @@ Smaller choices made during implementation and accepted in bulk
 * Re-crawl intervals of the other kinds: Freebird feeds and directories and
   FreeNames hourly; Freebird inboxes, River rooms, the Atlas index and the
   pointers (also re-read at every run start) daily.
-* A Freebird feed's author comes from the GET's params when the code came
-  with it, else from `freebird_authors`; with neither the feed fails. A River
-  room's owner comes the same way from its params (CBOR
+* A Freebird feed's author comes from the params stored from the GET that
+  returned the code, else from `freebird_authors`; with neither the feed
+  fails. A River room's owner comes the same way from its params (CBOR
   `ChatRoomParametersV1`, which the room id is derived from), else
   `river_rooms`.
 * River room links and invite codes are looked for in the title and text of
@@ -658,9 +720,17 @@ Smaller choices made during implementation and accepted in bulk
   node-cache query is fatal.
 * Errors fetching or extracting one contract are logged and backed off.
   Store and index errors are fatal.
-* Doc ids come from `AUTOINCREMENT` and are never reused.
-* Noindex docs get no doc row, but their links and edges are kept.
-* tantivy commits per contract, before SQLite records the fetch.
+* Doc ids come from `AUTOINCREMENT` in the `doc_ids` registry and are never
+  reused.
+* Noindex docs get no doc row (and no doc id), but their links and edges are
+  kept.
+* tantivy commits per contract, after the crawl database records the fetch
+  and before the processed database records the result.
+* Contract parameters are stored as a `params` column of `contracts` (not a
+  blob), set from every GET that returns the code.
+* The processed database is attached to the crawl database's connection
+  (`processed_db`); table names differ between the two. A write touching both
+  is two transactions, crawl first.
 * `seeds add` writes to the database; `seeds.toml` is read at the start of
   every crawl.
 * The blocklist is applied by contract id when crawling, and by author when
