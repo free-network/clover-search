@@ -1,6 +1,7 @@
 //! clover-search's search UI, a Dioxus web app served by the user's own
-//! Freenet node. It fetches signed index shards over the node's WebSocket API
-//! and ranks in the browser (DESIGN §6). See README.md for building.
+//! Freenet node. It fetches the signed index manifest and the content-addressed
+//! chunks it lists over the node's WebSocket API and ranks in the browser
+//! (DESIGN §6, §12). See README.md for building.
 
 // Natively only the tests use the pure modules.
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
@@ -18,7 +19,7 @@ mod app;
 #[cfg(target_arch = "wasm32")]
 mod node;
 
-/// `PUBLISHER_VK` and `SHARD_CODE_HASH`, from the build environment.
+/// `PUBLISHER_VK`, `SHARD_CODE_HASH` and `CHUNK_CODE_HASH`, from the build environment.
 #[cfg(clover_config)]
 #[allow(dead_code)] // native builds only use them in tests
 mod config {
@@ -59,11 +60,12 @@ mod tests {
             value("CLOVER_PUBLISHER_VK"),
             bs58::encode(vk.as_bytes()).into_string()
         );
-        assert_eq!(
-            bs58::decode(value("CLOVER_SHARD_CODE_HASH"))
-                .into_vec()
-                .unwrap(),
-            [0; 32]
-        );
+        for var in ["CLOVER_SHARD_CODE_HASH", "CLOVER_CHUNK_CODE_HASH"] {
+            assert_eq!(
+                bs58::decode(value(var)).into_vec().unwrap(),
+                [0; 32],
+                "{var}"
+            );
+        }
     }
 }

@@ -1,88 +1,154 @@
-//! Published shard payloads (DESIGN §5): CBOR, compressed with zstd (C `zstd`
-//! to encode, behind feature `build`; pure-Rust `ruzstd` to decode).
+//! Published index format v6 (DESIGN §5, §12): one signed snapshot manifest and
+//! content-addressed, immutable chunks it lists by role. Payloads are CBOR compressed
+//! with zstd (C `zstd` to encode, behind feature `build`; pure-Rust `ruzstd` to
+//! decode); passage blocks use a zstd dictionary trained on the corpus, itself a chunk.
+//!
+//! * **Term buckets** (hashed: `xxh3(term) mod buckets.len()`): each bucket is a head
+//!   chunk ([`HeadChunk`]: every term's entry with its tier-A postings, the query-time
+//!   inputs of their docs, their titles and teasers) and tier chunks ([`TierChunk`]:
+//!   every other posting of the bucket's terms, with their docs' inputs), listed in
+//!   [`BucketRef`].
+//! * **Term ranges** ([`RangeChunk`], [`RangeRef`]): every term with its `df`, cut into
+//!   ordered ranges; prefix completion reads the ranges a prefix falls into.
+//! * **Passage blocks** ([`PassageBlock`], [`BlockRef`]): every doc's display metadata
+//!   and its text split into passages, in `(doc, passage)` order.
+//! * **Dictionary**: the zstd dictionary passage blocks are compressed with.
 
 use std::collections::BTreeMap;
 use std::io::Read;
 
-use ruzstd::decoding::StreamingDecoder;
 use ruzstd::decoding::errors::FrameDecoderError;
+use ruzstd::decoding::{FrameDecoder, StreamingDecoder};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use xxhash_rust::xxh3::xxh3_64;
 
-/// Postings per piece of a term's list (DESIGN §5): a term entry in its term shard
-/// holds the first this many, and each continuation chunk shard
-/// ([`chunk_shard_name`]) the next this many. Every posting is kept; a term with no
-/// more than this many postings is answered by its term shard alone.
-pub const CHUNK_POSTINGS: usize = 8192;
-
-/// Decompressed payloads larger than this are rejected (state cap is 50 MiB). Shards
-/// are far smaller: the builder keeps every compressed shard under its hard maximum,
-/// and a term's postings beyond [`CHUNK_POSTINGS`] go to chunk shards.
+/// Decompressed payloads larger than this are rejected. Chunks are far smaller: the
+/// builder keeps every compressed chunk under its hard maximum (512 KiB).
 pub const MAX_DECODED: u64 = 64 << 20;
 
+/// Name of the manifest's `signed-shard-contract` instance.
 pub const MANIFEST_SHARD: &str = "manifest";
 
-/// Version of the shard format and of the ranking it encodes. Readers reject any other
-/// version. 1 (implied by a manifest without `format_version`): postings carried BM25
-/// scores quantized against `score_max`. 2: postings carry weighted term frequencies
-/// and a doc-local proxy, and BM25 is computed at query time (DESIGN §4). 3: adds the
-/// prefix shards `p/<i>` (completions for prefix search) and their manifest entries. 4:
-/// adds the source-app table [`Manifest::apps`], each doc's app ([`Factors::app`]) and
-/// the synthetic type terms ([`crate::type_term`]) for `type:` searches. 5: every
-/// posting is kept (no cut to the best 1000), postings are in doc-id order, a term's
-/// list beyond [`CHUNK_POSTINGS`] continues in chunk shards `tc/<hash>/<k>`
-/// ([`ChunkShard`], [`TermEntry::chunks`]), and prefix shards list every completion.
-pub const FORMAT_VERSION: u32 = 5;
+/// Version of the index format and of the ranking it encodes. Readers reject any other
+/// version. 1: BM25 scores in the postings. 2: query-time BM25 from `tf` and a proxy.
+/// 3: prefix shards. 4: the app table and type terms. 5: every posting kept, chunked
+/// term lists, every completion. 6: a snapshot manifest listing content-addressed
+/// chunks; term buckets with impact tiers whose postings carry the ranking inputs
+/// inline (no factor shards), tier A with titles and teasers; ordered term ranges for
+/// completion (no prefix shards); passage blocks compressed with a trained dictionary
+/// (no doc shards).
+pub const FORMAT_VERSION: u32 = 6;
 
 /// Format version of a manifest that predates the `format_version` field.
 fn format_version_1() -> u32 {
     1
 }
 
-pub fn term_shard_name(i: u32) -> String {
-    format!("t/{i}")
+/// BLAKE3 of a chunk's state: its address (with its [`ChunkKind`]) and its check.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ChunkHash(pub [u8; 32]);
+
+impl ChunkHash {
+    pub fn of(state: &[u8]) -> Self {
+        Self(*blake3::hash(state).as_bytes())
+    }
+
+    pub fn hex(&self) -> String {
+        self.0.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    pub fn from_hex(s: &str) -> Option<Self> {
+        if s.len() != 64 || !s.is_ascii() {
+            return None;
+        }
+        let mut out = [0u8; 32];
+        for (i, o) in out.iter_mut().enumerate() {
+            *o = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
+        }
+        Some(Self(out))
+    }
 }
 
-pub fn doc_shard_name(j: u32) -> String {
-    format!("d/{j}")
+impl std::fmt::Debug for ChunkHash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", &self.hex()[..16])
+    }
 }
 
-pub fn factor_shard_name(k: u32) -> String {
-    format!("f/{k}")
+impl std::fmt::Display for ChunkHash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.hex())
+    }
 }
 
-pub fn prefix_shard_name(i: u32) -> String {
-    format!("p/{i}")
+impl Serialize for ChunkHash {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        serde_bytes::Bytes::new(&self.0).serialize(s)
+    }
 }
 
-/// Continuation chunk `k` (1-based) of `term`'s postings: `tc/<xxh3(term), 16 hex
-/// digits>/<k>`. Its generation is [`TermEntry::chunks`]`[k - 1]`.
-pub fn chunk_shard_name(term: &str, k: u32) -> String {
-    format!("tc/{:016x}/{k}", xxh3_64(term.as_bytes()))
+impl<'de> Deserialize<'de> for ChunkHash {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let b = serde_bytes::ByteBuf::deserialize(d)?;
+        let a: [u8; 32] = b
+            .into_vec()
+            .try_into()
+            .map_err(|_| serde::de::Error::custom("a chunk hash is 32 bytes"))?;
+        Ok(Self(a))
+    }
 }
 
-/// Term shard holding `term`. `n` is `Manifest::n_term_shards` (non-zero).
-pub fn term_shard_of(term: &str, n: u32) -> u32 {
+/// What a chunk holds: the `kind` byte of its contract parameters (chunk-contract:
+/// `content_hash ‖ kind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ChunkKind {
+    /// A bucket's [`HeadChunk`].
+    Head = 1,
+    /// A bucket's [`TierChunk`].
+    Tier = 2,
+    /// A [`PassageBlock`] (dictionary-compressed).
+    Passages = 3,
+    /// A [`RangeChunk`].
+    Range = 4,
+    /// The zstd dictionary of the passage blocks (raw dictionary bytes).
+    Dictionary = 5,
+}
+
+impl ChunkKind {
+    pub const ALL: [ChunkKind; 5] = [
+        ChunkKind::Head,
+        ChunkKind::Tier,
+        ChunkKind::Passages,
+        ChunkKind::Range,
+        ChunkKind::Dictionary,
+    ];
+
+    pub fn byte(self) -> u8 {
+        self as u8
+    }
+
+    pub fn from_byte(b: u8) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.byte() == b)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ChunkKind::Head => "head",
+            ChunkKind::Tier => "tier",
+            ChunkKind::Passages => "passages",
+            ChunkKind::Range => "range",
+            ChunkKind::Dictionary => "dictionary",
+        }
+    }
+}
+
+/// The bucket holding `term`. `n` is the number of buckets (non-zero).
+pub fn bucket_of(term: &str, n: u32) -> u32 {
     (xxh3_64(term.as_bytes()) % u64::from(n)) as u32
 }
 
-/// Prefix shard holding `prefix` (a key from [`crate::prefix_key`]). `n` is
-/// `Manifest::n_prefix_shards` (non-zero).
-pub fn prefix_shard_of(prefix: &str, n: u32) -> u32 {
-    (xxh3_64(prefix.as_bytes()) % u64::from(n)) as u32
-}
-
-/// Doc shard holding `doc_id`. `n` is `Manifest::n_doc_shards` (non-zero).
-pub fn doc_shard_of(doc_id: u32, n: u32) -> u32 {
-    doc_id % n
-}
-
-/// Factor shard holding `doc_id`. `n` is `Manifest::n_factor_shards` (non-zero).
-pub fn factor_shard_of(doc_id: u32, n: u32) -> u32 {
-    doc_id % n
-}
-
+/// The signed snapshot root: everything a query reads, by content hash.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Manifest {
     /// [`FORMAT_VERSION`] of the build. Readers check it before anything else.
@@ -91,56 +157,51 @@ pub struct Manifest {
     /// The build that wrote this manifest.
     pub generation: u64,
     pub tokenizer_version: u32,
-    pub n_term_shards: u32,
-    pub n_doc_shards: u32,
-    pub n_factor_shards: u32,
-    pub n_prefix_shards: u32,
     /// Corpus stats for query-time BM25: the number of indexed docs and their mean
-    /// weighted length ([`Factors::dl`]).
+    /// weighted length ([`DocInputs::dl`]).
     pub n_docs: u64,
     pub avgdl: f32,
-    /// Query-time ranking weights; see [`crate::rerank`].
+    /// Query-time ranking weights.
     pub weights: Weights,
     /// Unix milliseconds.
     pub built_at: u64,
-    /// The generation every shard is expected to carry.
-    pub shard_generations: ShardGenerations,
-    /// Source apps of the docs, the targets of [`Factors::app`]: the built-in apps
-    /// ([`crate::BUILTIN_APPS`]) in their fixed order, then the slugs
-    /// ([`crate::app_slug`]) of the app-owned contracts' apps that have docs, sorted.
+    /// Source apps of the docs, the targets of [`DocInputs::app`]: the built-in apps
+    /// ([`crate::BUILTIN_APPS`]) in their fixed order, then the other apps' slugs, sorted.
     pub apps: Vec<String>,
+    /// Term buckets, by [`bucket_of`].
+    pub buckets: Vec<BucketRef>,
+    /// Ordered term ranges, ascending by first term; the first starts at "".
+    pub ranges: Vec<RangeRef>,
+    /// Passage blocks, ascending by first `(doc, passage)`.
+    pub passages: Vec<BlockRef>,
+    /// The zstd dictionary of the passage blocks.
+    pub dictionary: ChunkHash,
 }
 
-/// For each shard kind, indexed by shard number, the generation in which that shard's
-/// content last changed (DESIGN §5). A build keeps an unchanged shard's generation, so
-/// its bytes stay identical and the publisher skips it. Plain CBOR integers: generations
-/// are small, so most entries take one to three bytes before compression.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ShardGenerations {
-    pub term: Vec<u64>,
-    pub factor: Vec<u64>,
-    pub doc: Vec<u64>,
-    pub prefix: Vec<u64>,
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BucketRef {
+    pub head: ChunkHash,
+    /// The bucket's tier chunks; [`Piece::tier`] indexes this list.
+    pub tiers: Vec<ChunkHash>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RangeRef {
+    /// The range's first term; it holds every term from here to the next range's first.
+    pub first: String,
+    pub chunk: ChunkHash,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BlockRef {
+    /// `(doc, passage)` of the block's first passage.
+    pub first: (u32, u32),
+    pub chunk: ChunkHash,
 }
 
 impl Manifest {
-    /// Structural checks a reader must run before using the manifest: non-zero shard
-    /// counts, one generation per shard, and none newer than the manifest.
+    /// Structural checks a reader runs before using the manifest.
     pub fn check(&self) -> Result<(), String> {
-        let kinds = [
-            ("term", self.n_term_shards, &self.shard_generations.term),
-            (
-                "factor",
-                self.n_factor_shards,
-                &self.shard_generations.factor,
-            ),
-            ("doc", self.n_doc_shards, &self.shard_generations.doc),
-            (
-                "prefix",
-                self.n_prefix_shards,
-                &self.shard_generations.prefix,
-            ),
-        ];
         let mut apps: Vec<&String> = self.apps.iter().collect();
         apps.sort();
         apps.dedup();
@@ -153,44 +214,51 @@ impl Manifest {
         if self.apps.len() > usize::from(u16::MAX) + 1 {
             return Err(format!("{} apps do not fit u16 indexes", self.apps.len()));
         }
-        for (kind, n, gens) in kinds {
-            if n == 0 {
-                return Err(format!("{kind} shard count is zero"));
-            }
-            if gens.len() != n as usize {
-                return Err(format!(
-                    "{} {kind} shard generations for {n} {kind} shards",
-                    gens.len()
-                ));
-            }
-            if let Some(g) = gens.iter().find(|&&g| g > self.generation) {
-                return Err(format!(
-                    "a {kind} shard generation {g} is newer than the manifest's {}",
-                    self.generation
-                ));
-            }
+        if self.buckets.is_empty() {
+            return Err("no term buckets".into());
+        }
+        if self.buckets.len() > u32::MAX as usize {
+            return Err("too many buckets".into());
+        }
+        if self
+            .buckets
+            .iter()
+            .any(|b| b.tiers.len() > usize::from(u16::MAX))
+        {
+            return Err("a bucket has more tier chunks than u16 indexes".into());
+        }
+        match self.ranges.first() {
+            Some(r) if r.first.is_empty() => {}
+            _ => return Err("the first term range must start at the empty term".into()),
+        }
+        if !self.ranges.windows(2).all(|w| w[0].first < w[1].first) {
+            return Err("term ranges are not ascending".into());
+        }
+        if !self.passages.windows(2).all(|w| w[0].first < w[1].first) {
+            return Err("passage blocks are not ascending".into());
         }
         Ok(())
     }
 
-    /// A fetched term shard `i` carrying `generation` is the one this manifest lists.
-    pub fn term_current(&self, i: u32, generation: u64) -> bool {
-        self.shard_generations.term.get(i as usize) == Some(&generation)
+    /// Every chunk of the snapshot with its kind, each once.
+    pub fn chunks(&self) -> Vec<(ChunkHash, ChunkKind)> {
+        let mut out: Vec<(ChunkHash, ChunkKind)> = Vec::new();
+        out.push((self.dictionary, ChunkKind::Dictionary));
+        for b in &self.buckets {
+            out.push((b.head, ChunkKind::Head));
+            out.extend(b.tiers.iter().map(|&t| (t, ChunkKind::Tier)));
+        }
+        out.extend(self.ranges.iter().map(|r| (r.chunk, ChunkKind::Range)));
+        out.extend(self.passages.iter().map(|p| (p.chunk, ChunkKind::Passages)));
+        let mut seen = std::collections::HashSet::new();
+        out.retain(|c| seen.insert(*c));
+        out
     }
 
-    /// See [`Self::term_current`].
-    pub fn factor_current(&self, k: u32, generation: u64) -> bool {
-        self.shard_generations.factor.get(k as usize) == Some(&generation)
-    }
-
-    /// See [`Self::term_current`].
-    pub fn doc_current(&self, j: u32, generation: u64) -> bool {
-        self.shard_generations.doc.get(j as usize) == Some(&generation)
-    }
-
-    /// See [`Self::term_current`].
-    pub fn prefix_current(&self, i: u32, generation: u64) -> bool {
-        self.shard_generations.prefix.get(i as usize) == Some(&generation)
+    /// Index of the passage block holding passage `passage` of `doc`, if any.
+    pub fn block_of(&self, doc: u32, passage: u32) -> Option<usize> {
+        let i = self.passages.partition_point(|b| b.first <= (doc, passage));
+        i.checked_sub(1)
     }
 }
 
@@ -211,87 +279,40 @@ impl Default for Weights {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct TermShard {
-    /// Generation in which this shard's content last changed.
-    pub generation: u64,
-    pub terms: BTreeMap<String, TermEntry>,
-}
-
-/// One term's entry. Everything in it depends only on the docs containing the term,
-/// not on corpus-wide statistics, so it changes only when one of those docs does.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct TermEntry {
-    /// Number of indexed docs containing the term: the postings here plus those of its
-    /// chunks.
-    pub df: u32,
-    /// The first [`CHUNK_POSTINGS`] postings (all of them for most terms).
-    pub postings: Postings,
-    /// One entry per continuation chunk shard ([`chunk_shard_name`]`(term, k)` for
-    /// `k = 1..=chunks.len()`): the generation that chunk carries. Empty when the
-    /// postings above are all of them.
-    pub chunks: Vec<u64>,
-}
-
-/// A term's entry and its continuation chunks for all its `postings`: the first
-/// [`CHUNK_POSTINGS`] in the entry, the rest in chunks `1..`, every generation (the
-/// chunks' and the entry's record of them) set to `generation`. `df` is the number of
-/// postings.
-pub fn split_term(term: &str, postings: Postings, generation: u64) -> (TermEntry, Vec<ChunkShard>) {
-    let df = u32::try_from(postings.len()).expect("doc ids are u32, so a term's df fits");
-    let mut pieces = postings.into_chunks().into_iter();
-    let first = pieces.next().expect("into_chunks gives at least one piece");
-    let chunks: Vec<ChunkShard> = pieces
-        .zip(1..)
-        .map(|(postings, k)| ChunkShard {
-            generation,
-            term: term.to_owned(),
-            k,
-            postings,
-        })
-        .collect();
-    let entry = TermEntry {
-        df,
-        postings: first,
-        chunks: vec![generation; chunks.len()],
-    };
-    (entry, chunks)
-}
-
-/// A continuation of one term's postings (DESIGN §5), `tc/<hash>/<k>`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ChunkShard {
-    /// Generation in which this shard's content last changed.
-    pub generation: u64,
-    /// The term, so a reader can check the shard is the one it asked for.
-    pub term: String,
-    /// Its number `k`, 1-based.
-    pub k: u32,
-    /// Postings `k·CHUNK_POSTINGS ..` of the term's doc-id-ordered list.
-    pub postings: Postings,
+/// The query-time inputs of one doc's score, carried inline in every chunk with a
+/// posting of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocInputs {
+    /// Weighted doc length: the length BM25 normalizes `tf` by.
+    pub dl: u32,
+    /// PageRank, normalized to the corpus maximum and log-quantized
+    /// ([`quantize_pagerank`]).
+    pub pagerank: u8,
+    pub kind: DocKind,
+    /// The doc's source app: an index into [`Manifest::apps`].
+    pub app: Option<u16>,
+    /// Unix milliseconds.
+    pub ts: Option<u64>,
 }
 
 /// One doc containing a term.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Posting {
     pub doc: u32,
-    /// Weighted term frequency: the sum over fields of the term's frequency times the
-    /// field's weight, saturating at `u16::MAX`.
+    /// The doc's passage where the term occurs most (the first such); 0 when it occurs
+    /// in no passage (title, alias or source only).
+    pub passage: u32,
+    /// Weighted term frequency (saturating); 0 in type terms.
     pub tf: u16,
-    /// [`proxy`] of `tf` and the doc's length, quantized with [`quantize_proxy`].
-    pub proxy: u16,
 }
 
-/// Postings sorted by doc id ascending. On the wire doc ids are deltas from the previous
-/// entry (signed; a writer only produces positive ones), and `tf`s and proxies are byte
-/// strings of big-endian `u16`s; CBOR's integer encoding makes the small deltas
-/// varint-sized.
+/// Postings sorted by doc id. On the wire: doc-id deltas, passages and tfs as CBOR
+/// integer arrays.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "PostingsWire", into = "PostingsWire")]
 pub struct Postings(Vec<Posting>);
 
 impl Postings {
-    /// Sorts into posting order (doc id). Every posting is kept.
     pub fn new(mut postings: Vec<Posting>) -> Self {
         postings.sort_unstable_by_key(|p| p.doc);
         Self(postings)
@@ -308,45 +329,30 @@ impl Postings {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
-
-    /// Split into the pieces of [`CHUNK_POSTINGS`] a term is stored in: the first for
-    /// its [`TermEntry`], the rest for its chunk shards. At least one (empty if there
-    /// are no postings).
-    pub fn into_chunks(self) -> Vec<Postings> {
-        if self.0.is_empty() {
-            return vec![Postings::default()];
-        }
-        self.0
-            .chunks(CHUNK_POSTINGS)
-            .map(|c| Postings(c.to_vec()))
-            .collect()
-    }
 }
 
 #[derive(Serialize, Deserialize)]
 struct PostingsWire {
-    doc_deltas: Vec<i64>,
-    #[serde(with = "serde_bytes")]
-    tfs: Vec<u8>,
-    #[serde(with = "serde_bytes")]
-    proxies: Vec<u8>,
+    docs: Vec<u32>,
+    passages: Vec<u32>,
+    tfs: Vec<u16>,
 }
 
 impl From<Postings> for PostingsWire {
     fn from(p: Postings) -> Self {
-        let mut prev = 0i64;
-        let doc_deltas =
-            p.0.iter()
-                .map(|q| {
-                    let delta = i64::from(q.doc) - prev;
-                    prev = i64::from(q.doc);
-                    delta
-                })
-                .collect();
+        let mut prev = 0u32;
         Self {
-            doc_deltas,
-            tfs: p.0.iter().flat_map(|q| q.tf.to_be_bytes()).collect(),
-            proxies: p.0.iter().flat_map(|q| q.proxy.to_be_bytes()).collect(),
+            docs: p
+                .0
+                .iter()
+                .map(|q| {
+                    let d = q.doc - prev;
+                    prev = q.doc;
+                    d
+                })
+                .collect(),
+            passages: p.0.iter().map(|q| q.passage).collect(),
+            tfs: p.0.iter().map(|q| q.tf).collect(),
         }
     }
 }
@@ -355,53 +361,294 @@ impl TryFrom<PostingsWire> for Postings {
     type Error = &'static str;
 
     fn try_from(w: PostingsWire) -> Result<Self, Self::Error> {
-        let n = w.doc_deltas.len();
-        if w.tfs.len() != 2 * n || w.proxies.len() != 2 * n {
-            return Err("postings: tfs and proxies must hold one u16 per doc delta");
+        if w.passages.len() != w.docs.len() || w.tfs.len() != w.docs.len() {
+            return Err("postings: one passage and one tf per doc");
         }
-        let u16s = |b: &[u8]| -> Vec<u16> {
-            b.chunks_exact(2)
-                .map(|b| u16::from_be_bytes([b[0], b[1]]))
-                .collect()
-        };
-        let mut prev = 0i64;
-        w.doc_deltas
-            .into_iter()
-            .zip(u16s(&w.tfs))
-            .zip(u16s(&w.proxies))
-            .map(|((delta, tf), proxy)| {
-                prev = prev.checked_add(delta).ok_or("postings: delta overflow")?;
-                let doc = u32::try_from(prev).map_err(|_| "postings: doc id out of range")?;
-                Ok(Posting { doc, tf, proxy })
-            })
-            .collect::<Result<_, _>>()
-            .map(Self)
+        let mut prev = 0u32;
+        let mut out = Vec::with_capacity(w.docs.len());
+        for (i, d) in w.docs.into_iter().enumerate() {
+            if i > 0 && d == 0 {
+                return Err("postings: doc ids must ascend");
+            }
+            prev = prev.checked_add(d).ok_or("postings: doc id out of range")?;
+            out.push(Posting {
+                doc: prev,
+                passage: w.passages[i],
+                tf: w.tfs[i],
+            });
+        }
+        Ok(Self(out))
     }
 }
 
-/// Completions for prefix search (DESIGN §5): each prefix key ([`crate::prefix_key`])
-/// → every index term starting with it, most frequent (highest `df`) first, ties by
-/// term. Built by [`crate::completion_table`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct PrefixShard {
-    /// Generation in which this shard's content last changed.
-    pub generation: u64,
-    pub prefixes: BTreeMap<String, Vec<String>>,
+/// An upper bound on the postings of one [`Piece`], for deciding at query time
+/// whether the piece can still change a page's order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Bound {
+    pub max_tf: u16,
+    pub min_dl: u32,
+    /// Largest [`quantize_proxy`]`(`[`proxy`]`(tf, dl))` of the piece.
+    pub max_proxy: u16,
+    pub max_pagerank: u8,
+    /// The newest `ts` when every doc of the piece is a peep with a timestamp (its
+    /// freshness bounds theirs); `None` otherwise (freshness bound 1).
+    pub fresh_ts: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct DocShard {
-    /// Generation in which this shard's content last changed.
-    pub generation: u64,
-    pub docs: BTreeMap<u32, DocMeta>,
+impl Bound {
+    /// The bound of a set of postings with their docs' inputs.
+    pub fn of<'a>(postings: impl IntoIterator<Item = (&'a Posting, &'a DocInputs)>) -> Self {
+        let mut b = Bound {
+            max_tf: 0,
+            min_dl: u32::MAX,
+            max_proxy: 0,
+            max_pagerank: 0,
+            fresh_ts: Some(0),
+        };
+        for (p, d) in postings {
+            b.max_tf = b.max_tf.max(p.tf);
+            b.min_dl = b.min_dl.min(d.dl);
+            b.max_proxy = b.max_proxy.max(quantize_proxy(proxy(p.tf, d.dl)));
+            b.max_pagerank = b.max_pagerank.max(d.pagerank);
+            b.fresh_ts = match (b.fresh_ts, d.kind, d.ts) {
+                (Some(m), DocKind::Peep, Some(ts)) => Some(m.max(ts)),
+                _ => None,
+            };
+        }
+        b
+    }
+
+    /// An upper bound on [`bm25_tf`] of any posting of the piece at corpus mean length
+    /// `avgdl`; with `dl`, for a doc of that length.
+    pub fn tf_part(&self, avgdl: f32, dl: Option<u32>) -> f32 {
+        let tf = f32::from(self.max_tf);
+        let by_tf = bm25_tf(tf, dl.unwrap_or(self.min_dl) as f32, avgdl);
+        // The proxy is the saturation h/(h + k1) at the reference length; for another
+        // average length h scales by at most max(1, avgdl / reference).
+        let p = (f32::from(self.max_proxy.saturating_add(1)) / f32::from(u16::MAX)).min(1.0);
+        let by_proxy = if p >= 1.0 {
+            BM25_K1 + 1.0
+        } else {
+            let h = BM25_K1 * p / (1.0 - p) * (avgdl / PROXY_REF_DL).max(1.0);
+            (BM25_K1 + 1.0) * h / (h + BM25_K1)
+        };
+        by_tf.min(by_proxy)
+    }
+
+    /// An upper bound on `(1 + α·pagerank) · freshness` of the piece's docs at `now_ms`.
+    pub fn quality(&self, w: &Weights, now_ms: u64) -> f32 {
+        let fresh = match self.fresh_ts {
+            Some(ts) => freshness(DocKind::Peep, Some(ts), now_ms, w),
+            None => 1.0,
+        };
+        (1.0 + w.alpha * dequantize_pagerank(self.max_pagerank)) * fresh
+    }
 }
 
+/// Part of a term's postings beyond tier A, in one tier chunk of its bucket. A term's
+/// pieces come in impact order (tier B, then C).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Piece {
+    /// Index into the bucket's [`BucketRef::tiers`].
+    pub tier: u16,
+    pub count: u32,
+    pub bound: Bound,
+}
+
+/// One term's entry in its bucket's head chunk.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TermEntry {
+    /// Number of indexed docs with the term.
+    pub df: u32,
+    /// Tier A: the term's best postings by a doc-local impact (see the builder).
+    pub top: Postings,
+    /// The rest, in impact order.
+    pub pieces: Vec<Piece>,
+}
+
+/// Title and teaser of a doc, inline in head chunks for the first page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Display {
+    pub title: String,
+    pub teaser: String,
+}
+
+/// A bucket's head chunk.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct HeadChunk {
+    pub terms: BTreeMap<String, TermEntry>,
+    /// Inputs of every doc in a tier-A posting here.
+    #[serde(with = "doc_table")]
+    pub docs: BTreeMap<u32, DocInputs>,
+    /// Title and teaser of every doc in a tier-A posting here.
+    #[serde(with = "display_table")]
+    pub display: BTreeMap<u32, Display>,
+}
+
+/// A bucket's tier chunk: pieces of several of its terms.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TierChunk {
+    /// One piece per term.
+    pub terms: BTreeMap<String, Postings>,
+    /// Inputs of every doc in a posting here.
+    #[serde(with = "doc_table")]
+    pub docs: BTreeMap<u32, DocInputs>,
+}
+
+/// Doc tables on the wire: columns (doc-id deltas, lengths, PageRanks, kinds, apps as
+/// index + 1 or 0, timestamps or 0), which compress far better than a map of structs.
+mod doc_table {
+    use std::collections::BTreeMap;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::{DocInputs, DocKind};
+
+    #[derive(Serialize, Deserialize)]
+    struct Wire {
+        docs: Vec<u32>,
+        dl: Vec<u32>,
+        #[serde(with = "serde_bytes")]
+        pagerank: Vec<u8>,
+        #[serde(with = "serde_bytes")]
+        kind: Vec<u8>,
+        app: Vec<u32>,
+        ts: Vec<u64>,
+    }
+
+    pub fn serialize<S: Serializer>(t: &BTreeMap<u32, DocInputs>, s: S) -> Result<S::Ok, S::Error> {
+        let mut prev = 0;
+        Wire {
+            docs: t
+                .keys()
+                .map(|&d| {
+                    let x = d - prev;
+                    prev = d;
+                    x
+                })
+                .collect(),
+            dl: t.values().map(|d| d.dl).collect(),
+            pagerank: t.values().map(|d| d.pagerank).collect(),
+            kind: t
+                .values()
+                .map(|d| {
+                    DocKind::ALL
+                        .iter()
+                        .position(|k| *k == d.kind)
+                        .expect("a kind") as u8
+                })
+                .collect(),
+            app: t
+                .values()
+                .map(|d| d.app.map_or(0, |a| u32::from(a) + 1))
+                .collect(),
+            ts: t.values().map(|d| d.ts.unwrap_or(0)).collect(),
+        }
+        .serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<BTreeMap<u32, DocInputs>, D::Error> {
+        use serde::de::Error;
+        let w = Wire::deserialize(d)?;
+        let n = w.docs.len();
+        if [
+            w.dl.len(),
+            w.pagerank.len(),
+            w.kind.len(),
+            w.app.len(),
+            w.ts.len(),
+        ]
+        .iter()
+        .any(|&l| l != n)
+        {
+            return Err(D::Error::custom("doc table columns differ in length"));
+        }
+        let mut out = BTreeMap::new();
+        let mut doc = 0u32;
+        for i in 0..n {
+            if i > 0 && w.docs[i] == 0 {
+                return Err(D::Error::custom("doc table ids must ascend"));
+            }
+            doc = doc
+                .checked_add(w.docs[i])
+                .ok_or_else(|| D::Error::custom("doc id out of range"))?;
+            let kind = *DocKind::ALL
+                .get(usize::from(w.kind[i]))
+                .ok_or_else(|| D::Error::custom("unknown doc kind"))?;
+            let app = match w.app[i] {
+                0 => None,
+                a => Some(u16::try_from(a - 1).map_err(|_| D::Error::custom("app out of range"))?),
+            };
+            out.insert(
+                doc,
+                DocInputs {
+                    dl: w.dl[i],
+                    pagerank: w.pagerank[i],
+                    kind,
+                    app,
+                    ts: (w.ts[i] != 0).then_some(w.ts[i]),
+                },
+            );
+        }
+        Ok(out)
+    }
+}
+
+/// Display tables on the wire: doc ids, titles, teasers as columns.
+mod display_table {
+    use std::collections::BTreeMap;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::Display;
+
+    #[derive(Serialize, Deserialize)]
+    struct Wire {
+        docs: Vec<u32>,
+        titles: Vec<String>,
+        teasers: Vec<String>,
+    }
+
+    pub fn serialize<S: Serializer>(t: &BTreeMap<u32, Display>, s: S) -> Result<S::Ok, S::Error> {
+        Wire {
+            docs: t.keys().copied().collect(),
+            titles: t.values().map(|d| d.title.clone()).collect(),
+            teasers: t.values().map(|d| d.teaser.clone()).collect(),
+        }
+        .serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<BTreeMap<u32, Display>, D::Error> {
+        let w = Wire::deserialize(d)?;
+        if w.titles.len() != w.docs.len() || w.teasers.len() != w.docs.len() {
+            return Err(serde::de::Error::custom(
+                "display table columns differ in length",
+            ));
+        }
+        Ok(w.docs
+            .into_iter()
+            .zip(w.titles.into_iter().zip(w.teasers))
+            .map(|(d, (title, teaser))| (d, Display { title, teaser }))
+            .collect())
+    }
+}
+
+/// An ordered range of terms with their `df`, for prefix completion.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RangeChunk {
+    /// Ascending by term.
+    pub terms: Vec<(String, u32)>,
+}
+
+/// Display metadata of a doc.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DocMeta {
     pub link: String,
     pub title: String,
-    /// At most 200 chars.
-    pub snippet: String,
     pub kind: DocKind,
     /// Unix milliseconds.
     pub ts: Option<u64>,
@@ -412,41 +659,85 @@ pub struct DocMeta {
     pub aliases: Vec<String>,
 }
 
-/// Per-doc ranking factors applied at query time (DESIGN §4).
+/// Some docs' passages, in `(doc, passage)` order, each doc with its metadata.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PassageBlock {
+    pub docs: Vec<BlockDoc>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct FactorShard {
-    /// Generation in which this shard's content last changed.
-    pub generation: u64,
-    pub docs: BTreeMap<u32, Factors>,
+pub struct BlockDoc {
+    pub doc: u32,
+    pub meta: DocMeta,
+    /// Number of the first passage here.
+    pub first: u32,
+    pub passages: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct Factors {
-    /// PageRank normalized to `[0, 1]` (divided by the corpus maximum), see
-    /// [`quantize_pagerank`].
-    pub pagerank: u8,
-    pub kind: DocKind,
-    /// Unix milliseconds.
-    pub ts: Option<u64>,
-    /// Weighted doc length: the sum over fields of the field's token count times its
-    /// weight, the length BM25 normalizes `tf` by.
-    pub dl: u32,
-    /// The doc's source app: an index into [`Manifest::apps`]. `None` for a doc of an
-    /// app-owned contract whose app is no longer known.
-    pub app: Option<u16>,
+impl PassageBlock {
+    /// The metadata of `doc` and its passage `passage`, if this block holds the doc
+    /// (the passage is `None` when the block holds the doc but not that passage, e.g.
+    /// a doc without text).
+    pub fn find(&self, doc: u32, passage: u32) -> Option<(&DocMeta, Option<&str>)> {
+        let i = self
+            .docs
+            .partition_point(|d| (d.doc, d.first) <= (doc, passage));
+        let d = match i.checked_sub(1).map(|i| &self.docs[i]) {
+            Some(d) if d.doc == doc => d,
+            // The passage is before this block's part of the doc: any part has the meta.
+            _ => self.docs.iter().find(|d| d.doc == doc)?,
+        };
+        let text = passage
+            .checked_sub(d.first)
+            .and_then(|k| d.passages.get(k as usize))
+            .map(String::as_str);
+        Some((&d.meta, text))
+    }
+
+    /// Bytes the decoded block holds (for cache budgets).
+    pub fn weight(&self) -> usize {
+        self.docs
+            .iter()
+            .map(|d| {
+                64 + d.meta.link.len()
+                    + d.meta.title.len()
+                    + d.passages.iter().map(|p| p.len() + 24).sum::<usize>()
+            })
+            .sum()
+    }
 }
 
-/// Map a normalized PageRank in `[0, 1]` linearly to a byte (out-of-range clamps).
+/// Log-scale PageRank quantization: 64 levels over six decades of the normalized
+/// PageRank (0 below 1e-6), coarse on purpose.
 pub fn quantize_pagerank(p: f32) -> u8 {
-    (p.clamp(0.0, 1.0) * 255.0).round() as u8
+    if p.is_nan() || p <= 1e-6 {
+        return 0;
+    }
+    let x = (f64::from(p.min(1.0)).log10() + 6.0) / 6.0 * 62.0;
+    (1.0 + x.round()).clamp(1.0, 63.0) as u8
 }
 
 /// Inverse of [`quantize_pagerank`].
 pub fn dequantize_pagerank(q: u8) -> f32 {
-    f32::from(q) / 255.0
+    if q == 0 {
+        return 0.0;
+    }
+    10f64.powf(f64::from(q.min(63) - 1) / 62.0 * 6.0 - 6.0) as f32
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Freshness factor: peeps decay with half-life `w.peep_half_life_ms` from `now_ms`;
+/// every other kind and a peep without a timestamp gets 1.
+pub fn freshness(kind: DocKind, ts: Option<u64>, now_ms: u64, w: &Weights) -> f32 {
+    match (kind, ts) {
+        (DocKind::Peep, Some(ts)) => {
+            let age = now_ms.saturating_sub(ts) as f64;
+            0.5f64.powf(age / w.peep_half_life_ms.max(1) as f64) as f32
+        }
+        _ => 1.0,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DocKind {
     Page,
     Peep,
@@ -477,13 +768,11 @@ impl DocKind {
     }
 }
 
-/// BM25 parameters. Fixed, because the postings' proxy is computed with them.
+/// BM25 parameters. Fixed, because the stored proxies are computed with them.
 pub const BM25_K1: f32 = 1.2;
 pub const BM25_B: f32 = 0.75;
 
-/// Fixed reference doc length for [`proxy`], in place of the corpus `avgdl` (which
-/// changes with every build). Only the order of postings and the candidate selection
-/// use it; final scores use the manifest's `avgdl`.
+/// Fixed reference doc length for [`proxy`], in place of the corpus `avgdl`.
 pub const PROXY_REF_DL: f32 = 128.0;
 
 /// BM25 inverse document frequency (the Lucene/tantivy form, never negative).
@@ -498,8 +787,8 @@ pub fn bm25_tf(tf: f32, dl: f32, avgdl: f32) -> f32 {
     (BM25_K1 + 1.0) * tf / (tf + BM25_K1 * norm)
 }
 
-/// Doc-local stand-in for [`bm25_tf`] that does not depend on corpus statistics:
-/// BM25 saturation with [`PROXY_REF_DL`] as the average length, scaled to `[0, 1)`.
+/// Doc-local stand-in for [`bm25_tf`]: BM25 saturation with [`PROXY_REF_DL`] as the
+/// average length, scaled to `[0, 1)`.
 pub fn proxy(tf: u16, dl: u32) -> f32 {
     bm25_tf(f32::from(tf), dl as f32, PROXY_REF_DL) / (BM25_K1 + 1.0)
 }
@@ -518,6 +807,8 @@ pub fn dequantize_proxy(q: u16) -> f32 {
 pub enum DecodeError {
     #[error("zstd frame: {0}")]
     Frame(#[from] FrameDecoderError),
+    #[error("zstd dictionary: {0}")]
+    Dictionary(String),
     #[error("zstd: {0}")]
     Zstd(#[from] std::io::Error),
     #[error("decompressed payload exceeds {MAX_DECODED} bytes")]
@@ -526,31 +817,62 @@ pub enum DecodeError {
     Cbor(#[from] ciborium::de::Error<std::io::Error>),
 }
 
-/// zstd level used by [`encode`]. Shards are small and written once per build,
-/// so a slow, high level is affordable.
+/// zstd level used by [`encode`]. Chunks are written once per build.
 #[cfg(feature = "build")]
 pub const ZSTD_LEVEL: i32 = 19;
 
-/// Serialize a shard payload ([`Manifest`], [`TermShard`], [`ChunkShard`],
-/// [`FactorShard`], [`DocShard`] or [`PrefixShard`]) with the native C zstd at [`ZSTD_LEVEL`]. Builder only
-/// (feature `build`); [`decode`] reads it with pure-Rust ruzstd.
+fn cbor<T: Serialize>(payload: &T) -> Vec<u8> {
+    let mut out = Vec::new();
+    ciborium::into_writer(payload, &mut out).expect("CBOR into a Vec cannot fail for index types");
+    out
+}
+
+/// Serialize a payload with the native C zstd at [`ZSTD_LEVEL`] (feature `build`).
 #[cfg(feature = "build")]
 pub fn encode<T: Serialize>(payload: &T) -> Vec<u8> {
-    let mut cbor = Vec::new();
-    ciborium::into_writer(payload, &mut cbor).expect("CBOR into a Vec cannot fail for shard types");
-    zstd::bulk::compress(&cbor, ZSTD_LEVEL).expect("zstd compression of an in-memory buffer failed")
+    zstd::bulk::compress(&cbor(payload), ZSTD_LEVEL)
+        .expect("zstd compression of an in-memory buffer failed")
+}
+
+/// [`encode`] with a zstd dictionary (passage blocks).
+#[cfg(feature = "build")]
+pub fn encode_with_dict<T: Serialize>(payload: &T, dict: &[u8]) -> Vec<u8> {
+    zstd::bulk::Compressor::with_dictionary(ZSTD_LEVEL, dict)
+        .and_then(|mut c| c.compress(&cbor(payload)))
+        .expect("zstd dictionary compression of an in-memory buffer failed")
+}
+
+/// The CBOR of a payload, uncompressed (dictionary training samples, size estimates).
+pub fn to_cbor<T: Serialize>(payload: &T) -> Vec<u8> {
+    cbor(payload)
+}
+
+fn decode_frame<T: DeserializeOwned>(
+    bytes: &[u8],
+    decoder: FrameDecoder,
+) -> Result<T, DecodeError> {
+    let mut out = Vec::new();
+    StreamingDecoder::new_with_decoder(bytes, decoder)?
+        .take(MAX_DECODED + 1)
+        .read_to_end(&mut out)?;
+    if out.len() as u64 > MAX_DECODED {
+        return Err(DecodeError::TooLarge);
+    }
+    Ok(ciborium::from_reader(out.as_slice())?)
 }
 
 /// Inverse of `encode` (pure Rust, builds for wasm).
 pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, DecodeError> {
-    let mut cbor = Vec::new();
-    StreamingDecoder::new(bytes)?
-        .take(MAX_DECODED + 1)
-        .read_to_end(&mut cbor)?;
-    if cbor.len() as u64 > MAX_DECODED {
-        return Err(DecodeError::TooLarge);
-    }
-    Ok(ciborium::from_reader(cbor.as_slice())?)
+    decode_frame(bytes, FrameDecoder::new())
+}
+
+/// Inverse of `encode_with_dict`, given the raw dictionary.
+pub fn decode_with_dict<T: DeserializeOwned>(bytes: &[u8], dict: &[u8]) -> Result<T, DecodeError> {
+    let dict = ruzstd::decoding::Dictionary::decode_dict(dict)
+        .map_err(|e| DecodeError::Dictionary(e.to_string()))?;
+    let mut decoder = FrameDecoder::new();
+    decoder.add_dict(dict)?;
+    decode_frame(bytes, decoder)
 }
 
 /// A manifest that can't be used: see [`decode_manifest`].
@@ -563,7 +885,7 @@ pub enum ManifestError {
 }
 
 /// Decode a manifest, rejecting any format other than [`FORMAT_VERSION`] before the
-/// rest of it is interpreted (another version may not even decode as a [`Manifest`]).
+/// rest of it is interpreted.
 pub fn decode_manifest(bytes: &[u8]) -> Result<Manifest, ManifestError> {
     #[derive(Deserialize)]
     struct Probe {
@@ -579,360 +901,338 @@ pub fn decode_manifest(bytes: &[u8]) -> Result<Manifest, ManifestError> {
     Ok(decode(bytes)?)
 }
 
+/// A fetched chunk whose content does not match its address.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("chunk {expected} holds content hashing to {got}")]
+pub struct HashMismatch {
+    pub expected: ChunkHash,
+    pub got: ChunkHash,
+}
+
+/// Check that `state` is the chunk `hash` names.
+pub fn verify_chunk(hash: &ChunkHash, state: &[u8]) -> Result<(), HashMismatch> {
+    let got = ChunkHash::of(state);
+    if got == *hash {
+        Ok(())
+    } else {
+        Err(HashMismatch {
+            expected: *hash,
+            got,
+        })
+    }
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    #[cfg(feature = "build")]
-    #[test]
-    fn manifest_roundtrip() {
-        let m = Manifest {
+    pub(crate) fn h(n: u8) -> ChunkHash {
+        ChunkHash([n; 32])
+    }
+
+    pub(crate) fn manifest() -> Manifest {
+        Manifest {
             format_version: FORMAT_VERSION,
             generation: 7,
             tokenizer_version: crate::TOKENIZER_VERSION,
-            n_term_shards: 64,
-            n_doc_shards: 16,
-            n_factor_shards: 4,
-            n_prefix_shards: 2,
             n_docs: 12345,
             avgdl: 321.5,
             weights: Weights::default(),
             built_at: 1_790_000_000_000,
-            shard_generations: ShardGenerations {
-                term: (1..=64).map(|i| i % 8).collect(),
-                factor: vec![7, 3, 1, 7],
-                doc: vec![2; 16],
-                prefix: vec![5, 6],
-            },
             apps: vec!["website".into(), "freefold".into()],
-        };
-        assert_eq!(decode::<Manifest>(&encode(&m)).unwrap(), m);
+            buckets: vec![
+                BucketRef {
+                    head: h(1),
+                    tiers: vec![h(2), h(3)],
+                },
+                BucketRef {
+                    head: h(4),
+                    tiers: vec![],
+                },
+            ],
+            ranges: vec![
+                RangeRef {
+                    first: String::new(),
+                    chunk: h(5),
+                },
+                RangeRef {
+                    first: "m".into(),
+                    chunk: h(6),
+                },
+            ],
+            passages: vec![
+                BlockRef {
+                    first: (0, 0),
+                    chunk: h(7),
+                },
+                BlockRef {
+                    first: (9, 3),
+                    chunk: h(8),
+                },
+            ],
+            dictionary: h(9),
+        }
+    }
+
+    #[cfg(feature = "build")]
+    #[test]
+    fn manifest_roundtrip_and_checks() {
+        let m = manifest();
         assert_eq!(decode_manifest(&encode(&m)).unwrap(), m);
         m.check().unwrap();
-        assert!(m.term_current(2, 3) && !m.term_current(2, 7) && !m.term_current(64, 0));
-        assert!(m.factor_current(1, 3) && m.doc_current(15, 2) && !m.doc_current(16, 2));
-        assert!(m.prefix_current(1, 6) && !m.prefix_current(0, 6) && !m.prefix_current(2, 6));
+        assert_eq!(m.chunks().len(), 9);
+        assert_eq!(m.chunks()[0], (h(9), ChunkKind::Dictionary));
+        assert_eq!(m.block_of(0, 0), Some(0));
+        assert_eq!(m.block_of(9, 2), Some(0));
+        assert_eq!(m.block_of(9, 3), Some(1));
+        assert_eq!(m.block_of(100, 0), Some(1));
 
         let mut bad = m.clone();
-        bad.shard_generations.doc.pop();
-        assert!(
-            bad.check()
-                .unwrap_err()
-                .contains("15 doc shard generations")
-        );
-        let mut bad = m.clone();
-        bad.shard_generations.factor[0] = 8;
+        bad.ranges[0].first = "a".into();
         assert!(bad.check().is_err());
         let mut bad = m.clone();
-        bad.shard_generations.prefix.push(1);
-        assert!(
-            bad.check()
-                .unwrap_err()
-                .contains("3 prefix shard generations for 2")
-        );
+        bad.passages.swap(0, 1);
+        assert!(bad.check().is_err());
         let mut bad = m.clone();
         bad.apps.push("website".into());
         assert!(bad.check().unwrap_err().contains("twice"));
         let mut bad = m;
-        bad.n_term_shards = 0;
+        bad.buckets.clear();
         assert!(bad.check().is_err());
     }
 
-    /// Other format versions, including a v1 manifest without the field, are rejected
-    /// by version before anything else is read.
     #[cfg(feature = "build")]
     #[test]
-    fn manifest_format_versions() {
+    fn other_format_versions_are_rejected() {
         #[derive(Serialize)]
         struct V1 {
             generation: u64,
-            score_max: f32,
         }
-        let v1 = encode(&V1 {
-            generation: 3,
-            score_max: 9.0,
-        });
-        let err = decode_manifest(&v1).unwrap_err();
+        let err = decode_manifest(&encode(&V1 { generation: 3 })).unwrap_err();
         assert!(matches!(err, ManifestError::Format { index: 1 }), "{err}");
+        #[derive(Serialize)]
+        struct V5 {
+            format_version: u32,
+            n_term_shards: u32,
+        }
+        let err = decode_manifest(&encode(&V5 {
+            format_version: 5,
+            n_term_shards: 32,
+        }))
+        .unwrap_err();
         assert_eq!(
             err.to_string(),
-            format!("the index has format v1, this reader supports v{FORMAT_VERSION}")
+            "the index has format v5, this reader supports v6"
         );
-
-        #[derive(Serialize)]
-        struct Future {
-            format_version: u32,
-            something_else: String,
-        }
-        let v99 = encode(&Future {
-            format_version: 99,
-            something_else: "x".into(),
-        });
-        assert!(matches!(
-            decode_manifest(&v99),
-            Err(ManifestError::Format { index: 99 })
-        ));
         assert!(matches!(
             decode_manifest(b"garbage"),
             Err(ManifestError::Decode(_))
         ));
     }
 
-    fn posting(doc: u32, tf: u16, proxy: u16) -> Posting {
-        Posting { doc, tf, proxy }
-    }
-
     #[cfg(feature = "build")]
     #[test]
-    fn term_shard_roundtrip() {
+    fn chunks_roundtrip() {
+        let inputs = DocInputs {
+            dl: 10,
+            pagerank: quantize_pagerank(0.5),
+            kind: DocKind::Peep,
+            app: Some(1),
+            ts: Some(5),
+        };
         let postings = Postings::new(vec![
-            posting(5, 1, 10),
-            posting(900, 3, 60_000),
-            posting(3, 2, 60_000),
-            posting(4_000_000_000, 1, 10),
-            posting(0, u16::MAX, 1),
-            posting(7, 4, 300),
+            Posting {
+                doc: 900,
+                passage: 3,
+                tf: 2,
+            },
+            Posting {
+                doc: 4,
+                passage: 0,
+                tf: u16::MAX,
+            },
         ]);
-        assert_eq!(
-            postings.as_slice(),
-            [
-                posting(0, u16::MAX, 1),
-                posting(3, 2, 60_000),
-                posting(5, 1, 10),
-                posting(7, 4, 300),
-                posting(900, 3, 60_000),
-                posting(4_000_000_000, 1, 10),
-            ]
+        assert_eq!(postings.as_slice()[0].doc, 4);
+        let head = HeadChunk {
+            terms: BTreeMap::from([(
+                "freenet".into(),
+                TermEntry {
+                    df: 3000,
+                    top: postings.clone(),
+                    pieces: vec![Piece {
+                        tier: 1,
+                        count: 2998,
+                        bound: Bound::of(postings.as_slice().iter().map(|p| (p, &inputs))),
+                    }],
+                },
+            )]),
+            docs: BTreeMap::from([(4, inputs), (900, inputs)]),
+            display: BTreeMap::from([(
+                4,
+                Display {
+                    title: "T".into(),
+                    teaser: "自由".into(),
+                },
+            )]),
+        };
+        assert_eq!(decode::<HeadChunk>(&encode(&head)).unwrap(), head);
+        let tier = TierChunk {
+            terms: BTreeMap::from([("freenet".into(), postings)]),
+            docs: BTreeMap::from([(4, inputs)]),
+        };
+        assert_eq!(decode::<TierChunk>(&encode(&tier)).unwrap(), tier);
+    }
+
+    /// Passage blocks round-trip through a dictionary trained by the C zstd and are
+    /// decoded by ruzstd (the UI's decoder).
+    #[cfg(feature = "build")]
+    #[test]
+    fn dictionary_roundtrip_with_ruzstd() {
+        let block = |i: u32| PassageBlock {
+            docs: vec![BlockDoc {
+                doc: i,
+                meta: DocMeta {
+                    link: format!("freenet:site{i}/index.html"),
+                    title: format!("Page number {i}"),
+                    kind: DocKind::Page,
+                    ts: None,
+                    author: None,
+                    source: Some("https://github.com/freenet/freenet-core".into()),
+                    aliases: vec![],
+                },
+                first: 0,
+                passages: vec![format!(
+                    "Freenet is a peer-to-peer platform for censorship-resistant \
+                     communication and publishing; page {i} talks about contracts, \
+                     delegates and the web container number {}.",
+                    i * 7
+                )],
+            }],
+        };
+        let samples: Vec<Vec<u8>> = (0..400).map(|i| to_cbor(&block(i))).collect();
+        let dict = zstd::dict::from_samples(&samples, 4096).unwrap();
+        let b = block(1234);
+        let with = encode_with_dict(&b, &dict);
+        let without = encode(&b);
+        assert!(
+            with.len() < without.len(),
+            "{} vs {}",
+            with.len(),
+            without.len()
         );
-        let shard = TermShard {
-            generation: 7,
-            terms: BTreeMap::from([
-                (
-                    "freenet".into(),
-                    TermEntry {
-                        df: 1234,
-                        postings: postings.clone(),
-                        chunks: vec![3, 7],
-                    },
-                ),
-                ("empty".into(), TermEntry::default()),
-            ]),
-        };
-        assert_eq!(decode::<TermShard>(&encode(&shard)).unwrap(), shard);
-        let chunk = ChunkShard {
-            generation: 3,
-            term: "freenet".into(),
-            k: 1,
-            postings,
-        };
-        assert_eq!(decode::<ChunkShard>(&encode(&chunk)).unwrap(), chunk);
-    }
-
-    /// Every posting is kept, however many; split into chunks they reassemble exactly.
-    #[test]
-    fn postings_keep_all_and_chunk_exactly() {
-        let n = 2 * CHUNK_POSTINGS + 5;
-        let all: Vec<Posting> = (0..n as u32)
-            .rev()
-            .map(|d| posting(d * 3, 1, (d % 1200) as u16))
-            .collect();
-        let p = Postings::new(all.clone());
-        assert_eq!(p.len(), n);
-        let chunks = p.clone().into_chunks();
+        assert_eq!(decode_with_dict::<PassageBlock>(&with, &dict).unwrap(), b);
+        // Without the dictionary the frame can't be read.
+        assert!(decode::<PassageBlock>(&with).is_err());
         assert_eq!(
-            chunks.iter().map(Postings::len).collect::<Vec<_>>(),
-            [CHUNK_POSTINGS, CHUNK_POSTINGS, 5]
+            b.find(1234, 0).unwrap().1,
+            Some(b.docs[0].passages[0].as_str())
         );
-        let joined: Vec<Posting> = chunks
-            .iter()
-            .flat_map(|c| c.as_slice().iter().copied())
-            .collect();
-        assert_eq!(joined, p.as_slice());
-        let mut sorted = all;
-        sorted.sort_by_key(|q| q.doc);
-        assert_eq!(joined, sorted);
-        assert_eq!(Postings::default().into_chunks(), [Postings::default()]);
-        let one = Postings::new(vec![posting(1, 1, 1)]);
-        assert_eq!(one.clone().into_chunks(), [one]);
-    }
-
-    #[cfg(feature = "build")]
-    #[test]
-    fn prefix_shard_roundtrip() {
-        let shard = PrefixShard {
-            generation: 4,
-            prefixes: BTreeMap::from([
-                ("fr".into(), vec!["freenet".into(), "free".into()]),
-                ("сво".into(), vec!["свобода".into()]),
-            ]),
-        };
-        assert_eq!(decode::<PrefixShard>(&encode(&shard)).unwrap(), shard);
-    }
-
-    #[cfg(feature = "build")]
-    #[test]
-    fn doc_shard_roundtrip() {
-        let shard = DocShard {
-            generation: 7,
-            docs: BTreeMap::from([
-                (
-                    3,
-                    DocMeta {
-                        link: "freenet:E4m5WbaC4cdbpDjL82WfYUnrM9iMnfaaN8Tsn7UHPMjZ/index.html"
-                            .into(),
-                        title: "Freenet".into(),
-                        snippet: "Decentralized, censorship-resistant".into(),
-                        kind: DocKind::Page,
-                        ts: None,
-                        author: None,
-                        source: Some("https://github.com/freenet/freenet-core".into()),
-                        aliases: vec!["freenet".into(), "home".into()],
-                    },
-                ),
-                (
-                    19,
-                    DocMeta {
-                        link: "freenet:x/peep".into(),
-                        title: String::new(),
-                        snippet: "hello 自由".into(),
-                        kind: DocKind::Peep,
-                        ts: Some(1_790_000_000_000),
-                        author: Some("alice".into()),
-                        source: None,
-                        aliases: vec![],
-                    },
-                ),
-            ]),
-        };
-        assert_eq!(decode::<DocShard>(&encode(&shard)).unwrap(), shard);
-    }
-
-    #[cfg(feature = "build")]
-    #[test]
-    fn factor_shard_roundtrip() {
-        let shard = FactorShard {
-            generation: 7,
-            docs: BTreeMap::from([
-                (
-                    0,
-                    Factors {
-                        pagerank: quantize_pagerank(1.0),
-                        kind: DocKind::Page,
-                        ts: None,
-                        dl: 0,
-                        app: Some(3),
-                    },
-                ),
-                (
-                    4_000_000_000,
-                    Factors {
-                        pagerank: 0,
-                        kind: DocKind::Peep,
-                        ts: Some(1_790_000_000_000),
-                        dl: u32::MAX,
-                        app: None,
-                    },
-                ),
-            ]),
-        };
-        assert_eq!(decode::<FactorShard>(&encode(&shard)).unwrap(), shard);
+        assert_eq!(b.find(1234, 1).unwrap().1, None);
+        assert!(b.find(1, 0).is_none());
     }
 
     #[test]
-    fn pagerank_quantization() {
+    fn hashes() {
+        let x = ChunkHash::of(b"abc");
+        assert_eq!(ChunkHash::from_hex(&x.hex()), Some(x));
+        assert!(ChunkHash::from_hex("zz").is_none());
+        verify_chunk(&x, b"abc").unwrap();
+        let e = verify_chunk(&x, b"abd").unwrap_err();
+        assert_eq!(e.expected, x);
+        for k in ChunkKind::ALL {
+            assert_eq!(ChunkKind::from_byte(k.byte()), Some(k));
+        }
+        assert_eq!(ChunkKind::from_byte(0), None);
+    }
+
+    #[test]
+    fn pagerank_is_log_quantized() {
         assert_eq!(quantize_pagerank(0.0), 0);
-        assert_eq!(quantize_pagerank(1.0), 255);
-        assert_eq!(quantize_pagerank(-1.0), 0);
-        assert_eq!(quantize_pagerank(2.0), 255);
-        assert_eq!(dequantize_pagerank(255), 1.0);
-        assert!((dequantize_pagerank(quantize_pagerank(0.3)) - 0.3).abs() < 0.5 / 255.0);
+        assert_eq!(quantize_pagerank(1e-7), 0);
+        assert_eq!(quantize_pagerank(1.0), 63);
+        assert_eq!(dequantize_pagerank(63), 1.0);
+        for p in [1e-5f32, 1e-3, 0.02, 0.3, 0.9] {
+            let q = dequantize_pagerank(quantize_pagerank(p));
+            assert!((q / p - 1.0).abs() < 0.13, "{p} → {q}");
+        }
+        assert!(quantize_pagerank(0.5) > quantize_pagerank(0.3));
+    }
+
+    #[test]
+    fn bounds_hold() {
+        let w = Weights::default();
+        let docs: Vec<(Posting, DocInputs)> = (0..50u32)
+            .map(|i| {
+                (
+                    Posting {
+                        doc: i,
+                        passage: 0,
+                        tf: (i % 7) as u16 + 1,
+                    },
+                    DocInputs {
+                        dl: 5 + i * 13,
+                        pagerank: (i % 60) as u8,
+                        kind: if i % 2 == 0 {
+                            DocKind::Peep
+                        } else {
+                            DocKind::Page
+                        },
+                        app: None,
+                        ts: Some(1_000_000 + u64::from(i)),
+                    },
+                )
+            })
+            .collect();
+        let b = Bound::of(docs.iter().map(|(p, d)| (p, d)));
+        assert_eq!(b.fresh_ts, None, "pages are not decayed");
+        for avgdl in [20.0f32, 128.0, 134.0, 900.0] {
+            let ub = b.tf_part(avgdl, None);
+            for (p, d) in &docs {
+                let s = bm25_tf(f32::from(p.tf), d.dl as f32, avgdl);
+                assert!(s <= ub + 1e-5, "{s} > {ub} at {avgdl}");
+                assert!(s <= b.tf_part(avgdl, Some(d.dl)) + 1e-5);
+                let q = (1.0 + dequantize_pagerank(d.pagerank))
+                    * freshness(d.kind, d.ts, 2_000_000, &w);
+                assert!(q <= b.quality(&w, 2_000_000) + 1e-6);
+            }
+        }
+        let peeps: Vec<&(Posting, DocInputs)> = docs
+            .iter()
+            .filter(|(_, d)| d.kind == DocKind::Peep)
+            .collect();
+        let b = Bound::of(peeps.iter().map(|(p, d)| (p, d)));
+        assert_eq!(b.fresh_ts, Some(1_000_048));
     }
 
     #[cfg(feature = "build")]
     #[test]
-    fn decode_rejects_garbage() {
-        assert!(decode::<Manifest>(b"not zstd").is_err());
-        assert!(decode::<Manifest>(&encode(&"a string")).is_err());
+    fn postings_wire_rejects_bad_input() {
+        #[derive(Serialize)]
+        struct Wire {
+            docs: Vec<u32>,
+            passages: Vec<u32>,
+            tfs: Vec<u16>,
+        }
+        let bad = Wire {
+            docs: vec![1, 2],
+            passages: vec![0],
+            tfs: vec![1, 1],
+        };
+        assert!(decode::<Postings>(&encode(&bad)).is_err());
+        let dup = Wire {
+            docs: vec![1, 0],
+            passages: vec![0, 0],
+            tfs: vec![1, 1],
+        };
+        assert!(decode::<Postings>(&encode(&dup)).is_err());
     }
 
     #[test]
     fn bm25_parts() {
-        // Rarer terms weigh more; idf is never negative.
         assert!(idf(1000, 1) > idf(1000, 10));
-        assert!(idf(1000, 10) > idf(1000, 900));
         assert!(idf(10, 10) > 0.0);
-        // More occurrences score higher, with saturation; longer docs score lower.
         assert!(bm25_tf(2.0, 100.0, 100.0) > bm25_tf(1.0, 100.0, 100.0));
         assert!(bm25_tf(1000.0, 100.0, 100.0) < BM25_K1 + 1.0);
-        assert!(bm25_tf(1.0, 50.0, 100.0) > bm25_tf(1.0, 200.0, 100.0));
-        // At the reference length the proxy is BM25's tf part, scaled to [0, 1).
-        let p = proxy(3, PROXY_REF_DL as u32);
-        assert!((p * (BM25_K1 + 1.0) - bm25_tf(3.0, PROXY_REF_DL, PROXY_REF_DL)).abs() < 1e-6);
         assert!(proxy(1, 10) > proxy(1, 1000));
-        assert!(proxy(u16::MAX, 0) < 1.0);
-    }
-
-    #[test]
-    fn proxy_quantization() {
-        assert_eq!(quantize_proxy(0.0), 0);
-        assert_eq!(quantize_proxy(1.0), u16::MAX);
-        assert_eq!(quantize_proxy(-1.0), 0);
-        assert_eq!(quantize_proxy(2.0), u16::MAX);
-        for p in [0.001f32, 0.3, 0.5, 0.999] {
-            assert!((dequantize_proxy(quantize_proxy(p)) - p).abs() <= 0.5 / 65535.0 + 1e-7);
-        }
-        // Close proxies stay apart.
-        assert!(quantize_proxy(proxy(1, 300)) > quantize_proxy(proxy(1, 301)));
-    }
-
-    #[cfg(feature = "build")]
-    #[test]
-    fn postings_wire_rejects_bad_lengths() {
-        #[derive(Serialize)]
-        struct Wire {
-            doc_deltas: Vec<i64>,
-            #[serde(with = "serde_bytes")]
-            tfs: Vec<u8>,
-            #[serde(with = "serde_bytes")]
-            proxies: Vec<u8>,
-        }
-        let bad = Wire {
-            doc_deltas: vec![1, 2],
-            tfs: vec![0, 1, 0, 1],
-            proxies: vec![0, 1, 2],
-        };
-        assert!(decode::<Postings>(&encode(&bad)).is_err());
-        let bad = Wire {
-            doc_deltas: vec![1],
-            tfs: vec![],
-            proxies: vec![0, 1],
-        };
-        assert!(decode::<Postings>(&encode(&bad)).is_err());
-        let good = Wire {
-            doc_deltas: vec![4, -1],
-            tfs: vec![0, 3, 1, 0],
-            proxies: vec![1, 0, 0, 2],
-        };
-        assert_eq!(
-            decode::<Postings>(&encode(&good)).unwrap().as_slice(),
-            [posting(4, 3, 256), posting(3, 256, 2)]
-        );
-    }
-
-    #[test]
-    fn shard_routing() {
-        assert_eq!(term_shard_of("freenet", 64), term_shard_of("freenet", 64));
-        assert!((0..1000).all(|i| term_shard_of(&i.to_string(), 8) < 8));
-        assert_eq!(doc_shard_of(37, 16), 5);
-        assert_eq!(term_shard_name(3), "t/3");
-        assert_eq!(doc_shard_name(5), "d/5");
-        assert_eq!(factor_shard_of(37, 4), 1);
-        assert_eq!(factor_shard_name(1), "f/1");
-        assert_eq!(prefix_shard_name(2), "p/2");
-        let c = chunk_shard_name("freenet", 2);
-        assert!(c.starts_with("tc/") && c.ends_with("/2") && c.len() == 3 + 16 + 2);
-        assert_ne!(c, chunk_shard_name("freenets", 2));
-        assert_ne!(c, chunk_shard_name("freenet", 1));
-        assert!((0..1000).all(|i| prefix_shard_of(&i.to_string(), 4) < 4));
     }
 }

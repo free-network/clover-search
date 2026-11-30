@@ -1,29 +1,25 @@
 //! `clover-search build`: turn the processed data (`processed.sqlite`, with
 //! `crawl.sqlite` attached for contracts and the blocklist, and the tantivy index) into
-//! the published shard payloads of DESIGN §5 — `manifest`, `t/<i>`, `tc/<hash>/<k>`,
-//! `f/<k>`, `d/<j>`, `p/<i>` — plus a JSON build report.
+//! an index snapshot of format v6 (DESIGN §5, §12): content-addressed chunks in
+//! `<out>/chunks/<blake3 hex>`, the manifest listing them in `<out>/manifest`, and a
+//! JSON build report.
 //!
-//! * Term shards are read straight from tantivy's term dictionaries and postings. A
-//!   term's posting for a doc holds its weighted term frequency (the raw frequency in
-//!   each clover-tokenized field times the field's [`FIELD_WEIGHTS`] entry, summed) and
-//!   the doc-local `clover_index::proxy`. Nothing in a term shard depends on corpus-wide
-//!   statistics: BM25 is computed at query time. Every posting is kept: a term's entry
-//!   holds the first `clover_index::CHUNK_POSTINGS` (by doc id), and chunk shards
-//!   `tc/<hash>/<k>` the rest.
-//! * Prefix shards hold, for every 2- to 4-char prefix of the terms, every term
-//!   starting with it, most frequent (by `df`) first (`clover_index::completion_table`).
-//! * PageRank and the weighted doc length (the sum of all its weighted term
-//!   frequencies, i.e. its token counts times the field weights) go into the factor
-//!   shards; `n_docs` and `avgdl` over the indexed docs into the manifest.
-//! * Every shard carries the generation in which its content last changed, and the
-//!   manifest lists them all: a shard whose content (everything but the generation
-//!   field) hashes the same as in the previous build keeps that build's generation, so
-//!   its bytes are identical and `publish` skips it.
-//! * Every doc gets two `type:` types: its kind and its source app (from the
-//!   `processed` kind of its contract, or for an app-owned contract its app's label as
-//!   a `clover_index::app_slug`). The manifest lists the apps, the factor shards each
-//!   doc's app, and a synthetic term per type (`clover_index::type_term`) lists all the
-//!   type's docs, with their PageRank and freshness at build time as the proxy.
+//! * Postings are read straight from tantivy's term dictionaries: a term's posting for
+//!   a doc holds its weighted term frequency (the raw frequency in each clover-tokenized
+//!   field times the field's [`FIELD_WEIGHTS`] entry, summed) and the doc's passage
+//!   where the term occurs most. Every doc has two synthetic type terms
+//!   (`clover_index::type_term`), its kind and its source app.
+//! * Terms are hashed into buckets; each bucket is laid out by
+//!   `clover_index::layout_bucket` into a head chunk (tier A, with the docs' inputs,
+//!   titles and teasers) and tier chunks (tiers B and C with their docs' inputs). The
+//!   bucket count is a power of two that never shrinks, chosen so head chunks stay
+//!   within [`P95_LIMIT`] (p95) and [`MAX_CHUNK_BYTES`].
+//! * Every text term with its `df` goes into ordered range chunks (prefix completion).
+//! * Every doc's text is split into passages (`clover_index::split_passages`), packed
+//!   with the doc's display metadata into passage blocks compressed with a zstd
+//!   dictionary. The dictionary is trained on the corpus at a full build (`--full`, or
+//!   when none is stored) and kept in `build.sqlite` otherwise; so are the block
+//!   boundaries, so an unchanged block keeps its bytes and address.
 //! * Docs are excluded when their contract or author is blocklisted, or when the store
 //!   has no doc row for them (noindex docs never get one).
 
@@ -33,18 +29,18 @@ pub mod state;
 
 mod local_query;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use clover_index::{
-    BUILTIN_APPS, ChunkShard, DocKind, DocMeta, DocShard, FORMAT_VERSION, FactorShard, Factors,
-    MANIFEST_SHARD, Manifest, Posting, Postings, PrefixShard, ShardGenerations, TOKENIZER_VERSION,
-    TYPE_TERM_PREFIX, TermEntry, TermShard, Weights, app_slug, chunk_shard_name, completion_table,
-    dequantize_pagerank, doc_shard_name, doc_shard_of, encode, factor_shard_name, factor_shard_of,
-    freshness, prefix_shard_name, prefix_shard_of, proxy, quantize_pagerank, quantize_proxy,
-    split_term, term_shard_name, term_shard_of, type_term,
+    BUILTIN_APPS, BlockDoc, BlockRef, BucketRef, ChunkHash, ChunkKind, Display, DocInputs, DocKind,
+    DocMeta, FORMAT_VERSION, MANIFEST_SHARD, Manifest, PassageBlock, Posting, RangeRef,
+    TOKENIZER_VERSION, TYPE_TERM_PREFIX, Weights, app_slug, bucket_of, cut_ranges, cut_words,
+    encode, encode_with_dict, layout_bucket, quantize_pagerank, split_passages, teaser, to_cbor,
+    tokenize, train_dictionary, type_term,
 };
+use rayon::prelude::*;
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use tantivy::postings::Postings as _;
@@ -52,23 +48,35 @@ use tantivy::schema::{Field, FieldType, IndexRecordOption, Schema, Value};
 use tantivy::{DocAddress, DocSet, Index, Searcher, TERMINATED, TantivyDocument};
 
 pub use local_query::{BuiltHit, BuiltResults, query_built};
-pub use state::{BuildState, Counts, ShardContent};
+pub use sizing::{MAX_CHUNK_BYTES, P95_LIMIT};
+pub use state::BuildState;
 
 /// Name of the tokenizer `text_index` registers for full-text fields; fields indexed
-/// with it are the ones turned into term shards.
+/// with it are the ones turned into postings.
 const CLOVER_TOKENIZER: &str = "clover";
 
 /// Weight of each clover-tokenized field: a term occurrence there counts this many
-/// times towards the doc's term frequency and length. Fixed constants, so a posting
-/// depends only on its own doc. A clover-tokenized field missing here fails the build.
+/// times towards the doc's term frequency and length. A clover-tokenized field missing
+/// here fails the build.
 pub const FIELD_WEIGHTS: [(&str, u32); 4] =
     [("title", 2), ("text", 1), ("aliases", 2), ("source", 1)];
 
-/// Snippets are the start of the doc text, whitespace collapsed, at most this many chars.
-pub const SNIPPET_CHARS: usize = 200;
+/// Inline titles (tier A) are cut to this many chars; the passage blocks hold all of it.
+pub const TITLE_CHARS: usize = 120;
+
+/// Passage blocks are filled to about this many bytes of CBOR (before compression)…
+pub const BLOCK_RAW_TARGET: usize = 256 * 1024;
+/// …and a block kept from the last build is split when it grows past this.
+pub const BLOCK_RAW_MAX: usize = 512 * 1024;
+/// Range chunks hold about this many bytes of terms.
+pub const RANGE_RAW_TARGET: usize = 256 * 1024;
+/// At most this many bytes of docs (CBOR) train the dictionary.
+pub const DICT_SAMPLE_BYTES: usize = 32 << 20;
 
 /// Name of the build report in the output directory.
 pub const REPORT_FILE: &str = "report.json";
+/// Directory of the chunk files in the output directory.
+pub const CHUNKS_DIR: &str = "chunks";
 
 pub struct Options<'a> {
     /// Crawl database (`crawl.sqlite`: contracts, blocklist).
@@ -81,6 +89,8 @@ pub struct Options<'a> {
     pub out: &'a Path,
     /// Unix milliseconds; the manifest's `built_at` and the publish version.
     pub now_ms: u64,
+    /// Full rebuild: retrain the passage dictionary and re-cut every passage block.
+    pub full: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -91,25 +101,21 @@ pub struct Report {
     pub n_terms: u64,
     /// Synthetic type terms (one per kind and app with docs).
     pub n_type_terms: u64,
-    /// Terms (text and type) with more postings than fit their entry, continued in
-    /// chunk shards.
-    pub n_chunked_terms: u64,
+    /// Terms with postings beyond tier A (in tier chunks).
+    pub n_tiered_terms: u64,
+    pub n_buckets: u32,
+    pub n_passages: u64,
     /// The manifest's app table.
     pub apps: Vec<String>,
     /// Docs of app-owned contracts whose app is no longer known (no app, kind only).
     pub docs_without_app: u64,
-    /// Prefix keys with completions.
-    pub n_prefixes: u64,
     pub avgdl: f32,
     pub excluded: Excluded,
-    pub term_shards: KindReport,
-    /// Continuation chunks of large terms' postings (`tc/<hash>/<k>`).
-    pub chunk_shards: KindReport,
-    pub factor_shards: KindReport,
-    pub doc_shards: KindReport,
-    pub prefix_shards: KindReport,
-    /// Every payload file by shard name, manifest included.
-    pub shards: BTreeMap<String, ShardReport>,
+    /// The passage dictionary was (re)trained by this build.
+    pub dictionary_trained: bool,
+    pub manifest_bytes: u64,
+    /// Per chunk kind (`head`, `tier`, `range`, `passages`, `dictionary`).
+    pub chunks: BTreeMap<String, KindReport>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,27 +126,17 @@ pub struct Excluded {
     pub not_in_store: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KindReport {
     pub count: u32,
     pub total_bytes: u64,
     pub p95_bytes: u64,
     pub max_bytes: u64,
-    /// Shards whose content changed in this build (they carry its generation).
-    pub changed: u32,
+    /// Chunks the previous build in the output directory did not have.
+    pub new: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ShardReport {
-    pub bytes: u64,
-    /// BLAKE3 of the payload file, hex.
-    pub hash: String,
-    /// Generation the payload carries: the build in which its content last changed
-    /// (the manifest's is always the current build).
-    pub generation: u64,
-}
-
-/// BLAKE3 hex of a shard payload, as recorded in the report and by the publisher.
+/// BLAKE3 hex of a payload, as recorded for the published manifest.
 pub fn payload_hash(payload: &[u8]) -> String {
     blake3::hash(payload).to_hex().to_string()
 }
@@ -412,35 +408,23 @@ fn parse_kind(s: &str) -> Result<DocKind> {
     })
 }
 
-/// Start of `text`, whitespace collapsed, at most [`SNIPPET_CHARS`] chars.
-pub fn snippet(text: &str) -> String {
-    let mut out = String::new();
-    let mut chars = 0;
-    for word in text.split_whitespace() {
-        let sep = usize::from(!out.is_empty());
-        let len = word.chars().count();
-        if chars + sep + len > SNIPPET_CHARS {
-            if out.is_empty() {
-                out.extend(word.chars().take(SNIPPET_CHARS));
-            }
-            break;
-        }
-        if sep == 1 {
-            out.push(' ');
-        }
-        out.push_str(word);
-        chars += sep + len;
-    }
-    out
+/// One indexed doc.
+struct DocData {
+    meta: DocMeta,
+    inputs: DocInputs,
+    passages: Vec<String>,
+    teaser: String,
 }
 
 struct Corpus {
-    docs: BTreeMap<u32, (DocMeta, Factors)>,
+    docs: BTreeMap<u32, DocData>,
     /// The manifest's app table.
     apps: Vec<String>,
     docs_without_app: u64,
-    /// term → doc → weighted term frequency.
-    tfs: HashMap<String, HashMap<u32, u32>>,
+    /// Every term's postings (type terms included), unsorted.
+    postings: HashMap<String, Vec<Posting>>,
+    n_text_terms: u64,
+    n_type_terms: u64,
     avgdl: f32,
     excluded: Excluded,
 }
@@ -465,9 +449,10 @@ fn read_corpus(searcher: &Searcher, schema: &Schema, store: &StoreData) -> Resul
         store.edges.iter().map(|(s, d)| (s.as_str(), d.as_str())),
     );
 
-    // Pass 1: stored fields → doc metadata, and each segment's local doc → our doc id.
+    // Pass 1: stored fields → doc metadata and passages, and each segment's local doc →
+    // our doc id.
     let mut excluded = Excluded::default();
-    let mut docs: BTreeMap<u32, (DocMeta, Factors)> = BTreeMap::new();
+    let mut docs: BTreeMap<u32, DocData> = BTreeMap::new();
     let mut seg_ids: Vec<Vec<Option<u32>>> = Vec::new();
     // doc id → its app's name.
     let mut doc_apps: HashMap<u32, String> = HashMap::new();
@@ -510,10 +495,10 @@ fn read_corpus(searcher: &Searcher, schema: &Schema, store: &StoreData) -> Resul
             let kind =
                 parse_kind(&text(f_kind).with_context(|| format!("doc {doc_id} without kind"))?)?;
             let ts = d.get_first(f_ts).and_then(|v| v.as_u64());
+            let body = text(f_text).unwrap_or_default();
             let meta = DocMeta {
                 link: text(f_link).with_context(|| format!("doc {doc_id} without link"))?,
                 title: text(f_title).unwrap_or_default(),
-                snippet: snippet(&text(f_text).unwrap_or_default()),
                 kind,
                 ts,
                 author,
@@ -526,15 +511,21 @@ fn read_corpus(searcher: &Searcher, schema: &Schema, store: &StoreData) -> Resul
             if let Some(app) = app {
                 doc_apps.insert(id, app.clone());
             }
-            let factors = Factors {
+            let inputs = DocInputs {
+                dl: 0, // set from the postings below
                 pagerank: quantize_pagerank(pagerank.get(&contract).copied().unwrap_or(0.0)),
                 kind,
-                ts,
-                dl: 0,     // set from the postings below
                 app: None, // set from the app table below
+                ts,
+            };
+            let data = DocData {
+                meta,
+                inputs,
+                teaser: teaser(&body),
+                passages: split_passages(&body),
             };
             ensure!(
-                docs.insert(id, (meta, factors)).is_none(),
+                docs.insert(id, data).is_none(),
                 "doc id {id} is indexed twice in tantivy"
             );
             ids[local as usize] = Some(id);
@@ -543,37 +534,106 @@ fn read_corpus(searcher: &Searcher, schema: &Schema, store: &StoreData) -> Resul
     }
 
     // Pass 2: every posting of every clover-tokenized field: raw term frequencies times
-    // the field weight, summed per term and doc. Every token is one occurrence of some
-    // term, so the same sums per doc are its weighted length. Deleted docs (replaced
-    // copies not merged away yet) have no id and are skipped.
-    let mut tfs: HashMap<String, HashMap<u32, u32>> = HashMap::new();
-    let mut dls: HashMap<u32, u64> = HashMap::new();
+    // the field weight, per doc. Deleted docs (replaced copies not merged away yet) have
+    // no id and are skipped.
+    let mut terms: Vec<String> = vec![];
+    let mut term_ids: HashMap<String, u32> = HashMap::new();
+    let mut by_doc: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
     for &(field, weight) in &fields {
         for (seg, ids) in searcher.segment_readers().iter().zip(&seg_ids) {
             let inverted = seg.inverted_index(field)?;
-            let mut terms = inverted.terms().stream()?;
-            while terms.advance() {
+            let mut stream = inverted.terms().stream()?;
+            while stream.advance() {
                 let term =
-                    std::str::from_utf8(terms.key()).context("non-UTF-8 term in a text field")?;
+                    std::str::from_utf8(stream.key()).context("non-UTF-8 term in a text field")?;
                 let mut postings = inverted
-                    .read_postings_from_terminfo(terms.value(), IndexRecordOption::WithFreqs)?;
+                    .read_postings_from_terminfo(stream.value(), IndexRecordOption::WithFreqs)?;
+                let mut tid = None;
                 let mut local = postings.doc();
                 while local != TERMINATED {
                     if let Some(id) = ids[local as usize] {
-                        let tf = postings.term_freq() * weight;
-                        let per_doc = match tfs.get_mut(term) {
-                            Some(m) => m,
-                            None => tfs.entry(term.to_owned()).or_default(),
-                        };
-                        let e = per_doc.entry(id).or_default();
-                        *e = e.saturating_add(tf);
-                        *dls.entry(id).or_default() += u64::from(tf);
+                        let t = *tid.get_or_insert_with(|| match term_ids.get(term) {
+                            Some(&t) => t,
+                            None => {
+                                let t = terms.len() as u32;
+                                terms.push(term.to_owned());
+                                term_ids.insert(term.to_owned(), t);
+                                t
+                            }
+                        });
+                        by_doc
+                            .entry(id)
+                            .or_default()
+                            .push((t, postings.term_freq() * weight));
                     }
                     local = postings.advance();
                 }
             }
         }
     }
+
+    // Per doc: merge the fields, its length, and each term's best passage.
+    let per_doc: Vec<DocPostings> = by_doc
+        .into_par_iter()
+        .map(|(doc, mut tfs)| {
+            tfs.sort_unstable_by_key(|t| t.0);
+            let mut merged: Vec<(u32, u32)> = Vec::with_capacity(tfs.len());
+            for (t, tf) in tfs {
+                match merged.last_mut() {
+                    Some(last) if last.0 == t => last.1 = last.1.saturating_add(tf),
+                    _ => merged.push((t, tf)),
+                }
+            }
+            let dl: u32 = merged.iter().fold(0u32, |a, t| a.saturating_add(t.1));
+            // term → (passage, occurrences there), the first passage with the most.
+            let mut best: HashMap<&str, (u32, u32)> = HashMap::new();
+            let passages = &docs[&doc].passages;
+            for (pi, p) in passages.iter().enumerate() {
+                let mut here: HashMap<String, u32> = HashMap::new();
+                for t in tokenize(p) {
+                    *here.entry(t).or_default() += 1;
+                }
+                for (t, n) in here {
+                    if let Some(&tid) = term_ids.get(&t) {
+                        let e = best
+                            .entry(terms[tid as usize].as_str())
+                            .or_insert((pi as u32, 0));
+                        if n > e.1 {
+                            *e = (pi as u32, n);
+                        }
+                    }
+                }
+            }
+            let postings = merged
+                .into_iter()
+                .map(|(t, tf)| {
+                    let passage = best.get(terms[t as usize].as_str()).map_or(0, |b| b.0);
+                    (
+                        t,
+                        Posting {
+                            doc,
+                            passage,
+                            tf: u16::try_from(tf).unwrap_or(u16::MAX),
+                        },
+                    )
+                })
+                .collect();
+            (doc, dl, postings)
+        })
+        .collect();
+    let mut postings: Vec<Vec<Posting>> = vec![vec![]; terms.len()];
+    for (doc, dl, ps) in per_doc {
+        docs.get_mut(&doc)
+            .expect("postings come from docs")
+            .inputs
+            .dl = dl;
+        for (t, p) in ps {
+            postings[t as usize].push(p);
+        }
+    }
+    let mut postings: HashMap<String, Vec<Posting>> = terms.into_iter().zip(postings).collect();
+    let n_text_terms = postings.len() as u64;
+
     // The app table: the built-in apps in their fixed order (so their indexes never
     // move), then the other apps with docs, sorted.
     let mut apps: Vec<String> = BUILTIN_APPS.iter().map(|a| a.to_string()).collect();
@@ -593,16 +653,38 @@ fn read_corpus(searcher: &Searcher, schema: &Schema, store: &StoreData) -> Resul
         .map(|(i, a)| (a.as_str(), i as u16))
         .collect();
     let mut docs_without_app = 0;
-    for (id, (_, f)) in docs.iter_mut() {
-        f.app = doc_apps.get(id).map(|a| app_index[a.as_str()]);
-        docs_without_app += u64::from(f.app.is_none());
-    }
-
     let mut total_dl = 0u64;
-    for (&id, (_, f)) in docs.iter_mut() {
-        let dl = dls.get(&id).copied().unwrap_or(0);
-        f.dl = u32::try_from(dl).with_context(|| format!("doc {id}: length {dl} overflows u32"))?;
-        total_dl += dl;
+    let mut type_postings: BTreeMap<String, Vec<Posting>> = BTreeMap::new();
+    for (&id, d) in docs.iter_mut() {
+        d.inputs.app = doc_apps.get(&id).map(|a| app_index[a.as_str()]);
+        docs_without_app += u64::from(d.inputs.app.is_none());
+        total_dl += u64::from(d.inputs.dl);
+        // Its type terms: its kind and its app (a kind and an app of the same name are
+        // one type).
+        let mut types = vec![d.inputs.kind.name()];
+        if let Some(a) = d.inputs.app {
+            let a = apps[usize::from(a)].as_str();
+            if !types.contains(&a) {
+                types.push(a);
+            }
+        }
+        for ty in types {
+            type_postings
+                .entry(type_term(ty))
+                .or_default()
+                .push(Posting {
+                    doc: id,
+                    passage: 0,
+                    tf: 0,
+                });
+        }
+    }
+    let n_type_terms = type_postings.len() as u64;
+    for (term, p) in type_postings {
+        ensure!(
+            postings.insert(term.clone(), p).is_none(),
+            "type term {term:?} collides with a text term"
+        );
     }
     let avgdl = if docs.is_empty() {
         0.0
@@ -613,128 +695,234 @@ fn read_corpus(searcher: &Searcher, schema: &Schema, store: &StoreData) -> Resul
         docs,
         apps,
         docs_without_app,
-        tfs,
+        postings,
+        n_text_terms,
+        n_type_terms,
         avgdl,
         excluded,
     })
 }
 
-/// A shard payload type: content plus the generation in which it last changed.
-trait Generational: Serialize {
-    fn set_generation(&mut self, generation: u64);
+/// A doc's id, length and postings (by term id).
+type DocPostings = (u32, u32, Vec<(u32, Posting)>);
+
+/// A bucket's head chunk and tier chunks.
+type Bucket = (Chunk, Vec<Chunk>);
+
+/// A chunk of the snapshot.
+struct Chunk {
+    kind: ChunkKind,
+    state: Vec<u8>,
+    hash: ChunkHash,
 }
 
-impl Generational for TermShard {
-    fn set_generation(&mut self, generation: u64) {
-        self.generation = generation;
+impl Chunk {
+    fn new(kind: ChunkKind, state: Vec<u8>) -> Self {
+        Self {
+            kind,
+            hash: ChunkHash::of(&state),
+            state,
+        }
     }
 }
 
-impl Generational for ChunkShard {
-    fn set_generation(&mut self, generation: u64) {
-        self.generation = generation;
-    }
-}
-
-impl Generational for FactorShard {
-    fn set_generation(&mut self, generation: u64) {
-        self.generation = generation;
-    }
-}
-
-impl Generational for DocShard {
-    fn set_generation(&mut self, generation: u64) {
-        self.generation = generation;
-    }
-}
-
-impl Generational for PrefixShard {
-    fn set_generation(&mut self, generation: u64) {
-        self.generation = generation;
-    }
-}
-
-/// One encoded shard.
-struct Encoded {
-    payload: Vec<u8>,
-    content: ShardContent,
-}
-
-impl AsRef<[u8]> for Encoded {
-    fn as_ref(&self) -> &[u8] {
-        &self.payload
-    }
-}
-
-/// Give each of `shards` (named `name(i)`) the generation `prev` records for the same
-/// name when its content hash is unchanged, else `generation`, and encode it.
-fn encode_shards<T: Generational>(
-    shards: Vec<T>,
-    name: fn(u32) -> String,
-    prev: &HashMap<String, ShardContent>,
-    generation: u64,
-) -> Result<Vec<Encoded>> {
-    let named = shards
-        .into_iter()
-        .enumerate()
-        .map(|(i, s)| (name(i as u32), s));
-    encode_named(named, prev, generation)
-}
-
-/// [`encode_shards`] for shards with their names.
-fn encode_named<T: Generational>(
-    shards: impl IntoIterator<Item = (String, T)>,
-    prev: &HashMap<String, ShardContent>,
-    generation: u64,
-) -> Result<Vec<Encoded>> {
-    shards
-        .into_iter()
-        .map(|(name, mut shard)| {
-            // Hash the CBOR with the generation zeroed: the content alone.
-            shard.set_generation(0);
-            let mut cbor = Vec::new();
-            ciborium::into_writer(&shard, &mut cbor).context("CBOR of a shard")?;
-            let content_hash = payload_hash(&cbor);
-            let g = match prev.get(&name) {
-                Some(p) if p.content_hash == content_hash => p.generation,
-                _ => generation,
-            };
-            shard.set_generation(g);
-            Ok(Encoded {
-                payload: encode(&shard),
-                content: ShardContent {
-                    content_hash,
-                    generation: g,
-                },
+/// The bucket count and its laid-out, encoded buckets: `(head, tiers)` per bucket.
+fn buckets(corpus: &Corpus, prev: u32, built_at: u64) -> Result<(u32, Vec<Bucket>)> {
+    let w = Weights::default();
+    let input = |d: u32| corpus.docs[&d].inputs;
+    let display = |d: u32| {
+        let doc = &corpus.docs[&d];
+        Display {
+            title: cut_words(&doc.meta.title, TITLE_CHARS),
+            teaser: doc.teaser.clone(),
+        }
+    };
+    let layout = |n: u32| -> Result<Vec<Bucket>> {
+        let mut by_bucket: Vec<Vec<(String, Vec<Posting>)>> = vec![vec![]; n as usize];
+        for (t, p) in &corpus.postings {
+            by_bucket[bucket_of(t, n) as usize].push((t.clone(), p.clone()));
+        }
+        by_bucket
+            .into_par_iter()
+            .map(|terms| {
+                let (head, tiers) = layout_bucket(terms, &input, &display, built_at, &w);
+                let tiers: Vec<Chunk> = tiers
+                    .iter()
+                    .map(|t| Chunk::new(ChunkKind::Tier, encode(t)))
+                    .collect();
+                for t in &tiers {
+                    ensure!(
+                        t.state.len() <= MAX_CHUNK_BYTES,
+                        "a tier chunk is {} bytes, more than {MAX_CHUNK_BYTES}",
+                        t.state.len()
+                    );
+                }
+                Ok((Chunk::new(ChunkKind::Head, encode(&head)), tiers))
             })
+            .collect()
+    };
+    // Start from an estimate: the uncompressed head of one bucket holding everything,
+    // at a compression ratio of 3, per P95_LIMIT.
+    let estimate = {
+        let all: Vec<(String, Vec<Posting>)> = corpus
+            .postings
+            .iter()
+            .map(|(t, p)| (t.clone(), p.clone()))
+            .collect();
+        let (head, _) = layout_bucket(all, &input, &display, built_at, &w);
+        let raw = to_cbor(&head).len();
+        (raw / (3 * P95_LIMIT)).max(1).next_power_of_two() as u32
+    };
+    sizing::choose_count(prev.max(estimate), P95_LIMIT, layout, |(head, _)| {
+        head.state.len()
+    })
+}
+
+/// One passage or a doc without passages, in block order.
+struct Item {
+    doc: u32,
+    /// The passage number (0 for a doc without passages).
+    passage: u32,
+    /// The passage text, `None` for a doc without passages.
+    text: Option<usize>,
+}
+
+/// Cut the docs' passages into blocks of `(doc, passage)` items: a block of the last
+/// build (`prev`, its first keys) is kept as it is unless it grows past
+/// [`BLOCK_RAW_MAX`]; after the last of them blocks fill to [`BLOCK_RAW_TARGET`].
+fn plan_blocks(docs: &BTreeMap<u32, DocData>, prev: &[(u32, u32)]) -> Vec<Vec<Item>> {
+    let mut blocks: Vec<Vec<Item>> = vec![];
+    let mut cur: Vec<Item> = vec![];
+    let mut raw = 0usize;
+    let mut next = 0usize; // first boundary of `prev` after the current block's start
+    for (&doc, d) in docs {
+        let meta_size = 64 + d.meta.link.len() + d.meta.title.len();
+        let items: Vec<Item> = if d.passages.is_empty() {
+            vec![Item {
+                doc,
+                passage: 0,
+                text: None,
+            }]
+        } else {
+            (0..d.passages.len())
+                .map(|i| Item {
+                    doc,
+                    passage: i as u32,
+                    text: Some(i),
+                })
+                .collect()
+        };
+        for item in items {
+            let key = (item.doc, item.passage);
+            let size = item.text.map_or(0, |i| d.passages[i].len() + 8)
+                + if cur.last().is_none_or(|l: &Item| l.doc != doc) {
+                    meta_size
+                } else {
+                    0
+                };
+            let at_boundary = next < prev.len() && key >= prev[next];
+            let limit = if next < prev.len() {
+                BLOCK_RAW_MAX
+            } else {
+                BLOCK_RAW_TARGET
+            };
+            if !cur.is_empty() && (at_boundary || raw + size > limit) {
+                blocks.push(std::mem::take(&mut cur));
+                raw = 0;
+            }
+            while next < prev.len() && key >= prev[next] {
+                next += 1;
+            }
+            let size = item.text.map_or(0, |i| d.passages[i].len() + 8)
+                + if cur.last().is_none_or(|l: &Item| l.doc != doc) {
+                    meta_size
+                } else {
+                    0
+                };
+            raw += size;
+            cur.push(item);
+        }
+    }
+    if !cur.is_empty() {
+        blocks.push(cur);
+    }
+    blocks
+}
+
+/// The passage block of `items`.
+fn block_of(docs: &BTreeMap<u32, DocData>, items: &[Item]) -> PassageBlock {
+    let mut out: Vec<BlockDoc> = vec![];
+    for item in items {
+        let d = &docs[&item.doc];
+        if out.last().is_none_or(|b| b.doc != item.doc) {
+            out.push(BlockDoc {
+                doc: item.doc,
+                meta: d.meta.clone(),
+                first: item.passage,
+                passages: vec![],
+            });
+        }
+        if let Some(i) = item.text {
+            out.last_mut()
+                .expect("pushed above")
+                .passages
+                .push(d.passages[i].clone());
+        }
+    }
+    PassageBlock { docs: out }
+}
+
+/// Training samples for the dictionary: docs as they go into blocks, evenly spread
+/// over the corpus, at most [`DICT_SAMPLE_BYTES`].
+fn dictionary_samples(docs: &BTreeMap<u32, DocData>) -> Vec<Vec<u8>> {
+    let all: Vec<Vec<u8>> = docs
+        .par_iter()
+        .map(|(&doc, d)| {
+            to_cbor(&BlockDoc {
+                doc,
+                meta: d.meta.clone(),
+                first: 0,
+                passages: d.passages.clone(),
+            })
+        })
+        .collect();
+    let total: usize = all.iter().map(Vec::len).sum();
+    let stride = total.div_ceil(DICT_SAMPLE_BYTES).max(1);
+    all.into_iter()
+        .step_by(stride)
+        // zstd rejects samples over 128 KiB; the start of a long doc stands for it.
+        .map(|mut s| {
+            s.truncate(128 * 1024);
+            s
         })
         .collect()
 }
 
-fn kind_report(shards: &[Encoded], generation: u64) -> KindReport {
-    kind_report_of(shards, generation)
-}
-
-fn kind_report_of<'a>(
-    shards: impl IntoIterator<Item = &'a Encoded>,
-    generation: u64,
-) -> KindReport {
-    let shards: Vec<&Encoded> = shards.into_iter().collect();
-    let sizes: Vec<usize> = shards.iter().map(|s| s.payload.len()).collect();
+fn kind_report(chunks: &[&Chunk], previous: &HashSet<ChunkHash>) -> KindReport {
+    let sizes: Vec<usize> = chunks.iter().map(|c| c.state.len()).collect();
     KindReport {
-        count: shards.len() as u32,
+        count: chunks.len() as u32,
         total_bytes: sizes.iter().sum::<usize>() as u64,
         p95_bytes: sizing::p95(&sizes) as u64,
         max_bytes: sizes.iter().copied().max().unwrap_or(0) as u64,
-        changed: shards
+        new: chunks
             .iter()
-            .filter(|s| s.content.generation == generation)
+            .filter(|c| !previous.contains(&c.hash))
             .count() as u32,
     }
 }
 
-/// Run a build: read the crawl, write the shards to `opts.out`, record the generation in
-/// `state`. Returns the report (also written to `<out>/report.json`).
+/// The chunks of the v6 manifest in `out`, if it holds one (for the report).
+fn previous_chunks(out: &Path) -> HashSet<ChunkHash> {
+    std::fs::read(out.join(MANIFEST_SHARD))
+        .ok()
+        .and_then(|b| clover_index::decode_manifest(&b).ok())
+        .map(|m| m.chunks().into_iter().map(|c| c.0).collect())
+        .unwrap_or_default()
+}
+
+/// Run a build: read the processed data, write the snapshot to `opts.out`, record the
+/// build in `state`. Returns the report (also written to `<out>/report.json`).
 pub fn build(state: &BuildState, opts: &Options) -> Result<Report> {
     let store = load_store(opts.crawl_db, opts.processed_db)?;
     ensure!(
@@ -749,273 +937,158 @@ pub fn build(state: &BuildState, opts: &Options) -> Result<Report> {
 
     let last = state.last_build()?;
     let generation = last.map_or(1, |l| l.generation + 1);
-    let prev = last.map(|l| l.counts).unwrap_or_default();
-    let prev_contents = state.shard_contents()?;
+    let previous = previous_chunks(opts.out);
 
-    let postings: BTreeMap<String, Postings> = corpus
-        .tfs
-        .into_iter()
-        .map(|(term, docs)| {
-            let p = docs
-                .into_iter()
-                .map(|(doc, tf)| {
-                    let tf = u16::try_from(tf).unwrap_or(u16::MAX);
-                    let dl = corpus.docs[&doc].1.dl;
-                    Posting {
-                        doc,
-                        tf,
-                        proxy: quantize_proxy(proxy(tf, dl)),
-                    }
-                })
-                .collect();
-            (term, Postings::new(p))
+    // The dictionary: kept, unless this is a full build or none is stored.
+    let stored = if opts.full { None } else { state.dictionary()? };
+    let trained = stored.is_none();
+    let dict = match stored {
+        Some(d) => d,
+        None => train_dictionary(&dictionary_samples(&corpus.docs))
+            .context("training the passage dictionary")?,
+    };
+    let prev_bounds = if trained {
+        vec![]
+    } else {
+        state.passage_bounds()?
+    };
+    let plan = plan_blocks(&corpus.docs, &prev_bounds);
+    let blocks: Vec<((u32, u32), Chunk)> = plan
+        .par_iter()
+        .map(|items| {
+            let state = encode_with_dict(&block_of(&corpus.docs, items), &dict);
+            (
+                (items[0].doc, items[0].passage),
+                Chunk::new(ChunkKind::Passages, state),
+            )
         })
         .collect();
-
-    let n_text_terms = postings.len() as u64;
-    let type_terms = type_terms(&corpus.docs, &corpus.apps, opts.now_ms);
-    let n_type_terms = type_terms.len() as u64;
-    let mut postings = postings;
-    for (term, p) in type_terms {
+    for (first, c) in &blocks {
         ensure!(
-            !postings.contains_key(&term),
-            "type term {term:?} collides with a text term"
+            c.state.len() <= MAX_CHUNK_BYTES,
+            "the passage block from doc {} passage {} is {} bytes, more than {MAX_CHUNK_BYTES}",
+            first.0,
+            first.1,
+            c.state.len()
         );
-        postings.insert(term, p);
     }
+    let dictionary = Chunk::new(ChunkKind::Dictionary, dict.clone());
 
-    // Every posting is kept: a term's entry holds the first CHUNK_POSTINGS, chunk shards
-    // the rest. Each chunk keeps its previous generation if its content is unchanged, and
-    // the entry records the generation of each of its chunks.
-    let mut terms: BTreeMap<String, TermEntry> = BTreeMap::new();
-    let mut chunks: Vec<(String, ChunkShard)> = Vec::new();
-    for (term, p) in postings {
-        let (entry, more) = split_term(&term, p, generation);
-        chunks.extend(more.into_iter().map(|c| (term.clone(), c)));
-        terms.insert(term, entry);
-    }
-    let mut chunk_names: HashMap<String, &str> = HashMap::new();
-    for (term, c) in &chunks {
-        if let Some(other) = chunk_names.insert(chunk_shard_name(term, c.k), term) {
-            bail!("terms {other:?} and {term:?} hash to the same chunk shard names");
-        }
-    }
-    let n_chunked_terms = terms.values().filter(|e| !e.chunks.is_empty()).count() as u64;
-    let chunk_terms: Vec<(String, u32)> = chunks.iter().map(|(t, c)| (t.clone(), c.k)).collect();
-    let chunk_shards = encode_named(
-        chunks
-            .into_iter()
-            .map(|(term, c)| (chunk_shard_name(&term, c.k), c)),
-        &prev_contents,
-        generation,
-    )?;
-    let mut chunk_files: Vec<(String, Encoded)> = Vec::with_capacity(chunk_shards.len());
-    for ((term, k), e) in chunk_terms.into_iter().zip(chunk_shards) {
+    let mut dfs: Vec<(String, u32)> = corpus
+        .postings
+        .iter()
+        .filter(|(t, _)| !t.starts_with(TYPE_TERM_PREFIX))
+        .map(|(t, p)| (t.clone(), p.len() as u32))
+        .collect();
+    dfs.sort_unstable();
+    let ranges: Vec<(String, Chunk)> = cut_ranges(&dfs, RANGE_RAW_TARGET)
+        .into_par_iter()
+        .map(|(first, c)| (first, Chunk::new(ChunkKind::Range, encode(&c))))
+        .collect();
+    for (first, c) in &ranges {
         ensure!(
-            e.payload.len() <= sizing::MAX_SHARD_BYTES,
-            "chunk {k} of term {term:?} is {} bytes, more than {}",
-            e.payload.len(),
-            sizing::MAX_SHARD_BYTES
+            c.state.len() <= MAX_CHUNK_BYTES,
+            "the term range from {first:?} is {} bytes, more than {MAX_CHUNK_BYTES}",
+            c.state.len()
         );
-        terms.get_mut(&term).expect("chunks come from terms").chunks[k as usize - 1] =
-            e.content.generation;
-        chunk_files.push((chunk_shard_name(&term, k), e));
     }
 
-    let (n_term, term_shards) = sizing::choose_count(prev.term, sizing::P95_LIMIT, |n| {
-        let mut shards: Vec<TermShard> = (0..n)
-            .map(|_| TermShard {
-                generation,
-                terms: BTreeMap::new(),
-            })
-            .collect();
-        for (term, p) in &terms {
-            shards[term_shard_of(term, n) as usize]
-                .terms
-                .insert(term.clone(), p.clone());
-        }
-        encode_shards(shards, term_shard_name, &prev_contents, generation)
-    })?;
-    let (n_factor, factor_shards) = sizing::choose_count(prev.factor, sizing::P95_LIMIT, |n| {
-        let mut shards: Vec<FactorShard> = (0..n)
-            .map(|_| FactorShard {
-                generation,
-                docs: BTreeMap::new(),
-            })
-            .collect();
-        for (&id, (_, f)) in &corpus.docs {
-            shards[factor_shard_of(id, n) as usize].docs.insert(id, *f);
-        }
-        encode_shards(shards, factor_shard_name, &prev_contents, generation)
-    })?;
-    let (n_doc, doc_shards) = sizing::choose_count(prev.doc, sizing::P95_LIMIT, |n| {
-        let mut shards: Vec<DocShard> = (0..n)
-            .map(|_| DocShard {
-                generation,
-                docs: BTreeMap::new(),
-            })
-            .collect();
-        for (&id, (m, _)) in &corpus.docs {
-            shards[doc_shard_of(id, n) as usize]
-                .docs
-                .insert(id, m.clone());
-        }
-        encode_shards(shards, doc_shard_name, &prev_contents, generation)
-    })?;
-    let prefixes = completion_table(
-        terms
-            .iter()
-            .filter(|(t, _)| !t.starts_with(TYPE_TERM_PREFIX))
-            .map(|(t, e)| (t.as_str(), e.df)),
-    );
-    let (n_prefix, prefix_shards) = sizing::choose_count(prev.prefix, sizing::P95_LIMIT, |n| {
-        let mut shards: Vec<PrefixShard> = (0..n)
-            .map(|_| PrefixShard {
-                generation,
-                prefixes: BTreeMap::new(),
-            })
-            .collect();
-        for (prefix, completions) in &prefixes {
-            shards[prefix_shard_of(prefix, n) as usize]
-                .prefixes
-                .insert(prefix.clone(), completions.clone());
-        }
-        encode_shards(shards, prefix_shard_name, &prev_contents, generation)
-    })?;
+    let (n_buckets, buckets) = buckets(&corpus, last.map_or(0, |l| l.n_buckets), opts.now_ms)?;
+    let n_tiered_terms = corpus
+        .postings
+        .values()
+        .filter(|p| p.len() > clover_index::TIER_A)
+        .count() as u64;
 
     let manifest = Manifest {
         format_version: FORMAT_VERSION,
         generation,
         tokenizer_version: TOKENIZER_VERSION,
-        n_term_shards: n_term,
-        n_doc_shards: n_doc,
-        n_factor_shards: n_factor,
-        n_prefix_shards: n_prefix,
         n_docs: corpus.docs.len() as u64,
         avgdl: corpus.avgdl,
         weights: Weights::default(),
         built_at: opts.now_ms,
-        shard_generations: ShardGenerations {
-            term: term_shards.iter().map(|s| s.content.generation).collect(),
-            factor: factor_shards.iter().map(|s| s.content.generation).collect(),
-            doc: doc_shards.iter().map(|s| s.content.generation).collect(),
-            prefix: prefix_shards.iter().map(|s| s.content.generation).collect(),
-        },
         apps: corpus.apps.clone(),
+        buckets: buckets
+            .iter()
+            .map(|(head, tiers)| BucketRef {
+                head: head.hash,
+                tiers: tiers.iter().map(|t| t.hash).collect(),
+            })
+            .collect(),
+        ranges: ranges
+            .iter()
+            .map(|(first, c)| RangeRef {
+                first: first.clone(),
+                chunk: c.hash,
+            })
+            .collect(),
+        passages: blocks
+            .iter()
+            .map(|(first, c)| BlockRef {
+                first: *first,
+                chunk: c.hash,
+            })
+            .collect(),
+        dictionary: dictionary.hash,
     };
     manifest
         .check()
         .map_err(|e| anyhow::anyhow!("built an invalid manifest: {e}"))?;
+    let manifest_bytes = encode(&manifest);
+    ensure!(
+        manifest_bytes.len() <= MAX_CHUNK_BYTES,
+        "the manifest is {} bytes, more than {MAX_CHUNK_BYTES}",
+        manifest_bytes.len()
+    );
 
-    // (name, payload, generation), manifest first.
-    let mut files: Vec<(String, Vec<u8>, u64)> = Vec::new();
+    let mut all: Vec<&Chunk> = vec![&dictionary];
+    for (head, tiers) in &buckets {
+        all.push(head);
+        all.extend(tiers);
+    }
+    all.extend(ranges.iter().map(|(_, c)| c));
+    all.extend(blocks.iter().map(|(_, c)| c));
+    let mut chunks = BTreeMap::new();
+    for kind in ChunkKind::ALL {
+        let of_kind: Vec<&Chunk> = all.iter().copied().filter(|c| c.kind == kind).collect();
+        chunks.insert(kind.name().to_owned(), kind_report(&of_kind, &previous));
+    }
     let report = Report {
         generation,
         built_at: opts.now_ms,
         n_docs: manifest.n_docs,
-        n_terms: n_text_terms,
-        n_type_terms,
-        n_chunked_terms,
-        apps: corpus.apps,
+        n_terms: corpus.n_text_terms,
+        n_type_terms: corpus.n_type_terms,
+        n_tiered_terms,
+        n_buckets,
+        n_passages: corpus.docs.values().map(|d| d.passages.len() as u64).sum(),
+        apps: corpus.apps.clone(),
         docs_without_app: corpus.docs_without_app,
-        n_prefixes: prefixes.len() as u64,
-        avgdl: manifest.avgdl,
-        excluded: corpus.excluded,
-        term_shards: kind_report(&term_shards, generation),
-        chunk_shards: kind_report_of(chunk_files.iter().map(|(_, e)| e), generation),
-        factor_shards: kind_report(&factor_shards, generation),
-        doc_shards: kind_report(&doc_shards, generation),
-        prefix_shards: kind_report(&prefix_shards, generation),
-        shards: BTreeMap::new(),
-    };
-    files.push((MANIFEST_SHARD.to_string(), encode(&manifest), generation));
-    let mut contents: Vec<(String, ShardContent)> = Vec::new();
-    for (name, s) in chunk_files {
-        files.push((name.clone(), s.payload, s.content.generation));
-        contents.push((name, s.content));
-    }
-    for (shards, name) in [
-        (term_shards, term_shard_name as fn(u32) -> String),
-        (factor_shards, factor_shard_name),
-        (doc_shards, doc_shard_name),
-        (prefix_shards, prefix_shard_name),
-    ] {
-        for (i, s) in shards.into_iter().enumerate() {
-            let name = name(i as u32);
-            files.push((name.clone(), s.payload, s.content.generation));
-            contents.push((name, s.content));
-        }
-    }
-    let report = Report {
-        shards: files
-            .iter()
-            .map(|(name, p, g)| {
-                (
-                    name.clone(),
-                    ShardReport {
-                        bytes: p.len() as u64,
-                        hash: payload_hash(p),
-                        generation: *g,
-                    },
-                )
-            })
-            .collect(),
-        ..report
+        avgdl: corpus.avgdl,
+        excluded: corpus.excluded.clone(),
+        dictionary_trained: trained,
+        manifest_bytes: manifest_bytes.len() as u64,
+        chunks,
     };
 
-    write_output(opts.out, &files, &report)?;
-    state.record_build(
+    write_output(opts.out, &manifest_bytes, &all, &report)?;
+    let bounds: Vec<(u32, u32)> = blocks.iter().map(|(first, _)| *first).collect();
+    state.record_build(&state::Recorded {
         generation,
-        opts.now_ms,
-        Counts {
-            term: n_term,
-            factor: n_factor,
-            doc: n_doc,
-            prefix: n_prefix,
-        },
-        manifest.n_docs,
-        opts.out,
-        &contents,
-    )?;
+        built_at: opts.now_ms,
+        n_buckets,
+        n_docs: manifest.n_docs,
+        out_dir: opts.out,
+        new_dictionary: trained.then_some(dict.as_slice()),
+        passage_bounds: &bounds,
+    })?;
     Ok(report)
-}
-
-/// The postings of the synthetic type terms (`clover_index::type_term`): for each kind
-/// and app with docs, every doc of that type with `tf` 0 and `(1 + α·pagerank) ·
-/// freshness` at `now_ms`, scaled by `1/(1 + α)`, as the proxy. A kind and an app of the
-/// same name are one type.
-fn type_terms(
-    docs: &BTreeMap<u32, (DocMeta, Factors)>,
-    apps: &[String],
-    now_ms: u64,
-) -> BTreeMap<String, Postings> {
-    let w = Weights::default();
-    let mut by_type: BTreeMap<&str, BTreeMap<u32, u16>> = BTreeMap::new();
-    for (&id, (_, f)) in docs {
-        let quality = (1.0 + w.alpha * dequantize_pagerank(f.pagerank))
-            * freshness(f.kind, f.ts, now_ms, &w)
-            / (1.0 + w.alpha);
-        let q = quantize_proxy(quality);
-        let app = f.app.map(|i| apps[usize::from(i)].as_str());
-        for ty in [Some(f.kind.name()), app].into_iter().flatten() {
-            by_type.entry(ty).or_default().insert(id, q);
-        }
-    }
-    by_type
-        .into_iter()
-        .map(|(ty, docs)| {
-            let postings = docs
-                .into_iter()
-                .map(|(doc, proxy)| Posting { doc, tf: 0, proxy })
-                .collect();
-            (type_term(ty), Postings::new(postings))
-        })
-        .collect()
 }
 
 /// Write into `<out>.partial`, then swap it in place of `out`. An existing `out` is only
 /// replaced if it is empty or holds a previous build (has a report).
-fn write_output(out: &Path, files: &[(String, Vec<u8>, u64)], report: &Report) -> Result<()> {
+fn write_output(out: &Path, manifest: &[u8], chunks: &[&Chunk], report: &Report) -> Result<()> {
     if out.exists() {
         let empty = std::fs::read_dir(out)
             .with_context(|| format!("reading {}", out.display()))?
@@ -1034,11 +1107,17 @@ fn write_output(out: &Path, files: &[(String, Vec<u8>, u64)], report: &Report) -
         std::fs::remove_dir_all(&partial)
             .with_context(|| format!("removing {}", partial.display()))?;
     }
-    for (name, payload, _) in files {
-        let path = partial.join(name);
-        std::fs::create_dir_all(path.parent().expect("shard path has a parent"))?;
-        std::fs::write(&path, payload).with_context(|| format!("writing {}", path.display()))?;
+    let dir = partial.join(CHUNKS_DIR);
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let mut written = BTreeSet::new();
+    for c in chunks {
+        if written.insert(c.hash) {
+            let path = dir.join(c.hash.hex());
+            std::fs::write(&path, &c.state)
+                .with_context(|| format!("writing {}", path.display()))?;
+        }
     }
+    std::fs::write(partial.join(MANIFEST_SHARD), manifest)?;
     std::fs::write(
         partial.join(REPORT_FILE),
         serde_json::to_vec_pretty(report)?,

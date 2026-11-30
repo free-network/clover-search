@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
 
+use std::collections::BTreeSet;
+
 use super::*;
 use crate::extract::{self, Discovered, Doc};
 use crate::store::{DocRow, ProcessedOutcome, Store};
@@ -236,24 +238,16 @@ pub(crate) fn add_doc(c: &Crawl, contract: &str, item_key: &str, text: &str) -> 
     id as u32
 }
 
-/// Make the next build use at least these shard counts, as if a previous build
-/// (generation `generation`, no recorded contents) had needed them.
-pub(crate) fn force_counts(c: &Crawl, state: &BuildState, generation: u64, counts: Counts) {
-    state
-        .record_build(generation, NOW, counts, 3, &c.out(), &[])
-        .unwrap();
-}
-
-/// Shard names whose generation in `r` is `r.generation`, manifest excluded.
-pub(crate) fn changed_in(r: &Report) -> Vec<String> {
-    r.shards
-        .iter()
-        .filter(|(name, s)| *name != MANIFEST_SHARD && s.generation == r.generation)
-        .map(|(name, _)| name.clone())
-        .collect()
-}
-
 pub(crate) fn run_build(c: &Crawl, state: &BuildState, now_ms: u64) -> Result<Report> {
+    run_build_full(c, state, now_ms, false)
+}
+
+pub(crate) fn run_build_full(
+    c: &Crawl,
+    state: &BuildState,
+    now_ms: u64,
+    full: bool,
+) -> Result<Report> {
     build(
         state,
         &Options {
@@ -262,401 +256,38 @@ pub(crate) fn run_build(c: &Crawl, state: &BuildState, now_ms: u64) -> Result<Re
             index_dir: &c.index(),
             out: &c.out(),
             now_ms,
+            full,
         },
     )
 }
 
-#[test]
-fn build_then_query_locally() {
-    let c = crawl();
-    let state = BuildState::open_in_memory().unwrap();
-    let report = run_build(&c, &state, NOW).unwrap();
-
-    assert_eq!(report.generation, 1);
-    assert_eq!(report.n_docs, 3, "A/search, A/cook, B/blog");
-    assert_eq!(
-        report.excluded,
-        Excluded {
-            blocked_contract: 1,
-            blocked_author: 1,
-            not_in_store: 1
-        }
-    );
-    assert_eq!(
-        (
-            report.term_shards.count,
-            report.factor_shards.count,
-            report.doc_shards.count,
-            report.prefix_shards.count
-        ),
-        (1, 1, 1, 1)
-    );
-    assert_eq!(report.shards.len(), 5);
-    for (name, s) in &report.shards {
-        let bytes = std::fs::read(c.out().join(name)).unwrap();
-        assert_eq!(payload_hash(&bytes), s.hash, "{name}");
-    }
-    assert!(c.out().join(REPORT_FILE).exists());
-
-    let r = query_built(&c.out(), "Freenet", 1, NOW).unwrap();
-    assert!(!r.stale);
-    let links: Vec<&str> = r.hits.iter().map(|h| h.doc.link.as_str()).collect();
-    assert_eq!(links, ["freenet:A/search", "freenet:B/blog"]);
-    let top = &r.hits[0].doc;
-    assert_eq!(top.title, "Freenet search");
-    assert_eq!(top.snippet, "freenet search freenet engine");
-    assert_eq!(top.source.as_deref(), Some("https://github.com/high/a"));
-    assert_eq!(top.aliases, ["alice/search", "bob/search"]);
-    // "Freenet" without a trailing space is also a prefix: the prefix shard is read.
-    assert_eq!(r.shards_read, ["manifest", "p/0", "t/0", "f/0", "d/0"]);
-    let r = query_built(&c.out(), "Freenet ", 1, NOW).unwrap();
-    assert_eq!(r.shards_read, ["manifest", "t/0", "f/0", "d/0"]);
-
-    // Title terms are indexed too, and stemming matches.
-    let r = query_built(&c.out(), "cooking", 1, NOW).unwrap();
-    assert_eq!(r.hits.len(), 1);
-    assert_eq!(r.hits[0].doc.link, "freenet:A/cook");
-    assert!(
-        query_built(&c.out(), "spammer spam", 1, NOW)
-            .unwrap()
-            .hits
-            .is_empty()
-    );
+pub(crate) fn manifest(c: &Crawl) -> Manifest {
+    clover_index::decode_manifest(&std::fs::read(c.out().join(MANIFEST_SHARD)).unwrap()).unwrap()
 }
 
-#[test]
-fn generations_advance_and_counts_never_shrink() {
-    let c = crawl();
-    let state = BuildState::open_in_memory().unwrap();
-    run_build(&c, &state, NOW).unwrap();
-    // Pretend the previous build needed more shards.
-    state
-        .record_build(
-            7,
-            NOW,
-            Counts {
-                term: 4,
-                factor: 2,
-                doc: 8,
-                prefix: 2,
-            },
-            3,
-            &c.out(),
-            &[],
-        )
-        .unwrap();
-    let r = run_build(&c, &state, NOW + 1).unwrap();
-    assert_eq!(r.generation, 8);
-    assert_eq!(
-        (
-            r.term_shards.count,
-            r.factor_shards.count,
-            r.doc_shards.count,
-            r.prefix_shards.count
-        ),
-        (4, 2, 8, 2)
-    );
-    // Empty shards are written too, so stale published content gets overwritten.
-    assert_eq!(r.shards.len(), 1 + 4 + 2 + 8 + 2);
-    let hits = query_built(&c.out(), "freenet", 1, NOW).unwrap();
-    assert_eq!(hits.hits[0].doc.link, "freenet:A/search");
+/// Every chunk of the build in `c.out()`.
+pub(crate) fn chunk_set(c: &Crawl) -> BTreeSet<ChunkHash> {
+    manifest(c).chunks().into_iter().map(|c| c.0).collect()
 }
 
-#[test]
-fn refuses_foreign_output_dir_and_missing_tables() {
-    let c = crawl();
-    let state = BuildState::open_in_memory().unwrap();
-    std::fs::create_dir_all(c.out()).unwrap();
-    std::fs::write(c.out().join("precious"), b"x").unwrap();
-    assert!(run_build(&c, &state, NOW).is_err());
-    assert_eq!(state.last_build().unwrap(), None);
+fn chunk<T: serde::de::DeserializeOwned>(c: &Crawl, h: &ChunkHash) -> T {
+    clover_index::decode(&std::fs::read(c.out().join(CHUNKS_DIR).join(h.hex())).unwrap()).unwrap()
+}
 
-    std::fs::remove_dir_all(c.out()).unwrap();
-    Connection::open(c.db())
+/// The head chunk holding `term`.
+fn head_of(c: &Crawl, term: &str) -> clover_index::HeadChunk {
+    let m = manifest(c);
+    let b = bucket_of(term, m.buckets.len() as u32);
+    chunk(c, &m.buckets[b as usize].head)
+}
+
+fn links(c: &Crawl, q: &str) -> Vec<String> {
+    query_built(&c.out(), q, 1, NOW)
         .unwrap()
-        .execute_batch("DROP TABLE aliases")
-        .unwrap();
-    let err = run_build(&c, &state, NOW).unwrap_err().to_string();
-    assert!(err.contains("aliases"), "{err}");
-}
-
-#[test]
-fn snippets() {
-    assert_eq!(snippet("  a\n\tb  c "), "a b c");
-    let long = "word ".repeat(100);
-    let s = snippet(&long);
-    assert!(s.chars().count() <= SNIPPET_CHARS && s.ends_with("word"));
-    let one = "x".repeat(300);
-    assert_eq!(snippet(&one).chars().count(), SNIPPET_CHARS);
-}
-
-#[test]
-fn unchanged_shards_keep_generation_and_bytes() {
-    let c = crawl();
-    let state = BuildState::open_in_memory().unwrap();
-    let counts = Counts {
-        term: 8,
-        factor: 2,
-        doc: 4,
-        prefix: 4,
-    };
-    force_counts(&c, &state, 1, counts);
-    let first = run_build(&c, &state, NOW).unwrap();
-    assert_eq!(first.generation, 2);
-    assert_eq!(
-        changed_in(&first).len(),
-        8 + 2 + 4 + 4,
-        "nothing recorded before"
-    );
-
-    // Same crawl: every shard keeps generation 2 and its bytes; the manifest moves on.
-    let second = run_build(&c, &state, NOW + 1).unwrap();
-    assert_eq!(second.generation, 3);
-    assert!(changed_in(&second).is_empty());
-    assert_eq!(
-        (
-            first.term_shards.changed,
-            second.term_shards.changed
-                + second.factor_shards.changed
-                + second.doc_shards.changed
-                + second.prefix_shards.changed
-        ),
-        (8, 0)
-    );
-    for (name, s) in &first.shards {
-        if name != MANIFEST_SHARD {
-            assert_eq!(second.shards[name], *s, "{name}");
-        }
-    }
-    let m: Manifest =
-        clover_index::decode(&std::fs::read(c.out().join(MANIFEST_SHARD)).unwrap()).unwrap();
-    assert_eq!(m.generation, 3);
-    assert_eq!(m.shard_generations.term, [2; 8]);
-    assert_eq!(m.shard_generations.factor, [2; 2]);
-    assert_eq!(m.shard_generations.doc, [2; 4]);
-    assert_eq!(m.shard_generations.prefix, [2; 4]);
-    let r = query_built(&c.out(), "freenet", 1, NOW).unwrap();
-    assert!(
-        !r.stale,
-        "older shard generations that match the manifest are current"
-    );
-
-    // One doc changes a word for another of the same length and document frequency:
-    // only the shards of those two terms, of their prefixes, and that doc's doc shard
-    // change.
-    change_doc(&c, "A/cook", "recipes for stew");
-    let third = run_build(&c, &state, NOW + 2).unwrap();
-    assert_eq!(third.avgdl, second.avgdl);
-    let doc_id: i64 = Connection::open(c.db())
-        .unwrap()
-        .query_row(
-            "SELECT doc_id FROM docs WHERE item_key = 'A/cook'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    let mut expected: Vec<String> = ["soup", "stew"]
-        .iter()
-        .map(|w| term_shard_name(term_shard_of(&clover_index::tokenize(w)[0], 8)))
-        .chain([doc_shard_name(doc_shard_of(doc_id as u32, 4))])
-        .chain(
-            ["so", "sou", "soup", "st", "ste", "stew"]
-                .iter()
-                .map(|p| prefix_shard_name(prefix_shard_of(p, 4))),
-        )
-        .collect();
-    expected.sort();
-    expected.dedup();
-    assert_eq!(changed_in(&third), expected);
-    let r = query_built(&c.out(), "stew", 1, NOW).unwrap();
-    assert_eq!(r.hits[0].doc.link, "freenet:A/cook");
-    assert!(!r.stale);
-}
-
-#[test]
-fn missing_term_shard_file_is_stale() {
-    let c = crawl();
-    let state = BuildState::open_in_memory().unwrap();
-    run_build(&c, &state, NOW).unwrap();
-    std::fs::remove_file(c.out().join("t/0")).unwrap();
-    let r = query_built(&c.out(), "freenet", 1, NOW).unwrap();
-    assert!(r.stale);
-    assert!(r.hits.is_empty());
-    // The manifest and doc shards stay required.
-    std::fs::remove_file(c.out().join("manifest")).unwrap();
-    assert!(query_built(&c.out(), "freenet", 1, NOW).is_err());
-}
-
-/// Postings hold no corpus-wide statistics: a new doc whose only term is new changes
-/// that term's shard, the shards of its new prefixes, its own factor and doc shards
-/// and the manifest (N and avgdl), and nothing else.
-#[test]
-fn new_doc_changes_only_its_terms_shards() {
-    let c = crawl();
-    let state = BuildState::open_in_memory().unwrap();
-    let (n_term, n_factor, n_doc, n_prefix) = (8, 2, 4, 4);
-    force_counts(
-        &c,
-        &state,
-        1,
-        Counts {
-            term: n_term,
-            factor: n_factor,
-            doc: n_doc,
-            prefix: n_prefix,
-        },
-    );
-    let before = run_build(&c, &state, NOW).unwrap();
-
-    let id = add_doc(&c, "A", "A/zebra", "zebra");
-    let after = run_build(&c, &state, NOW + 1).unwrap();
-    assert_eq!(after.n_docs, before.n_docs + 1);
-    assert_ne!(after.avgdl, before.avgdl);
-    let mut expected = vec![
-        term_shard_name(term_shard_of("zebra", n_term)),
-        factor_shard_name(factor_shard_of(id, n_factor)),
-        doc_shard_name(doc_shard_of(id, n_doc)),
-        // The new page is listed under its kind and its app.
-        term_shard_name(term_shard_of(&clover_index::type_term("page"), n_term)),
-        term_shard_name(term_shard_of(&clover_index::type_term("website"), n_term)),
-    ];
-    expected.extend(
-        ["ze", "zeb", "zebr"]
-            .iter()
-            .map(|p| prefix_shard_name(prefix_shard_of(p, n_prefix))),
-    );
-    expected.sort();
-    expected.dedup();
-    assert_eq!(changed_in(&after), expected);
-    for (name, s) in &before.shards {
-        if name != MANIFEST_SHARD && !expected.contains(name) {
-            assert_eq!(after.shards[name].hash, s.hash, "{name} changed");
-        }
-    }
-
-    let r = query_built(&c.out(), "zebra", 1, NOW).unwrap();
-    assert!(!r.stale);
-    assert_eq!(r.hits.len(), 1);
-    assert_eq!(r.hits[0].doc.link, "freenet:A/zebra");
-    // Older term shards are still read with the new manifest's N and avgdl.
-    let r = query_built(&c.out(), "freenet", 1, NOW).unwrap();
-    assert!(!r.stale);
-    assert_eq!(r.hits[0].doc.link, "freenet:A/search");
-}
-
-/// Weighted term frequencies and lengths: a title occurrence counts twice, and the
-/// factor shard holds the weighted length.
-#[test]
-fn field_weights_and_lengths() {
-    let c = crawl();
-    let state = BuildState::open_in_memory().unwrap();
-    run_build(&c, &state, NOW).unwrap();
-    let id: i64 = Connection::open(c.db())
-        .unwrap()
-        .query_row(
-            "SELECT doc_id FROM docs WHERE item_key = 'A/search'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    let id = id as u32;
-    let shard: TermShard =
-        clover_index::decode(&std::fs::read(c.out().join("t/0")).unwrap()).unwrap();
-    let freenet = &shard.terms["freenet"];
-    assert_eq!(
-        freenet.df, 2,
-        "A/search and B/blog; blocked and hidden docs excluded"
-    );
-    let p = freenet
-        .postings
-        .as_slice()
-        .iter()
-        .find(|p| p.doc == id)
-        .unwrap();
-    // Title "Freenet search" (weight 2) + text "freenet search freenet engine" (1).
-    assert_eq!(p.tf, 2 + 2);
-    let factors: FactorShard =
-        clover_index::decode(&std::fs::read(c.out().join("f/0")).unwrap()).unwrap();
-    assert_eq!(factors.docs[&id].dl, 2 * 2 + 4);
-    let m: Manifest =
-        clover_index::decode(&std::fs::read(c.out().join(MANIFEST_SHARD)).unwrap()).unwrap();
-    assert_eq!(m.format_version, clover_index::FORMAT_VERSION);
-    let total: u32 = factors.docs.values().map(|f| f.dl).sum();
-    assert_eq!(m.avgdl, total as f32 / 3.0);
-}
-
-#[test]
-fn every_doc_kind_round_trips_through_the_index() {
-    use crate::text_index::doc_kind_str;
-    for kind in [
-        DocKind::Page,
-        DocKind::Peep,
-        DocKind::Profile,
-        DocKind::Room,
-        DocKind::App,
-    ] {
-        assert_eq!(super::parse_kind(doc_kind_str(kind)).unwrap(), kind);
-    }
-}
-
-/// Prefix shards: every 2–4 char prefix of the terms, completions ranked by df; a
-/// query's unfinished last word is expanded with them, a finished one is not.
-#[test]
-fn prefix_shards_and_prefix_queries() {
-    let c = crawl();
-    let state = BuildState::open_in_memory().unwrap();
-    let report = run_build(&c, &state, NOW).unwrap();
-    let shard: PrefixShard =
-        clover_index::decode(&std::fs::read(c.out().join("p/0")).unwrap()).unwrap();
-    assert_eq!(report.n_prefixes, shard.prefixes.len() as u64);
-    let terms: TermShard =
-        clover_index::decode(&std::fs::read(c.out().join("t/0")).unwrap()).unwrap();
-    let df = |t: &str| terms.terms[t].df;
-    for (prefix, completions) in &shard.prefixes {
-        assert!((2..=4).contains(&prefix.chars().count()), "{prefix}");
-        assert!(completions.iter().all(|t| t.starts_with(prefix.as_str())));
-        assert!(
-            completions.windows(2).all(|w| df(&w[0]) >= df(&w[1])),
-            "{prefix}: {completions:?} not ranked by df"
-        );
-    }
-    // Every term of 2+ chars is under its prefixes; blocked docs' terms are not.
-    assert_eq!(shard.prefixes["fr"], ["freenet"]);
-    assert_eq!(shard.prefixes["se"], ["search"]);
-    assert!(shard.prefixes["so"].contains(&"soup".to_string()));
-    assert!(
-        !shard.prefixes.contains_key("sp"),
-        "spam is from blocked docs only"
-    );
-
-    // An unfinished word matches by prefix, a finished one does not.
-    let links = |q: &str| -> Vec<String> {
-        query_built(&c.out(), q, 1, NOW)
-            .unwrap()
-            .hits
-            .into_iter()
-            .map(|h| h.doc.link)
-            .collect()
-    };
-    assert_eq!(links("freen"), ["freenet:A/search", "freenet:B/blog"]);
-    assert!(links("freen ").is_empty());
-    assert_eq!(links("soup rec"), ["freenet:A/cook"]);
-    // A prefix match counts half a typed match.
-    let full = query_built(&c.out(), "cook search", 1, NOW).unwrap();
-    let pre = query_built(&c.out(), "cook sea", 1, NOW).unwrap();
-    let score =
-        |r: &BuiltResults, link: &str| r.hits.iter().find(|h| h.doc.link == link).unwrap().score;
-    let (f, p) = (
-        score(&full, "freenet:A/search"),
-        score(&pre, "freenet:A/search"),
-    );
-    assert!((p - 0.5 * f).abs() < 1e-5, "{p} vs {f}");
-
-    // A missing prefix shard marks the result stale; the typed terms still match.
-    std::fs::remove_file(c.out().join("p/0")).unwrap();
-    let r = query_built(&c.out(), "freenet", 1, NOW).unwrap();
-    assert!(r.stale);
-    assert_eq!(r.hits.len(), 2);
+        .hits
+        .into_iter()
+        .map(|h| h.doc.link)
+        .collect()
 }
 
 /// Add contract `id`, processed as `kind`, with `docs`.
@@ -700,14 +331,228 @@ fn add_contract(c: &Crawl, id: &str, kind: &str, docs: &[Doc]) -> Vec<u32> {
     ids.into_iter().map(|i| i as u32).collect()
 }
 
-/// `type:` search over a build: the app table, each doc's app in the factor shards,
-/// the type terms, and `query --built` with and without words.
+#[test]
+fn build_then_query_locally() {
+    let c = crawl();
+    let state = BuildState::open_in_memory().unwrap();
+    let report = run_build(&c, &state, NOW).unwrap();
+
+    assert_eq!(report.generation, 1);
+    assert_eq!(report.n_docs, 3, "A/search, A/cook, B/blog");
+    assert_eq!(
+        report.excluded,
+        Excluded {
+            blocked_contract: 1,
+            blocked_author: 1,
+            not_in_store: 1
+        }
+    );
+    assert_eq!(report.n_buckets, 1);
+    assert!(report.dictionary_trained);
+    for kind in ["head", "range", "passages", "dictionary"] {
+        assert_eq!(report.chunks[kind].count, 1, "{kind}");
+    }
+    assert_eq!(report.chunks["tier"].count, 0);
+    // Every chunk file is named by its content's hash.
+    let m = manifest(&c);
+    for (h, _) in m.chunks() {
+        let bytes = std::fs::read(c.out().join(CHUNKS_DIR).join(h.hex())).unwrap();
+        clover_index::verify_chunk(&h, &bytes).unwrap();
+    }
+    assert!(c.out().join(REPORT_FILE).exists());
+
+    let r = query_built(&c.out(), "Freenet ", 1, NOW).unwrap();
+    assert!(r.total_exact);
+    let found: Vec<&str> = r.hits.iter().map(|h| h.doc.link.as_str()).collect();
+    assert_eq!(found, ["freenet:A/search", "freenet:B/blog"]);
+    let top = &r.hits[0];
+    assert_eq!(top.doc.title, "Freenet search");
+    assert_eq!(top.passage, "freenet search freenet engine");
+    assert_eq!(top.highlighted[0], ("freenet".to_string(), true));
+    assert_eq!(top.doc.source.as_deref(), Some("https://github.com/high/a"));
+    assert_eq!(top.doc.aliases, ["alice/search", "bob/search"]);
+    // Wave 1 (head and dictionary), wave 2 (the passage block).
+    assert_eq!(r.waves, ["heads 1 + dictionary", "passages 1"]);
+    assert_eq!(r.chunks_read, 3);
+    // An unfinished last word reads the term ranges first.
+    let r = query_built(&c.out(), "Freenet", 1, NOW).unwrap();
+    assert_eq!(r.waves[0], "ranges 1");
+
+    // Title terms are indexed too, and stemming matches.
+    assert_eq!(links(&c, "cooking "), ["freenet:A/cook"]);
+    assert!(links(&c, "spammer spam ").is_empty());
+}
+
+#[test]
+fn bucket_count_never_shrinks() {
+    let c = crawl();
+    let state = BuildState::open_in_memory().unwrap();
+    run_build(&c, &state, NOW).unwrap();
+    // Pretend the previous build needed more buckets.
+    state
+        .record_build(&state::Recorded {
+            generation: 7,
+            built_at: NOW,
+            n_buckets: 8,
+            n_docs: 3,
+            out_dir: &c.out(),
+            new_dictionary: None,
+            passage_bounds: &[],
+        })
+        .unwrap();
+    let r = run_build(&c, &state, NOW + 1).unwrap();
+    assert_eq!((r.generation, r.n_buckets), (8, 8));
+    assert_eq!(manifest(&c).buckets.len(), 8);
+    assert_eq!(links(&c, "freenet ")[0], "freenet:A/search");
+}
+
+#[test]
+fn refuses_foreign_output_dir_and_missing_tables() {
+    let c = crawl();
+    let state = BuildState::open_in_memory().unwrap();
+    std::fs::create_dir_all(c.out()).unwrap();
+    std::fs::write(c.out().join("precious"), b"x").unwrap();
+    assert!(run_build(&c, &state, NOW).is_err());
+    assert_eq!(state.last_build().unwrap(), None);
+
+    std::fs::remove_dir_all(c.out()).unwrap();
+    Connection::open(c.db())
+        .unwrap()
+        .execute_batch("DROP TABLE aliases")
+        .unwrap();
+    let err = run_build(&c, &state, NOW).unwrap_err().to_string();
+    assert!(err.contains("aliases"), "{err}");
+}
+
+/// Content addressing: a rebuild of the same data writes the same chunks; one changed
+/// doc changes only the chunks holding it (and the ranges, whose dfs changed); the
+/// dictionary and the block boundaries are kept until a full build.
+#[test]
+fn unchanged_content_keeps_its_chunks() {
+    let c = crawl();
+    let state = BuildState::open_in_memory().unwrap();
+    run_build(&c, &state, NOW).unwrap();
+    let before = chunk_set(&c);
+    let dictionary = manifest(&c).dictionary;
+    let second = run_build(&c, &state, NOW + 1).unwrap();
+    assert!(!second.dictionary_trained);
+    assert!(
+        second.chunks.values().all(|k| k.new == 0),
+        "{:?}",
+        second.chunks
+    );
+    assert_eq!(chunk_set(&c), before);
+    assert_eq!(manifest(&c).built_at, NOW + 1, "the manifest moves on");
+
+    change_doc(&c, "A/cook", "recipes for stew");
+    let third = run_build(&c, &state, NOW + 2).unwrap();
+    assert!(!third.dictionary_trained);
+    assert_eq!(manifest(&c).dictionary, dictionary);
+    assert_eq!(third.chunks["passages"].new, 1);
+    assert_eq!(third.chunks["head"].new, 1);
+    assert_eq!(third.chunks["dictionary"].new, 0);
+    assert_eq!(links(&c, "stew "), ["freenet:A/cook"]);
+    assert!(links(&c, "soup ").is_empty());
+
+    // A full build retrains the dictionary.
+    let full = run_build_full(&c, &state, NOW + 3, true).unwrap();
+    assert!(full.dictionary_trained);
+    assert_eq!(links(&c, "stew "), ["freenet:A/cook"]);
+}
+
+/// Weighted term frequencies and lengths: a title occurrence counts twice; the head
+/// carries each doc's weighted length inline.
+#[test]
+fn field_weights_and_inline_inputs() {
+    let c = crawl();
+    let state = BuildState::open_in_memory().unwrap();
+    run_build(&c, &state, NOW).unwrap();
+    let id: i64 = Connection::open(c.db())
+        .unwrap()
+        .query_row(
+            "SELECT doc_id FROM docs WHERE item_key = 'A/search'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let id = id as u32;
+    let head = head_of(&c, "freenet");
+    let freenet = &head.terms["freenet"];
+    assert_eq!(
+        freenet.df, 2,
+        "A/search and B/blog; blocked and hidden docs excluded"
+    );
+    let p = freenet.top.as_slice().iter().find(|p| p.doc == id).unwrap();
+    // Title "Freenet search" (weight 2) + text "freenet search freenet engine" (1).
+    assert_eq!(p.tf, 2 + 2);
+    assert_eq!(head.docs[&id].dl, 2 * 2 + 4);
+    assert_eq!(head.display[&id].title, "Freenet search");
+    assert_eq!(head.display[&id].teaser, "freenet search freenet engine");
+    assert_eq!(manifest(&c).format_version, clover_index::FORMAT_VERSION);
+}
+
+#[test]
+fn every_doc_kind_round_trips_through_the_index() {
+    use crate::text_index::doc_kind_str;
+    for kind in DocKind::ALL {
+        assert_eq!(super::parse_kind(doc_kind_str(kind)).unwrap(), kind);
+    }
+}
+
+/// Term ranges list every text term with its df; an unfinished last word matches by
+/// prefix through them, a finished one does not.
+#[test]
+fn ranges_and_prefix_queries() {
+    let c = crawl();
+    let state = BuildState::open_in_memory().unwrap();
+    run_build(&c, &state, NOW).unwrap();
+    let m = manifest(&c);
+    let range: clover_index::RangeChunk = chunk(&c, &m.ranges[0].chunk);
+    let terms: Vec<&str> = range.terms.iter().map(|(t, _)| t.as_str()).collect();
+    assert!(terms.windows(2).all(|w| w[0] < w[1]));
+    assert!(terms.contains(&"freenet") && terms.contains(&"soup"));
+    assert!(!terms.contains(&"spam"), "spam is from blocked docs only");
+    assert!(terms.iter().all(|t| !t.starts_with(TYPE_TERM_PREFIX)));
+
+    assert_eq!(links(&c, "freen"), ["freenet:A/search", "freenet:B/blog"]);
+    assert!(links(&c, "freen ").is_empty());
+    assert_eq!(links(&c, "soup rec"), ["freenet:A/cook"]);
+    // Two letters are not expanded.
+    assert!(links(&c, "fr").is_empty());
+    // A prefix match counts half a typed match.
+    let full = query_built(&c.out(), "cook search ", 1, NOW).unwrap();
+    let pre = query_built(&c.out(), "cook sea", 1, NOW).unwrap();
+    let score =
+        |r: &BuiltResults, link: &str| r.hits.iter().find(|h| h.doc.link == link).unwrap().score;
+    let (f, p) = (
+        score(&full, "freenet:A/search"),
+        score(&pre, "freenet:A/search"),
+    );
+    assert!((p - 0.5 * f).abs() < 1e-5, "{p} vs {f}");
+}
+
+/// A chunk file whose content doesn't match its name fails the query: a hard error.
+#[test]
+fn hash_mismatch_is_an_error() {
+    let c = crawl();
+    let state = BuildState::open_in_memory().unwrap();
+    run_build(&c, &state, NOW).unwrap();
+    let m = manifest(&c);
+    let path = c.out().join(CHUNKS_DIR).join(m.buckets[0].head.hex());
+    let mut bytes = std::fs::read(&path).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(&path, bytes).unwrap();
+    let err = query_built(&c.out(), "freenet ", 1, NOW).unwrap_err();
+    assert!(format!("{err:#}").contains("hashing to"), "{err:#}");
+    std::fs::remove_file(&path).unwrap();
+    assert!(query_built(&c.out(), "freenet ", 1, NOW).is_err());
+}
+
+/// `type:` search over a build: the app table, each doc's app inline, the type terms,
+/// and `query --built` with and without words.
 #[test]
 fn types_app_table_and_type_queries() {
     let c = crawl();
-    // A Freebird peep, an app-owned record of the app shipped by site A (aliases
-    // "bob/search" and "alice/search": the shortest names it), and an app-owned
-    // contract whose app is unknown.
     let mut peep = doc("E/peep", "", "freenet hello from freebird", Some("alice"));
     peep.kind = extract::DocKind::Peep;
     add_contract(&c, "E", "freebird-feed", &[peep]);
@@ -738,126 +583,124 @@ fn types_app_table_and_type_queries() {
     assert_eq!(report.docs_without_app, 1);
     // Kinds page, peep, app; apps website, freebird, bob-search.
     assert_eq!(report.n_type_terms, 6);
+    assert_eq!(manifest(&c).apps, apps);
+    let head = head_of(&c, "freenet");
+    assert_eq!(head.docs[&f_ids[0]].app, Some(6));
+    assert_eq!(head.docs[&g_ids[0]].app, None);
+    let website = clover_index::type_term("website");
+    assert_eq!(head_of(&c, &website).terms[&website].df, 3);
 
-    let read = |name: &str| std::fs::read(c.out().join(name)).unwrap();
-    let m: Manifest = clover_index::decode_manifest(&read(MANIFEST_SHARD)).unwrap();
-    assert_eq!(m.apps, apps);
-    let factors: FactorShard = clover_index::decode(&read("f/0")).unwrap();
-    assert_eq!(factors.docs[&f_ids[0]].app, Some(6));
-    assert_eq!(factors.docs[&g_ids[0]].app, None);
-    let terms: TermShard = clover_index::decode(&read("t/0")).unwrap();
-    let website = &terms.terms[&clover_index::type_term("website")];
-    assert_eq!(website.df, 3, "A/search, A/cook, B/blog");
-    // Type terms are not completions.
-    let prefixes: PrefixShard = clover_index::decode(&read("p/0")).unwrap();
-    assert!(
-        prefixes
-            .prefixes
-            .values()
-            .flatten()
-            .all(|t| !t.starts_with(TYPE_TERM_PREFIX))
-    );
-
-    let links = |q: &str| -> Vec<String> {
+    let typed = |q: &str| -> Vec<String> {
         let r = query_built(&c.out(), q, 1, NOW).unwrap();
         assert!(r.unknown_types.is_empty(), "{q}: {:?}", r.unknown_types);
         r.hits.into_iter().map(|h| h.doc.link).collect()
     };
-    assert_eq!(links("type:peep"), ["freenet:E/peep"]);
-    assert_eq!(links("type:freebird"), ["freenet:E/peep"]);
-    let mut all_web = links("type:website");
+    assert_eq!(typed("type:peep"), ["freenet:E/peep"]);
+    assert_eq!(typed("type:freebird"), ["freenet:E/peep"]);
+    let mut all_web = typed("type:website");
     all_web.sort();
     assert_eq!(
         all_web,
         ["freenet:A/cook", "freenet:A/search", "freenet:B/blog"]
     );
     assert_eq!(
-        links("type:website freenet"),
+        typed("type:website freenet "),
         ["freenet:A/search", "freenet:B/blog"]
     );
-    assert_eq!(links("type:bob-search freenet"), ["freenet:F/rec"]);
-    assert_eq!(links("type:app"), ["freenet:F/rec", "freenet:G/rec"]);
-    assert_eq!(links("freenet -type:website -type:app"), ["freenet:E/peep"]);
-    assert_eq!(links("type:peep type:bob-search freenet").len(), 2);
-    assert!(links("type:river").is_empty(), "known, but no docs");
+    assert_eq!(typed("type:bob-search freenet "), ["freenet:F/rec"]);
+    assert_eq!(typed("type:app"), ["freenet:F/rec", "freenet:G/rec"]);
+    assert_eq!(
+        typed("freenet -type:website -type:app "),
+        ["freenet:E/peep"]
+    );
+    assert_eq!(typed("type:peep type:bob-search freenet ").len(), 2);
+    assert!(typed("type:river").is_empty(), "known, but no docs");
 
-    let r = query_built(&c.out(), "type:nope freenet", 1, NOW).unwrap();
+    let r = query_built(&c.out(), "type:nope freenet ", 1, NOW).unwrap();
     assert!(r.hits.is_empty());
     assert_eq!(r.unknown_types, ["nope"]);
-    assert!(r.known_types.contains(&"peep".to_string()));
     assert!(r.known_types.contains(&"bob-search".to_string()));
 }
 
-/// Nothing is cut: a word and a type with more docs than one chunk (and far more than
-/// the old cut of 1000) list every doc across the pages of `query --built`, the chunk
-/// shards are written, published and kept when unchanged.
+/// Nothing is cut: a word and a type with more docs than tiers A and B list every doc
+/// across the pages of `query --built`, each page in its exact order, reading tier
+/// chunks only for pages past tier A.
 #[test]
-fn large_terms_are_chunked_and_fully_paged() {
+fn large_terms_are_tiered_and_fully_paged() {
     let c = crawl();
-    let n = clover_index::CHUNK_POSTINGS + 50;
+    let n = clover_index::TIER_B_END + 150;
     let docs: Vec<Doc> = (0..n)
-        .map(|i| doc(&format!("H/{i}"), "", &format!("bulk word{i}"), None))
+        .map(|i| {
+            // The first 25 docs score highest, best first: page 1 is exact from tier A.
+            let bulk = "bulk ".repeat(25usize.saturating_sub(i).max(1));
+            doc(&format!("H/{i}"), "", &format!("{bulk}word{i}"), None)
+        })
         .collect();
     add_contract(&c, "H", "website", &docs);
     let state = BuildState::open_in_memory().unwrap();
     let report = run_build(&c, &state, NOW).unwrap();
     // "bulk", type:page and type:website.
-    assert_eq!(report.n_chunked_terms, 3);
-    assert_eq!(report.chunk_shards.count, 3);
-    let chunks: Vec<String> = report
-        .shards
-        .keys()
-        .filter(|s| s.starts_with("tc/"))
-        .cloned()
-        .collect();
-    assert_eq!(chunks.len(), 3);
-    let bulk = clover_index::chunk_shard_name("bulk", 1);
-    let shard: ChunkShard =
-        clover_index::decode(&std::fs::read(c.out().join(&bulk)).unwrap()).unwrap();
-    assert_eq!(
-        (shard.term.as_str(), shard.k, shard.postings.len()),
-        ("bulk", 1, 50)
-    );
+    assert_eq!(report.n_tiered_terms, 3);
+    assert!(report.chunks["tier"].count >= 1);
 
-    // Every "bulk" doc scores the same (tf 1, same length, same PageRank), so the exact
-    // order is by doc id, i.e. H/0, H/1, …: page p must hold exactly docs
-    // 20(p−1)..20p. (Reading every page takes minutes in a debug build; the index
-    // crate's tests page through all of a large term.)
     let page = |q: &str, p: usize| query_built(&c.out(), q, p, NOW).unwrap();
+    let r = page("bulk ", 1);
+    assert_eq!(
+        r.waves,
+        ["heads 1 + dictionary", "passages 1"],
+        "page 1 from tier A"
+    );
     let pages = clover_index::page_count(n);
     for p in [1, 2, pages / 2, pages - 1, pages] {
-        let r = page("bulk", p);
-        assert!(!r.stale);
+        let r = page("bulk ", p);
         assert_eq!((r.total, r.page, r.pages), (n, p, pages));
-        let links: Vec<String> = r.hits.into_iter().map(|h| h.doc.link).collect();
+        let got: Vec<String> = r.hits.into_iter().map(|h| h.doc.link).collect();
         let first = (p - 1) * clover_index::PAGE_SIZE;
+        // The first 25 by their tf, the others (equal scores) by doc id.
         let want: Vec<String> = (first..n.min(first + clover_index::PAGE_SIZE))
             .map(|i| format!("freenet:H/{i}"))
             .collect();
-        assert_eq!(links, want, "page {p}");
+        assert_eq!(got, want, "page {p}");
     }
+    let r = page("bulk ", 2);
+    assert!(
+        r.waves.iter().any(|w| w.starts_with("tiers")),
+        "{:?}",
+        r.waves
+    );
     // Past the last page: the last page.
-    assert_eq!(page("bulk", 10_000).page, pages);
+    let last = page("bulk ", 10_000);
+    assert_eq!((last.page, last.total_exact), (pages, true));
     // A type lists every doc of it.
     let r = page("type:website", 1);
     assert_eq!(r.total, n + 3, "H's docs and A/search, A/cook, B/blog");
-    let last = page("type:website", r.pages);
-    assert_eq!(
-        last.hits.len(),
-        (n + 3) - (r.pages - 1) * clover_index::PAGE_SIZE
-    );
-
-    // The publisher plans the chunk shards, before the term shards.
-    let key = ed25519_dalek::SigningKey::from_bytes(&[1; 32]);
-    let plan = crate::publish::plan(&state, &c.out(), &key.verifying_key(), None, NOW).unwrap();
-    let names: Vec<&str> = plan.shards.iter().map(|s| s.name.as_str()).collect();
-    let at = |n: &str| names.iter().position(|x| *x == n).unwrap();
-    assert!(at(&bulk) < at("t/0"));
-    assert_eq!(names.len(), report.shards.len());
-
-    // A rebuild with nothing changed keeps every chunk's generation.
-    let again = run_build(&c, &state, NOW + 1).unwrap();
-    for name in &chunks {
-        assert_eq!(again.shards[name].generation, 1, "{name}");
+    let mut seen = std::collections::HashSet::new();
+    for p in 1..=clover_index::page_count(n + 3) {
+        for h in page("type:website", p).hits {
+            assert!(seen.insert(h.doc.link), "on two pages");
+        }
     }
+    assert_eq!(seen.len(), n + 3);
+
+    // A rebuild with nothing changed keeps every tier chunk.
+    let before = chunk_set(&c);
+    run_build(&c, &state, NOW + 1).unwrap();
+    assert_eq!(chunk_set(&c), before);
+}
+
+/// A new doc (a higher id) lands in the last passage block; the other blocks keep
+/// their bytes.
+#[test]
+fn new_doc_changes_only_the_last_block() {
+    let c = crawl();
+    let state = BuildState::open_in_memory().unwrap();
+    run_build(&c, &state, NOW).unwrap();
+    let before = manifest(&c);
+    let id = add_doc(&c, "A", "A/zebra", "zebra");
+    let after = run_build(&c, &state, NOW + 1).unwrap();
+    assert_eq!(after.chunks["passages"].new, 1);
+    let m = manifest(&c);
+    assert_eq!(m.passages.len(), before.passages.len());
+    assert_eq!(m.block_of(id, 0), Some(m.passages.len() - 1));
+    assert_eq!(links(&c, "zebra "), ["freenet:A/zebra"]);
 }

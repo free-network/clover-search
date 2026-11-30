@@ -9,8 +9,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use clover_index::{
-    BUILTIN_APPS, DocKind, Manifest, known_types, parse_query, query_prefix, remove_type,
-    tokenize_query, type_prefix,
+    BUILTIN_APPS, DocKind, Manifest, highlight, known_types, page_range, parse_query, query_prefix,
+    remove_type, tokenize_query, type_prefix,
 };
 use dioxus::prelude::*;
 use ed25519_dalek::VerifyingKey;
@@ -18,8 +18,8 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::JsValue;
 use wasm_bindgen::prelude::Closure;
 
-use crate::config::{PUBLISHER_VK, SHARD_CODE_HASH};
-use crate::engine::{Engine, SearchError, Stage};
+use crate::config::{CHUNK_CODE_HASH, PUBLISHER_VK, SHARD_CODE_HASH};
+use crate::engine::{Engine, Mode, SearchError, Stage};
 use crate::link::{self, Target};
 use crate::multi::{self, MergedHit, Search};
 use crate::node::Node;
@@ -41,6 +41,9 @@ const LEAF: &str =
 
 type SharedEngine = Rc<Engine<Rc<Node>>>;
 
+/// The next page is prefetched this long after a page is shown (the user is reading).
+const PREFETCH_DELAY_MS: i32 = 1_000;
+
 /// One engine per publisher key, kept across trust-list edits so each keeps
 /// its session cache.
 #[derive(Default)]
@@ -57,7 +60,12 @@ impl Engines {
             .or_insert_with(|| {
                 // The built-in key is checked at startup, the others when added.
                 let key = VerifyingKey::from_bytes(vk).expect("trust-list keys are validated");
-                Rc::new(Engine::new(self.node.clone(), key, SHARD_CODE_HASH))
+                Rc::new(Engine::new(
+                    self.node.clone(),
+                    key,
+                    SHARD_CODE_HASH,
+                    CHUNK_CODE_HASH,
+                ))
             })
             .clone()
     }
@@ -68,7 +76,6 @@ impl Engines {
 struct IndexStatus {
     manifest: Option<Manifest>,
     error: Option<SearchError>,
-    stale: bool,
 }
 
 #[component]
@@ -96,6 +103,10 @@ pub fn App() -> Element {
     let mut status = use_signal(HashMap::<[u8; 32], IndexStatus>::new);
     let mut suggestions = use_signal(Suggestions::default);
     let mut suggest_error = use_signal(|| None::<SearchError>);
+    // What a single-index search shows before it is done: the rows from wave 1, then
+    // with their passages, while the page's order is made exact. Keyed by query and
+    // page, so a new search never shows the last one's rows.
+    let mut partial = use_signal(|| None::<(String, usize, Search)>);
     // Bumped on every keystroke and search: a completion fetch started for an
     // older value is dropped.
     let mut typed = use_signal(|| 0u64);
@@ -142,6 +153,7 @@ pub fn App() -> Element {
         let p = page();
         let publishers = trust.read().all();
         async move {
+            partial.set(None);
             if q.trim().is_empty() {
                 return None;
             }
@@ -152,29 +164,63 @@ pub fn App() -> Element {
             progress.set(vec![None; indexes.len()]);
             let now = js_sys::Date::now() as u64;
             let refs: Vec<_> = indexes.iter().map(|(p, e)| (p.clone(), &**e)).collect();
-            let search = multi::search_all(&refs, &q, now, p, |i, s| {
+            let report = move |i: usize, s: Stage| {
                 if let Some(slot) = progress.write().get_mut(i) {
                     *slot = Some(s);
                 }
-            })
-            .await;
+            };
+            let search = if refs.len() == 1 {
+                // Wave 1 renders the page from the heads' titles and teasers; wave 2
+                // adds the passages; then, if the order isn't proven, more postings.
+                let first = multi::search_all(&refs, &q, now, p, Mode::TierA, false, report).await;
+                if first.all_failed().is_some() {
+                    first
+                } else {
+                    partial.set(Some((q.clone(), p, first)));
+                    let shown =
+                        multi::search_all(&refs, &q, now, p, Mode::TierA, true, report).await;
+                    if shown.approximate && shown.all_failed().is_none() {
+                        partial.set(Some((q.clone(), p, shown)));
+                        multi::search_all(&refs, &q, now, p, Mode::Exact, true, report).await
+                    } else {
+                        shown
+                    }
+                }
+            } else {
+                multi::search_all(&refs, &q, now, p, Mode::Complete, true, report).await
+            };
             status.with_mut(|st| {
                 for (r, (_, engine)) in search.indexes.iter().zip(&indexes) {
                     let s = match &r.result {
                         Ok(o) => IndexStatus {
                             manifest: Some(o.manifest.clone()),
                             error: None,
-                            stale: o.stale,
                         },
                         Err(e) => IndexStatus {
                             manifest: engine.manifest(),
                             error: Some(e.clone()),
-                            stale: false,
                         },
                     };
                     st.insert(r.publisher.vk, s);
                 }
             });
+            // Prefetch the next page while the user reads this one.
+            if let [(_, engine)] = &indexes[..]
+                && search.all_failed().is_none()
+                && search.page < search.pages
+            {
+                let engine = engine.clone();
+                let (q, next) = (q.clone(), search.page + 1);
+                spawn(async move {
+                    sleep(PREFETCH_DELAY_MS).await;
+                    if let Ok(r) = engine.rank(&q, now, next, Mode::Exact, |_| {}).await {
+                        let (range, _) = page_range(r.total, next);
+                        let range = range.start.min(r.hits.len())..range.end.min(r.hits.len());
+                        let _ = engine.docs(&r.manifest, &r.hits[range], true, |_| {}).await;
+                    }
+                });
+            }
+            partial.set(None);
             Some(search)
         }
     });
@@ -449,7 +495,18 @@ pub fn App() -> Element {
                     }
                 } else if !home {
                     match &*results.read() {
-                        None => rsx! { Progress { stages: progress(), names: names.clone() } },
+                        None => match partial() {
+                            Some((pq, pp, s)) if pq == q && pp == page() => rsx! {
+                                Results {
+                                    search: s,
+                                    query: q.clone(),
+                                    names: names.clone(),
+                                    idx: trust.read().hash_value(),
+                                    on_page: go_page,
+                                }
+                            },
+                            _ => rsx! { Progress { stages: progress(), names: names.clone() } },
+                        },
                         Some(None) => rsx! {},
                         Some(Some(s)) => match s.all_failed() {
                             Some(errors) => {
@@ -525,17 +582,15 @@ fn stage_text(stage: Option<Stage>) -> String {
     match stage {
         None => "Connecting to your Freenet node…".to_owned(),
         Some(Stage::Manifest) => "Fetching the index manifest…".to_owned(),
-        Some(Stage::Prefix) => "Completing your last word…".to_owned(),
-        Some(Stage::Terms(n)) => format!("Looking up your words in {n} term shard{}…", plural(n)),
-        Some(Stage::Chunks(n)) => format!(
-            "Fetching {n} more posting chunk{} of common words…",
+        Some(Stage::Ranges(_)) => "Completing your last word…".to_owned(),
+        Some(Stage::Heads(n)) => format!("Looking up your words in {n} index chunk{}…", plural(n)),
+        Some(Stage::Tiers(n)) => format!(
+            "Reading {n} more posting chunk{} to rank this page exactly…",
             plural(n)
         ),
-        Some(Stage::Factors(n)) => format!("Ranking with {n} factor shard{}…", plural(n)),
-        Some(Stage::Docs(n)) => format!(
-            "Fetching titles and snippets from {n} doc shard{}…",
-            plural(n)
-        ),
+        Some(Stage::Passages(n)) => {
+            format!("Fetching titles and passages from {n} block{}…", plural(n))
+        }
     }
 }
 
@@ -636,11 +691,14 @@ fn Results(
     let (unknown, valid) = search.unknown_types();
     let count = search.hits.len();
     let total = search.total;
+    // An inexact total is an upper bound (the documents of the words' lists).
+    let up_to = if search.total_exact { "" } else { "up to " };
     let count_text = match (total, search.pages) {
-        (1, _) => "1 result".to_owned(),
-        (t, 1) => format!("{t} results"),
-        (t, pages) => format!("{t} results · page {} of {pages}", search.page),
+        (1, _) => format!("{up_to}1 result"),
+        (t, 1) => format!("{up_to}{t} results"),
+        (t, pages) => format!("{up_to}{t} results · page {} of {pages}", search.page),
     };
+    let words = search.words.clone();
     let several = names.len() > 1;
     rsx! {
         for r in search.indexes.iter() {
@@ -652,17 +710,13 @@ fn Results(
                         "Its results are missing: {e}"
                     }
                 },
-                Ok(o) if o.stale => rsx! {
-                    div { key: "{r.publisher.vk_base58()}", class: "notice", role: "status",
-                        if several {
-                            strong { "Index “{r.publisher.name()}” updating. " }
-                        } else {
-                            strong { "Index updating. " }
-                        }
-                        "Some shards come from a different index build than the manifest, so a few results may be missing or ranked slightly off."
-                    }
-                },
                 Ok(_) => rsx! {},
+            }
+        }
+        if search.approximate {
+            div { class: "notice", role: "status",
+                strong { "Order approximate. " }
+                "These rows come from the first postings of your words; more are being read, and the order of this page may still change."
             }
         }
         if !unknown.is_empty() {
@@ -697,6 +751,7 @@ fn Results(
                         key: "{hit.key}",
                         found_by: if several { hit.found_by.iter().map(|&i| names[i].clone()).collect() } else { vec![] },
                         hit,
+                        words: words.clone(),
                         now,
                     }
                 }
@@ -770,57 +825,87 @@ fn Pager(
 }
 
 /// `found_by`: the names of the indexes that found it, empty if only one
-/// index is searched.
+/// index is searched; `words`: the query words to highlight in the passage.
 #[component]
-fn ResultItem(hit: MergedHit, found_by: Vec<String>, now: u64) -> Element {
-    let m = &hit.meta;
-    let kind = m.kind.name();
-    let title = if !m.title.trim().is_empty() {
-        m.title.clone()
-    } else if let Some(author) = &m.author {
+fn ResultItem(hit: MergedHit, found_by: Vec<String>, words: Vec<String>, now: u64) -> Element {
+    let h = &hit.hit;
+    let inputs = h.ranked.inputs;
+    let kind = inputs.kind.name();
+    let author = h.meta.as_ref().and_then(|m| m.author.clone());
+    let title = if !h.title().trim().is_empty() {
+        h.title().to_owned()
+    } else if let Some(author) = &author {
         format!("{} by {author}", capitalized(kind))
     } else {
         capitalized(kind)
     };
-    let target = link::resolve(&m.link);
-    let when = match (m.kind, m.ts) {
+    let when = match (inputs.kind, inputs.ts) {
         (DocKind::Peep, Some(ts)) => Some(link::relative_time(ts, now)),
         _ => None,
     };
-    let source = m.source.as_deref().map(|s| (s.to_owned(), link::source(s)));
+    // The best passage once its block is read, else the teaser from wave 1.
+    let snippet: Vec<(String, bool)> = match (&h.passage, &h.ranked.display) {
+        (Some(p), _) => highlight(p, &words),
+        (None, Some(d)) if h.meta.is_none() => vec![(d.teaser.clone(), false)],
+        _ => vec![],
+    };
+    let source = h
+        .meta
+        .as_ref()
+        .and_then(|m| m.source.as_deref())
+        .map(|s| (s.to_owned(), link::source(s)));
+    let aliases = h
+        .meta
+        .as_ref()
+        .map(|m| m.aliases.clone())
+        .unwrap_or_default();
     rsx! {
         li { class: "result",
             Clover { class: "bullet", stem: false }
             div { class: "result-body",
-                match &target {
-                    Ok(t) => rsx! {
-                        h2 {
-                            a {
-                                href: "{t.href()}",
-                                target: "_blank",
-                                rel: if matches!(t, Target::External(_)) { "noopener noreferrer" } else { "noopener" },
-                                "{title}"
+                match &h.meta {
+                    Some(m) => match link::resolve(&m.link) {
+                        Ok(t) => rsx! {
+                            h2 {
+                                a {
+                                    href: "{t.href()}",
+                                    target: "_blank",
+                                    rel: if matches!(t, Target::External(_)) { "noopener noreferrer" } else { "noopener" },
+                                    "{title}"
+                                }
                             }
-                        }
-                        div { class: "url", "{m.link}" }
+                            div { class: "url", "{m.link}" }
+                        },
+                        Err(e) => rsx! {
+                            h2 { "{title}" }
+                            div { class: "bad-link", "Can't open this result: {e}" }
+                        },
                     },
-                    Err(e) => rsx! {
+                    None => rsx! {
                         h2 { "{title}" }
-                        div { class: "bad-link", "Can't open this result: {e}" }
+                        div { class: "pending-link", "Fetching the link…" }
                     },
                 }
-                if !m.snippet.is_empty() {
-                    p { class: "snippet", "{m.snippet}" }
+                if !snippet.is_empty() {
+                    p { class: "snippet",
+                        for (i, (text, hit)) in snippet.into_iter().enumerate() {
+                            if hit {
+                                mark { key: "{i}", "{text}" }
+                            } else {
+                                span { key: "{i}", "{text}" }
+                            }
+                        }
+                    }
                 }
                 div { class: "meta",
                     span { class: "badge kind kind-{kind}", "{kind}" }
-                    if let Some(author) = &m.author {
+                    if let Some(author) = &author {
                         span { "by {author}" }
                     }
                     if let Some(when) = when {
                         span { "· {when}" }
                     }
-                    for alias in m.aliases.iter() {
+                    for alias in aliases.iter() {
                         span { key: "{alias}", class: "badge alias", title: "FreeNames name", "{alias}" }
                     }
                     match source {
@@ -969,9 +1054,6 @@ fn IndexRow(
                     Some(s) => rsx! {
                         if let Some(m) = &s.manifest {
                             span { {manifest_line(m)} }
-                        }
-                        if s.stale {
-                            span { " · updating" }
                         }
                         if let Some(e) = &s.error {
                             span { class: "field-error", " Last search failed: {e}" }
@@ -1228,14 +1310,14 @@ fn Help(
             ul {
                 li { "Results come 20 to a page; the count above them says how many there are in all." }
                 li { "Under the results: Prev, the page numbers (“…” for pages left out) and Next. The page is in the address (" code { "&p=2" } "), so a link to a page works. A new search starts on page 1." }
-                li { "Turning a page fetches only that page's titles and snippets." }
+                li { "Turning a page fetches only that page's passages, plus more of your words' postings when its order needs them. The next page is fetched in the background while you read." }
             }
 
             h2 { "Several indexes" }
             ul {
                 li { "Anyone can publish an index under their own key. Add one with the gear next to the search box: its key and an optional label." }
                 li { "The list is kept in the page address (" code { "idx=" } "): bookmark or share the link to keep it." }
-                li { "Every index is searched at once. Scores are scaled to each index's best, a doc found by several indexes is one result, and each result names the indexes that found it. Pages and the count are of this merged list; to merge, the titles of all results are fetched, so many results over several indexes take longer." }
+                li { "Every index is searched at once. Scores are scaled to each index's best, a doc found by several indexes is one result, and each result names the indexes that found it. Pages and the count are of this merged list; to merge, every result's link is fetched, so many results over several indexes take longer." }
                 li { "An index that fails shows a notice; the others' results still show. Each index filters types with its own app list." }
             }
 
@@ -1254,7 +1336,9 @@ fn Help(
             ul {
                 li { "Badges show the kind, the source repository when known, and FreeNames names pointing at the contract." }
                 li { "Links open on your own Freenet node, Freenet share links (" code { "freenet.org/open#…" } ") too." }
-                li { "“Index updating”: a new index build is going out shard by shard, so a few results may be missing or ranked slightly off for a while." }
+                li { "The snippet is the passage of the doc that matches your words best, with the words highlighted. Until it arrives a result shows its title and the start of its text." }
+                li { "“Order approximate”: the first rows show as soon as the first postings of your words arrive. While more are read the notice stays, and the order of the page may still change; then it is exact." }
+                li { "“Up to N results”: the count is the number of documents in your words' lists until all of them have been read (some documents have several of your words, and filters leave some out)." }
             }
 
             h2 { "More" }

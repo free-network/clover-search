@@ -159,14 +159,19 @@ enum Command {
     /// Move a single-database data dir (<data-dir>/clover.sqlite, blobs/) to the
     /// crawl/processed layout. Keeps the original data; run `reprocess` afterwards.
     MigrateLayout,
-    /// Build the published shards (manifest, t/, f/, d/, p/) from the processed data into the
-    /// build dir; a previous build there is replaced.
+    /// Build an index snapshot (the manifest and its content-addressed chunks) from the
+    /// processed data into the build dir; a previous build there is replaced.
     Build {
         /// Build and publish state [default: <data-dir>/build.sqlite]
         #[arg(long)]
         build_db: Option<PathBuf>,
+        /// Full rebuild: retrain the passage dictionary and re-cut every passage block
+        /// (otherwise both are kept from the last build, so unchanged blocks keep their
+        /// addresses).
+        #[arg(long)]
+        full: bool,
     },
-    /// Sign and PUT the shards of a build that changed since the last publish.
+    /// PUT the chunks of a build never published, then the signed manifest.
     Publish {
         #[command(flatten)]
         node: NodeArgs,
@@ -176,16 +181,36 @@ enum Command {
         /// ed25519 signing key file (from `clover-search keygen`).
         #[arg(long, env = "CLOVER_SIGNING_KEY")]
         key: PathBuf,
-        /// signed-shard-contract wasm (raw module) to publish with instead of the one bundled in
-        /// the signed-shard-contract crate. Changing it changes every shard's address.
+        /// signed-shard-contract wasm (raw module) for the manifest instead of the one
+        /// bundled in the crate. Changing it changes the manifest's address.
         #[arg(long)]
         contract_wasm: Option<PathBuf>,
+        /// chunk-contract wasm (raw module) instead of the one bundled in the crate.
+        /// Changing it changes every chunk's address.
+        #[arg(long)]
+        chunk_wasm: Option<PathBuf>,
         /// Print what would be published and stop.
         #[arg(long)]
         dry_run: bool,
-        /// Also re-PUT unchanged shards last published longer ago than this (e.g. 7d).
+        /// Fallback: also re-PUT chunks (and the manifest) last PUT longer ago than this
+        /// (e.g. 7d). `seed` keeps published chunks hosted.
         #[arg(long, value_parser = clover_crawl::publish::parse_duration)]
         republish_older_than: Option<Duration>,
+    },
+    /// Keep the published snapshots hosted: stay subscribed to every live chunk (and the
+    /// manifests) until stopped, re-reading build.sqlite every `--refresh`.
+    Seed {
+        #[command(flatten)]
+        node: NodeArgs,
+        /// Build and publish state [default: <data-dir>/build.sqlite]
+        #[arg(long)]
+        build_db: Option<PathBuf>,
+        /// Keep chunks of a superseded snapshot this long after it was replaced.
+        #[arg(long, default_value = "1d", value_parser = clover_crawl::publish::parse_duration)]
+        grace: Duration,
+        /// How often to re-read the published chunks.
+        #[arg(long, default_value = "10m", value_parser = clover_crawl::publish::parse_duration)]
+        refresh: Duration,
     },
     /// Create a new signing key file for `clover-search publish`.
     Keygen { path: PathBuf },
@@ -369,51 +394,103 @@ fn unix_ms() -> u64 {
         .as_millis() as u64
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn publish(
     node: &NodeArgs,
     dir: &Path,
     build_db: &Path,
     key: &Path,
     contract_wasm: Option<&Path>,
+    chunk_wasm: Option<&Path>,
     dry_run: bool,
     republish_older_than: Option<Duration>,
 ) -> Result<()> {
-    use clover_crawl::publish::{self, NodePutter, shard_contract};
+    use clover_crawl::publish::{self, NodePutter, chunk_contract, shard_contract};
     let state = clover_crawl::build::BuildState::open(build_db)?;
     let key = publish::load_key(key)?;
     let vk = key.verifying_key();
     let plan = publish::plan(&state, dir, &vk, republish_older_than, unix_ms())?;
-    let wasm = match contract_wasm {
-        Some(p) => std::fs::read(p).with_context(|| format!("reading {}", p.display()))?,
-        None => shard_contract::CONTRACT_WASM.to_vec(),
+    let read = |p: Option<&Path>, bundled: &[u8]| -> Result<Vec<u8>> {
+        match p {
+            Some(p) => std::fs::read(p).with_context(|| format!("reading {}", p.display())),
+            None => Ok(bundled.to_vec()),
+        }
     };
-    publish::check_wasm(&wasm)?;
+    let shard_wasm = read(contract_wasm, shard_contract::CONTRACT_WASM)?;
+    let chunk_wasm = read(chunk_wasm, chunk_contract::CONTRACT_WASM)?;
+    publish::check_wasm(&shard_wasm)?;
+    publish::check_wasm(&chunk_wasm)?;
     println!(
-        "publisher {}  generation {}  {} to publish, {} unchanged",
+        "publisher {}  generation {}  {} chunks to publish, {} unchanged, manifest {}",
         publish::vk_base58(&vk),
         plan.manifest.generation,
-        plan.shards.len(),
-        plan.unchanged
+        plan.chunks.len(),
+        plan.unchanged,
+        match &plan.signed {
+            Some(m) => format!("{:?}", m.action),
+            None => "unchanged".into(),
+        }
     );
-    for s in &plan.shards {
-        let id = publish::instance_id(&wasm, &shard_contract::params(&vk, &s.name)?);
+    for c in &plan.chunks {
+        let params = chunk_contract::params(&c.hash.0, c.kind.byte());
+        println!(
+            "  {:<10} {:<9} {:>8} B  {}",
+            c.kind.name(),
+            format!("{:?}", c.action),
+            c.state.len(),
+            publish::instance_id(&chunk_wasm, &params)
+        );
+    }
+    if let Some(m) = &plan.signed {
+        let id = publish::instance_id(&shard_wasm, &shard_contract::params(&vk, "manifest")?);
         println!(
             "  {:<10} {:<9} {:>8} B  v{}  {id}",
-            s.name,
-            format!("{:?}", s.action),
-            s.payload.len(),
-            s.version
+            "manifest",
+            format!("{:?}", m.action),
+            m.payload.len(),
+            m.version
         );
     }
     if dry_run {
         println!("dry run: nothing published");
         return Ok(());
     }
-    let mut putter =
-        NodePutter::connect(&node.node, wasm, Duration::from_secs(node.timeout)).await?;
+    let mut putter = NodePutter::connect(
+        &node.node,
+        shard_wasm,
+        chunk_wasm,
+        Duration::from_secs(node.timeout),
+    )
+    .await?;
     let n = publish::execute(&state, &key, &plan, &mut putter, unix_ms).await?;
-    println!("published {n} shards");
+    println!("published {n} contracts");
     Ok(())
+}
+
+/// `seed`: reconcile the subscriptions with build.sqlite every `refresh`, forever.
+async fn seed(node: &NodeArgs, build_db: &Path, grace: Duration, refresh: Duration) -> Result<()> {
+    use clover_crawl::seed::{NodeSubscriber, Seeder, wanted};
+    let state = clover_crawl::build::BuildState::open(build_db)?;
+    let mut seeder = Seeder::new(NodeSubscriber {
+        url: node.node.clone(),
+        timeout: Duration::from_secs(node.timeout),
+    });
+    loop {
+        let keys = wanted(&state, unix_ms(), grace)?;
+        let stats = seeder.reconcile(&keys).await?;
+        println!(
+            "seeding {} contracts over {} connections ({} new, {} connections closed, {} refused)",
+            stats.held,
+            stats.connections,
+            stats.subscribed,
+            stats.closed,
+            stats.refused.len()
+        );
+        for (k, e) in &stats.refused {
+            eprintln!("  refused {k}: {e}");
+        }
+        tokio::time::sleep(refresh).await;
+    }
 }
 
 #[tokio::main]
@@ -496,9 +573,6 @@ async fn main() -> Result<()> {
             page,
         } => {
             let r = clover_crawl::build::query_built(dir, &terms.join(" "), *page, unix_ms())?;
-            if r.stale {
-                println!("(index updating: shards from different generations)");
-            }
             if !r.unknown_types.is_empty() {
                 println!(
                     "unknown type{} {}; valid types: {}",
@@ -508,22 +582,36 @@ async fn main() -> Result<()> {
                 );
             }
             println!(
-                "{} result{}, page {} of {}",
+                "{}{} result{}, page {} of {}{}",
+                if r.total_exact { "" } else { "up to " },
                 r.total,
                 if r.total == 1 { "" } else { "s" },
                 r.page,
+                if r.total_exact { "" } else { "at most " },
                 r.pages
             );
+            println!(
+                "waves: manifest, {} ({} chunks, {} bytes)",
+                r.waves.join(", "),
+                r.chunks_read,
+                r.bytes_read
+            );
             for h in r.hits {
+                // Query words in the passage are marked [like this].
+                let passage: String = h
+                    .highlighted
+                    .iter()
+                    .map(|(s, hit)| if *hit { format!("[{s}]") } else { s.clone() })
+                    .collect();
                 println!(
                     "{:7.3}  {}\n         {}\n         {}",
-                    h.score, h.doc.title, h.doc.link, h.doc.snippet
+                    h.score, h.doc.title, h.doc.link, passage
                 );
             }
         }
         Command::Reprocess { seeds, force } => reprocess(&cli, seeds, *force)?,
         Command::MigrateLayout => migrate_layout(&cli)?,
-        Command::Build { build_db } => {
+        Command::Build { build_db, full } => {
             check_layout(&cli)?;
             let out = &cli.build_dir();
             let state = clover_crawl::build::BuildState::open(&cli.build_db(build_db))?;
@@ -535,13 +623,10 @@ async fn main() -> Result<()> {
                     index_dir: &cli.index_dir(),
                     out,
                     now_ms: unix_ms(),
+                    full: *full,
                 },
             )?;
-            let summary = clover_crawl::build::Report {
-                shards: Default::default(),
-                ..report
-            };
-            println!("{}", serde_json::to_string_pretty(&summary)?);
+            println!("{}", serde_json::to_string_pretty(&report)?);
             println!("wrote {}", out.display());
         }
         Command::Keygen { path } => {
@@ -558,6 +643,7 @@ async fn main() -> Result<()> {
             build_db,
             key,
             contract_wasm,
+            chunk_wasm,
             dry_run,
             republish_older_than,
         } => {
@@ -567,11 +653,18 @@ async fn main() -> Result<()> {
                 &cli.build_db(build_db),
                 key,
                 contract_wasm.as_deref(),
+                chunk_wasm.as_deref(),
                 *dry_run,
                 *republish_older_than,
             )
             .await?
         }
+        Command::Seed {
+            node,
+            build_db,
+            grace,
+            refresh,
+        } => seed(node, &cli.build_db(build_db), *grace, *refresh).await?,
         Command::Query {
             terms, built: None, ..
         } => {

@@ -1,5 +1,8 @@
-//! `clover-search publish` and `clover-search keygen`: sign the shards of a build and PUT the changed
-//! ones into Freenet as `signed-shard-contract` instances (DESIGN §5), manifest last.
+//! `clover-search publish` and `clover-search keygen` (DESIGN §5, §12): PUT the chunks
+//! of a build that were never published as `chunk-contract` instances (content-addressed:
+//! an unchanged chunk keeps its address and needs no PUT), then the signed manifest as a
+//! `signed-shard-contract` instance, last. Every chunk PUT and the snapshot published
+//! are recorded in `build.sqlite`; `clover-search seed` keeps them hosted.
 
 use std::io::Write;
 use std::path::Path;
@@ -7,10 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use clover_index::{
-    MANIFEST_SHARD, Manifest, TermShard, chunk_shard_name, decode, doc_shard_name,
-    factor_shard_name, prefix_shard_name, term_shard_name,
-};
+use clover_index::{ChunkHash, ChunkKind, MANIFEST_SHARD, Manifest, decode_manifest, verify_chunk};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use freenet_stdlib::client_api::{
     ClientRequest, ContractRequest, ContractResponse, HostResponse, WebApi,
@@ -21,12 +21,15 @@ use freenet_stdlib::prelude::{
 };
 use tokio_tungstenite::connect_async;
 
-use crate::build::payload_hash;
+use crate::build::CHUNKS_DIR;
 use crate::build::state::{BuildState, Published};
 
-/// The `signed-shard-contract` crate from `freenet-shared`: contract params and signed
-/// states (DESIGN §5). `matches_the_spec` pins its wire format against the spec.
+/// The `signed-shard-contract` crate from `freenet-shared`: the manifest's params and
+/// signed state. `matches_the_spec` pins its wire format against the spec.
 pub use signed_shard_contract as shard_contract;
+
+/// The `chunk-contract` crate from `freenet-shared`: content-addressed chunks.
+pub use chunk_contract;
 
 /// Write a new random signing key to `path` (hex of the 32-byte secret, mode 0600 on
 /// unix). Refuses to overwrite.
@@ -79,17 +82,25 @@ pub fn parse_duration(s: &str) -> Result<Duration> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
-    /// Never published under this key.
+    /// Never published.
     New,
-    /// Payload differs from the last publish.
+    /// The manifest differs from the last one published under this key.
     Changed,
-    /// Unchanged, but last published longer ago than `--republish-older-than`.
+    /// Unchanged, but last PUT longer ago than `--republish-older-than` (a fallback;
+    /// `clover-search seed` keeps published chunks hosted).
     Republish,
 }
 
 #[derive(Debug, Clone)]
-pub struct Planned {
-    pub name: String,
+pub struct PlannedChunk {
+    pub hash: ChunkHash,
+    pub kind: ChunkKind,
+    pub state: Vec<u8>,
+    pub action: Action,
+}
+
+#[derive(Debug, Clone)]
+pub struct PlannedManifest {
     pub payload: Vec<u8>,
     pub hash: String,
     pub version: u64,
@@ -99,36 +110,24 @@ pub struct Planned {
 #[derive(Debug, Clone)]
 pub struct Plan {
     pub manifest: Manifest,
-    /// In publish order: shards, then the manifest last.
-    pub shards: Vec<Planned>,
+    /// Chunks to PUT (before the manifest).
+    pub chunks: Vec<PlannedChunk>,
+    /// The manifest, unless it is the one last published under this key.
+    pub signed: Option<PlannedManifest>,
+    /// Chunks of the snapshot already published.
     pub unchanged: usize,
 }
 
-/// Every shard name of the build, manifest last: the numbered shards the manifest
-/// counts, and before the term shards the chunk shards their entries list (read with
-/// `read`).
-fn shard_names(m: &Manifest, read: impl Fn(&str) -> Result<Vec<u8>>) -> Result<Vec<String>> {
-    let mut chunks = Vec::new();
-    for i in 0..m.n_term_shards {
-        let name = term_shard_name(i);
-        let shard: TermShard =
-            decode(&read(&name)?).with_context(|| format!("decoding term shard {name}"))?;
-        for (term, entry) in &shard.terms {
-            chunks.extend((1..=entry.chunks.len() as u32).map(|k| chunk_shard_name(term, k)));
-        }
+impl Plan {
+    pub fn is_empty(&self) -> bool {
+        self.chunks.is_empty() && self.signed.is_none()
     }
-    Ok(chunks
-        .into_iter()
-        .chain((0..m.n_term_shards).map(term_shard_name))
-        .chain((0..m.n_factor_shards).map(factor_shard_name))
-        .chain((0..m.n_doc_shards).map(doc_shard_name))
-        .chain((0..m.n_prefix_shards).map(prefix_shard_name))
-        .chain([MANIFEST_SHARD.to_string()])
-        .collect())
 }
 
-/// Decide what to publish from the build in `dir`: new and changed shards with
-/// `version = built_at`, plus unchanged ones last published before `now_ms - republish`.
+/// Decide what to publish from the build in `dir`: every chunk of its manifest never
+/// PUT (or, with `republish_older_than`, last PUT before `now_ms` minus it), and the
+/// manifest if it changed, with `version = built_at`. Every chunk file is read and
+/// checked against its hash: a mismatch fails the plan.
 pub fn plan(
     state: &BuildState,
     dir: &Path,
@@ -136,63 +135,102 @@ pub fn plan(
     republish_older_than: Option<Duration>,
     now_ms: u64,
 ) -> Result<Plan> {
-    let read = |name: &str| -> Result<Vec<u8>> {
-        let path = dir.join(name);
-        std::fs::read(&path).with_context(|| format!("reading {}", path.display()))
-    };
-    let manifest: Manifest = decode(&read(MANIFEST_SHARD)?).context("decoding the manifest")?;
-    let publisher = vk_base58(publisher);
-    let mut shards = Vec::new();
+    let path = dir.join(MANIFEST_SHARD);
+    let payload = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+    let manifest = decode_manifest(&payload).context("decoding the manifest")?;
+    manifest
+        .check()
+        .map_err(|e| anyhow!("invalid manifest: {e}"))?;
+    let mut chunks = vec![];
     let mut unchanged = 0;
-    for name in shard_names(&manifest, read)? {
-        let payload = read(&name)?;
-        let hash = payload_hash(&payload);
-        let (action, version) = match state.published(&publisher, &name)? {
-            None => (Action::New, manifest.built_at),
-            Some(p) if p.payload_hash != hash => {
-                ensure!(
-                    manifest.built_at > p.version,
-                    "{name}: build time {} is not newer than the published version {}; \
-                     the network would keep the old state",
-                    manifest.built_at,
-                    p.version
-                );
-                (Action::Changed, manifest.built_at)
-            }
-            Some(p) => {
-                let age = now_ms.saturating_sub(p.published_at);
-                match republish_older_than {
-                    Some(d) if u128::from(age) > d.as_millis() => (Action::Republish, p.version),
-                    _ => {
-                        unchanged += 1;
-                        continue;
-                    }
+    for (hash, kind) in manifest.chunks() {
+        let path = dir.join(CHUNKS_DIR).join(hash.hex());
+        let state_bytes =
+            std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+        verify_chunk(&hash, &state_bytes)
+            .with_context(|| format!("checking {}", path.display()))?;
+        ensure!(
+            state_bytes.len() <= chunk_contract::MAX_STATE_LEN,
+            "{}: {} bytes is more than a chunk may hold",
+            path.display(),
+            state_bytes.len()
+        );
+        let action = match state.chunk_published_at(&hash)? {
+            None => Action::New,
+            Some(at) => match republish_older_than {
+                Some(d) if u128::from(now_ms.saturating_sub(at)) > d.as_millis() => {
+                    Action::Republish
                 }
-            }
+                _ => {
+                    unchanged += 1;
+                    continue;
+                }
+            },
         };
-        shards.push(Planned {
-            name,
-            payload,
+        chunks.push(PlannedChunk {
             hash,
-            version,
+            kind,
+            state: state_bytes,
             action,
         });
     }
+    let hash = crate::build::payload_hash(&payload);
+    let signed = match state.published(&vk_base58(publisher), MANIFEST_SHARD)? {
+        None => Some((Action::New, manifest.built_at)),
+        Some(p) if p.payload_hash != hash => {
+            ensure!(
+                manifest.built_at > p.version,
+                "the manifest's build time {} is not newer than the published version {}; \
+                 the network would keep the old one",
+                manifest.built_at,
+                p.version
+            );
+            Some((Action::Changed, manifest.built_at))
+        }
+        Some(p) => match republish_older_than {
+            Some(d) if u128::from(now_ms.saturating_sub(p.published_at)) > d.as_millis() => {
+                Some((Action::Republish, p.version))
+            }
+            _ => None,
+        },
+    }
+    .map(|(action, version)| PlannedManifest {
+        payload,
+        hash,
+        version,
+        action,
+    });
     Ok(Plan {
         manifest,
-        shards,
+        chunks,
+        signed,
         unchanged,
     })
 }
 
-/// Where signed states go; the node in production, a recorder in tests.
-pub trait Putter {
-    /// PUT `state` into the shard contract with these `params`.
-    fn put(&mut self, params: Vec<u8>, state: Vec<u8>) -> impl Future<Output = Result<()>>;
+/// Which contract a PUT is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Contract {
+    /// `signed-shard-contract` (the manifest).
+    Shard,
+    /// `chunk-contract`.
+    Chunk,
 }
 
-/// Sign and PUT every planned shard in order (the manifest is last), recording each one
-/// as soon as the node accepts it. Stops at the first failure.
+/// Where states go; the node in production, a recorder in tests.
+pub trait Putter {
+    /// PUT `state` into the `contract` instance with these `params`.
+    fn put(
+        &mut self,
+        contract: Contract,
+        params: Vec<u8>,
+        state: Vec<u8>,
+    ) -> impl Future<Output = Result<()>>;
+}
+
+/// PUT every planned chunk, then the signed manifest, recording each as soon as the
+/// node accepts it, and finally the snapshot (which chunks are live). Stops at the
+/// first failure; the next run PUTs what is left.
 pub async fn execute<P: Putter>(
     state: &BuildState,
     key: &SigningKey,
@@ -201,27 +239,37 @@ pub async fn execute<P: Putter>(
     now_ms: impl Fn() -> u64,
 ) -> Result<usize> {
     let publisher = vk_base58(&key.verifying_key());
-    for s in &plan.shards {
-        let params = shard_contract::params(&key.verifying_key(), &s.name)?;
-        let signed = shard_contract::sign_state(key, &s.name, s.version, &s.payload)?;
+    for c in &plan.chunks {
+        let params = chunk_contract::params(&c.hash.0, c.kind.byte());
         putter
-            .put(params, signed)
+            .put(Contract::Chunk, params, c.state.clone())
             .await
-            .with_context(|| format!("publishing {}", s.name))?;
+            .with_context(|| format!("publishing {} chunk {}", c.kind.name(), c.hash))?;
+        state.record_chunk(&c.hash, c.kind, now_ms())?;
+    }
+    if let Some(m) = &plan.signed {
+        let params = shard_contract::params(&key.verifying_key(), MANIFEST_SHARD)?;
+        let signed = shard_contract::sign_state(key, MANIFEST_SHARD, m.version, &m.payload)?;
+        putter
+            .put(Contract::Shard, params, signed)
+            .await
+            .context("publishing the manifest")?;
         state.record_published(
             &publisher,
-            &s.name,
+            MANIFEST_SHARD,
             &Published {
-                payload_hash: s.hash.clone(),
-                version: s.version,
+                payload_hash: m.hash.clone(),
+                version: m.version,
                 published_at: now_ms(),
             },
         )?;
     }
-    Ok(plan.shards.len())
+    let all: Vec<ChunkHash> = plan.manifest.chunks().into_iter().map(|c| c.0).collect();
+    state.record_snapshot(&publisher, plan.manifest.generation, &all, now_ms())?;
+    Ok(plan.chunks.len() + usize::from(plan.signed.is_some()))
 }
 
-/// Instance id (base58) of a shard contract.
+/// Instance id (base58) of a contract with this code and params.
 pub fn instance_id(wasm: &[u8], params: &[u8]) -> String {
     shard_contract::instance_id(wasm, params).encode()
 }
@@ -238,36 +286,47 @@ pub fn check_wasm(wasm: &[u8]) -> Result<()> {
 /// PUTs over one WebSocket connection to our node, one request at a time.
 pub struct NodePutter {
     api: WebApi,
-    code: Arc<ContractCode<'static>>,
+    shard: Arc<ContractCode<'static>>,
+    chunk: Arc<ContractCode<'static>>,
     timeout: Duration,
 }
 
 impl NodePutter {
-    pub async fn connect(url: &str, wasm: Vec<u8>, timeout: Duration) -> Result<Self> {
-        check_wasm(&wasm)?;
+    pub async fn connect(
+        url: &str,
+        shard_wasm: Vec<u8>,
+        chunk_wasm: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<Self> {
+        check_wasm(&shard_wasm)?;
+        check_wasm(&chunk_wasm)?;
         let (ws, _) = tokio::time::timeout(timeout, connect_async(url))
             .await
             .map_err(|_| anyhow!("connecting to {url} timed out"))?
             .with_context(|| format!("connecting to {url}"))?;
         Ok(Self {
             api: WebApi::start(ws),
-            code: Arc::new(ContractCode::from(wasm)),
+            shard: Arc::new(ContractCode::from(shard_wasm)),
+            chunk: Arc::new(ContractCode::from(chunk_wasm)),
             timeout,
         })
     }
 }
 
 impl Putter for NodePutter {
-    async fn put(&mut self, params: Vec<u8>, state: Vec<u8>) -> Result<()> {
+    async fn put(&mut self, contract: Contract, params: Vec<u8>, state: Vec<u8>) -> Result<()> {
+        let code = match contract {
+            Contract::Shard => self.shard.clone(),
+            Contract::Chunk => self.chunk.clone(),
+        };
         let params = Parameters::from(params);
-        let key = ContractKey::from_params_and_code(&params, &*self.code);
-        let contract = ContractContainer::from(ContractWasmAPIVersion::V1(WrappedContract::new(
-            self.code.clone(),
-            params,
+        let key = ContractKey::from_params_and_code(&params, &*code);
+        let container = ContractContainer::from(ContractWasmAPIVersion::V1(WrappedContract::new(
+            code, params,
         )));
         self.api
             .send(ClientRequest::ContractOp(ContractRequest::Put {
-                contract,
+                contract: container,
                 state: WrappedState::new(state),
                 related_contracts: Default::default(),
                 subscribe: false,
@@ -291,201 +350,4 @@ impl Putter for NodePutter {
 }
 
 #[cfg(test)]
-mod tests {
-    use ed25519_dalek::{Signature, Verifier};
-
-    use super::*;
-    use crate::build::Counts;
-    use crate::build::tests::{NOW, change_doc, changed_in, crawl, force_counts, run_build};
-
-    fn key() -> SigningKey {
-        SigningKey::from_bytes(&[7; 32])
-    }
-
-    #[derive(Default)]
-    struct Recorder(Vec<(Vec<u8>, Vec<u8>)>);
-
-    impl Putter for Recorder {
-        async fn put(&mut self, params: Vec<u8>, state: Vec<u8>) -> Result<()> {
-            self.0.push((params, state));
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn matches_the_spec() {
-        let k = key();
-        let params = shard_contract::params(&k.verifying_key(), "t/3").unwrap();
-        assert_eq!(&params[..32], k.verifying_key().as_bytes());
-        assert_eq!(&params[32..], b"t/3");
-        let state = shard_contract::sign_state(&k, "t/3", 42, b"payload").unwrap();
-        assert_eq!(u64::from_be_bytes(state[..8].try_into().unwrap()), 42);
-        assert_eq!(&state[72..], b"payload");
-        let sig = Signature::from_bytes(state[8..72].try_into().unwrap());
-        let mut msg = params.clone();
-        msg.extend_from_slice(&42u64.to_be_bytes());
-        msg.extend_from_slice(b"payload");
-        k.verifying_key().verify(&msg, &sig).unwrap();
-        assert!(shard_contract::params(&k.verifying_key(), "").is_err());
-        assert!(shard_contract::params(&k.verifying_key(), &"x".repeat(65)).is_err());
-    }
-
-    #[test]
-    fn keygen_refuses_overwrite() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("key");
-        let vk = keygen(&path).unwrap();
-        assert_eq!(load_key(&path).unwrap().verifying_key(), vk);
-        assert!(keygen(&path).is_err());
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, 0o600);
-        }
-    }
-
-    #[test]
-    fn durations() {
-        assert_eq!(
-            parse_duration("30d").unwrap(),
-            Duration::from_secs(30 * 86_400)
-        );
-        assert_eq!(parse_duration("90m").unwrap(), Duration::from_secs(5400));
-        assert!(parse_duration("3w").is_err());
-        assert!(parse_duration("h").is_err());
-    }
-
-    #[tokio::test]
-    async fn dry_run_skips_unchanged_shards() {
-        let c = crawl();
-        let state = BuildState::open_in_memory().unwrap();
-        run_build(&c, &state, NOW).unwrap();
-        let k = key();
-        let vk = k.verifying_key();
-
-        let p = plan(&state, &c.out(), &vk, None, NOW).unwrap();
-        let names: Vec<&str> = p.shards.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, ["t/0", "f/0", "d/0", "p/0", "manifest"]);
-        assert!(
-            p.shards
-                .iter()
-                .all(|s| s.action == Action::New && s.version == NOW)
-        );
-
-        let mut rec = Recorder::default();
-        assert_eq!(execute(&state, &k, &p, &mut rec, || NOW).await.unwrap(), 5);
-        assert_eq!(&rec.0[4].0[32..], b"manifest");
-
-        // Nothing changed: nothing to publish.
-        let p = plan(&state, &c.out(), &vk, None, NOW + 1).unwrap();
-        assert!(p.shards.is_empty());
-        assert_eq!(p.unchanged, 5);
-
-        // Old enough: republished with the version they were published with.
-        let day = Duration::from_secs(86_400);
-        let later = NOW + 2 * 86_400_000;
-        let p = plan(&state, &c.out(), &vk, Some(day), later).unwrap();
-        assert_eq!(p.shards.len(), 5);
-        assert!(
-            p.shards
-                .iter()
-                .all(|s| s.action == Action::Republish && s.version == NOW)
-        );
-        assert!(
-            plan(&state, &c.out(), &vk, Some(3 * day), later)
-                .unwrap()
-                .shards
-                .is_empty()
-        );
-
-        // Another key has published nothing.
-        let other = SigningKey::from_bytes(&[8; 32]).verifying_key();
-        assert_eq!(
-            plan(&state, &c.out(), &other, None, NOW)
-                .unwrap()
-                .shards
-                .len(),
-            5
-        );
-
-        // A one-shard change: that shard (new version) and the manifest go out.
-        let mut payload = std::fs::read(c.out().join("d/0")).unwrap();
-        payload.push(0);
-        std::fs::write(c.out().join("d/0"), &payload).unwrap();
-        let mut manifest: Manifest =
-            decode(&std::fs::read(c.out().join("manifest")).unwrap()).unwrap();
-        manifest.built_at = NOW + 5;
-        std::fs::write(c.out().join("manifest"), clover_index::encode(&manifest)).unwrap();
-        let p = plan(&state, &c.out(), &vk, None, NOW + 10).unwrap();
-        let names: Vec<(&str, Action, u64)> = p
-            .shards
-            .iter()
-            .map(|s| (s.name.as_str(), s.action, s.version))
-            .collect();
-        assert_eq!(
-            names,
-            [
-                ("d/0", Action::Changed, NOW + 5),
-                ("manifest", Action::Changed, NOW + 5)
-            ]
-        );
-
-        // A changed payload must come with a newer version.
-        manifest.built_at = NOW;
-        std::fs::write(c.out().join("manifest"), clover_index::encode(&manifest)).unwrap();
-        assert!(plan(&state, &c.out(), &vk, None, NOW + 10).is_err());
-    }
-
-    /// Two consecutive builds with one changed doc: the dry run of the second publishes
-    /// only the shards whose content changed, plus the manifest.
-    #[tokio::test]
-    async fn rebuild_republishes_only_changed_shards() {
-        let c = crawl();
-        let state = BuildState::open_in_memory().unwrap();
-        let counts = Counts {
-            term: 8,
-            factor: 2,
-            doc: 4,
-            prefix: 2,
-        };
-        force_counts(&c, &state, 1, counts);
-        run_build(&c, &state, NOW).unwrap();
-        let k = key();
-        let p = plan(&state, &c.out(), &k.verifying_key(), None, NOW).unwrap();
-        assert_eq!(p.shards.len(), 1 + 8 + 2 + 4 + 2);
-        execute(&state, &k, &p, &mut Recorder::default(), || NOW)
-            .await
-            .unwrap();
-
-        change_doc(&c, "A/cook", "recipes for stew");
-        let r = run_build(&c, &state, NOW + 1).unwrap();
-        let changed = changed_in(&r);
-        assert!(
-            !changed.is_empty() && changed.len() <= 3 + 2,
-            "two term shards, a doc shard and two prefix shards at most: {changed:?}"
-        );
-        let p = plan(&state, &c.out(), &k.verifying_key(), None, NOW + 2).unwrap();
-        let mut names: Vec<&str> = p.shards.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names.pop(), Some(MANIFEST_SHARD), "manifest last");
-        names.sort_unstable();
-        assert_eq!(names, changed);
-        assert!(
-            p.shards
-                .iter()
-                .all(|s| s.action == Action::Changed && s.version == NOW + 1)
-        );
-        assert_eq!(p.unchanged, 8 + 2 + 4 + 2 - changed.len());
-    }
-
-    #[test]
-    fn instance_ids_depend_on_name() {
-        let vk = key().verifying_key();
-        let wasm = b"\0asm\x01\0\0\0".to_vec();
-        check_wasm(&wasm).unwrap();
-        assert!(check_wasm(b"nope").is_err());
-        let a = instance_id(&wasm, &shard_contract::params(&vk, "t/0").unwrap());
-        let b = instance_id(&wasm, &shard_contract::params(&vk, "t/1").unwrap());
-        assert_ne!(a, b);
-    }
-}
+mod tests;

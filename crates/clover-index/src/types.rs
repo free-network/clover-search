@@ -7,12 +7,7 @@
 //! `freebird`, `river`, `asocial`, `delta`, `freenames`, or an app-owned contract's
 //! app as an [`app_slug`]). `type:x` keeps docs that have type `x` either way.
 
-use std::collections::HashMap;
-
-use crate::format::{
-    ChunkShard, DocKind, Factors, Manifest, TermShard, dequantize_proxy, term_shard_of,
-};
-use crate::query::{Candidate, Candidates, term_postings};
+use crate::format::{DocInputs, DocKind, Manifest};
 
 /// Start of every synthetic type term. U+0001 is not a word character, so the
 /// tokenizer (UAX #29 words) never produces it from text, and no text term can
@@ -20,8 +15,7 @@ use crate::query::{Candidate, Candidates, term_postings};
 pub const TYPE_TERM_PREFIX: &str = "\u{1}type:";
 
 /// The synthetic term listing the docs of type `ty`: `"\u{1}type:" + ty`. Its postings
-/// (with its chunks) hold every doc of that type, with `tf` 0 and their quality
-/// (PageRank and freshness at build time) as the proxy; its `df` counts them.
+/// (every tier) hold every doc of that type, with `tf` 0; its `df` counts them.
 pub fn type_term(ty: &str) -> String {
     format!("{TYPE_TERM_PREFIX}{ty}")
 }
@@ -152,7 +146,7 @@ impl ParsedQuery {
     }
 }
 
-/// The `type:` filters of a query, applied at rerank to each candidate's factors.
+/// The `type:` filters of a query, applied to each candidate's inline inputs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TypeFilter {
     /// The doc must have one of these types (any doc if empty).
@@ -171,10 +165,10 @@ impl TypeFilter {
         self.include.iter().map(|t| type_term(t)).collect()
     }
 
-    /// Does a doc with these factors pass? Its types are its kind and its app (an app
+    /// Does a doc with these inputs pass? Its types are its kind and its app (an app
     /// index outside the table counts as no app). A type the index doesn't know matches
     /// no doc, so `type:unknown` alone keeps nothing.
-    pub fn matches(&self, manifest: &Manifest, f: &Factors) -> bool {
+    pub fn matches(&self, manifest: &Manifest, f: &DocInputs) -> bool {
         let app = f
             .app
             .and_then(|i| manifest.apps.get(usize::from(i)))
@@ -182,56 +176,6 @@ impl TypeFilter {
         let has = |t: &String| t == f.kind.name() || Some(t.as_str()) == app;
         (self.include.is_empty() || self.include.iter().any(has)) && !self.exclude.iter().any(has)
     }
-}
-
-/// Term shards holding the type terms of the included types (for a query without
-/// words).
-pub fn type_shards(manifest: &Manifest, filter: &TypeFilter) -> Vec<u32> {
-    let mut ids: Vec<u32> = filter
-        .include
-        .iter()
-        .map(|t| term_shard_of(&type_term(t), manifest.n_term_shards))
-        .collect();
-    ids.sort_unstable();
-    ids.dedup();
-    ids
-}
-
-/// Candidates for a query without words: the union of the included types' type-term
-/// postings (with their chunks, [`crate::chunk_shards`] of [`TypeFilter::type_terms`]),
-/// every doc of those types, by their stored quality (a doc in several types counts
-/// once, with its best). They carry no term matches, which tells
-/// [`crate::rerank_filtered`] to score them by PageRank and freshness alone. A missing
-/// term or chunk shard marks the result stale, a shard of another generation too, as in
-/// [`crate::candidates`].
-pub fn type_candidates(
-    manifest: &Manifest,
-    filter: &TypeFilter,
-    shards: &HashMap<u32, TermShard>,
-    chunks: &HashMap<String, ChunkShard>,
-) -> Candidates {
-    let mut best: HashMap<u32, f32> = HashMap::new();
-    let mut stale = false;
-    for term in filter.type_terms() {
-        let postings = term_postings(manifest, &term, shards, chunks, &mut stale)
-            .map(|(_, p)| p)
-            .unwrap_or_default();
-        for p in postings {
-            let q = dequantize_proxy(p.proxy);
-            let e = best.entry(p.doc).or_insert(q);
-            *e = e.max(q);
-        }
-    }
-    let mut hits: Vec<Candidate> = best
-        .into_iter()
-        .map(|(doc, approx)| Candidate {
-            doc,
-            approx,
-            matches: vec![],
-        })
-        .collect();
-    hits.sort_unstable_by(|a, b| b.approx.total_cmp(&a.approx).then(a.doc.cmp(&b.doc)));
-    Candidates { hits, stale }
 }
 
 /// For autocomplete: when the query's last token is an unfinished type filter (no
@@ -270,29 +214,12 @@ pub fn remove_type(q: &str, ty: &str, negated: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{FORMAT_VERSION, ShardGenerations, Weights, tokenize};
+    use crate::tokenize;
 
     fn manifest(apps: &[&str]) -> Manifest {
-        Manifest {
-            format_version: FORMAT_VERSION,
-            generation: 1,
-            tokenizer_version: crate::TOKENIZER_VERSION,
-            n_term_shards: 1,
-            n_doc_shards: 1,
-            n_factor_shards: 1,
-            n_prefix_shards: 1,
-            n_docs: 0,
-            avgdl: 0.0,
-            weights: Weights::default(),
-            built_at: 0,
-            shard_generations: ShardGenerations {
-                term: vec![1],
-                factor: vec![1],
-                doc: vec![1],
-                prefix: vec![1],
-            },
-            apps: apps.iter().map(|a| a.to_string()).collect(),
-        }
+        let mut m = crate::format::tests::manifest();
+        m.apps = apps.iter().map(|a| a.to_string()).collect();
+        m
     }
 
     fn s(v: &[&str]) -> Vec<String> {
@@ -352,7 +279,7 @@ mod tests {
     #[test]
     fn filters_by_kind_or_app() {
         let m = manifest(&["website", "asocial", "freefold"]);
-        let f = |kind, app| Factors {
+        let f = |kind, app| DocInputs {
             pagerank: 0,
             kind,
             ts: None,

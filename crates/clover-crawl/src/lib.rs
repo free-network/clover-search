@@ -8,6 +8,7 @@ pub mod extract;
 pub mod node;
 pub mod publish;
 pub mod reprocess;
+pub mod seed;
 pub mod seeds;
 pub mod sources;
 pub mod store;

@@ -2,7 +2,8 @@
 //! into the UI. Both are base58 (Bitcoin alphabet, as Freenet prints ids):
 //!
 //! * `CLOVER_PUBLISHER_VK`: the ed25519 public key that signs every shard.
-//! * `CLOVER_SHARD_CODE_HASH`: BLAKE3 of `signed_shard_contract.wasm`.
+//! * `CLOVER_SHARD_CODE_HASH`: BLAKE3 of `signed_shard_contract.wasm` (the manifest).
+//! * `CLOVER_CHUNK_CODE_HASH`: BLAKE3 of `chunk_contract.wasm` (every other chunk).
 //!
 //! There is no default: a UI built against the wrong key or code would
 //! silently find nothing, so a wasm build without them fails. Native builds
@@ -13,7 +14,11 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
-const VARS: [&str; 2] = ["CLOVER_PUBLISHER_VK", "CLOVER_SHARD_CODE_HASH"];
+const VARS: [&str; 3] = [
+    "CLOVER_PUBLISHER_VK",
+    "CLOVER_SHARD_CODE_HASH",
+    "CLOVER_CHUNK_CODE_HASH",
+];
 
 fn main() {
     for var in VARS {
@@ -44,7 +49,7 @@ fn main() {
             "\n\nclover-ui needs {} set at build time (base58, 32 bytes each).\n\
              For a local test build: `set -a; . crates/clover-ui/dev.env; set +a`\n\
              (see crates/clover-ui/README.md). Never deploy with the dev values.\n",
-            missing.join(" and ")
+            missing.join(", ")
         );
     }
     println!("cargo::rustc-check-cfg=cfg(clover_config)");
