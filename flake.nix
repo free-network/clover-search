@@ -15,7 +15,10 @@
   };
 
   outputs = { self, nixpkgs, rust-overlay, flake-utils, freenet-shared, ... }:
-    flake-utils.lib.eachDefaultSystem (system:
+    {
+      # services.clover-search: crawler service, build + publish timer, source search timer.
+      nixosModules.default = import ./nix/module.nix self;
+    } // flake-utils.lib.eachDefaultSystem (system:
       let
         overlays = [ (import rust-overlay) ];
         pkgs = import nixpkgs {
@@ -66,6 +69,46 @@
       {
         packages.default = clover-search;
         packages.clover-search = clover-search;
+
+        # Evaluates the NixOS module in a throwaway system and builds its unit files, with a
+        # stub package so the check doesn't compile the crawler.
+        checks = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          nixos-module =
+            let
+              stub = pkgs.writeShellScriptBin "clover-search" "exit 0";
+              sys = nixpkgs.lib.nixosSystem {
+                inherit system;
+                modules = [
+                  self.nixosModules.default
+                  {
+                    boot.isContainer = true;
+                    system.stateVersion = "25.11";
+                    services.clover-search = {
+                      enable = true;
+                      package = stub;
+                      signingKeyFile = "/etc/clover-search/publisher.key";
+                      environmentFile = "/etc/clover-search/env";
+                    };
+                  }
+                ];
+              };
+              names = [
+                "clover-search-crawl.service"
+                "clover-search-publish.service"
+                "clover-search-publish.timer"
+                "clover-search-sources.service"
+                "clover-search-sources.timer"
+              ];
+              copy = n: "cp ${sys.config.systemd.units.${n}.unit}/${n} $out/${n}\n";
+            in
+            pkgs.runCommand "clover-search-nixos-module" { } ''
+              mkdir $out
+              ${pkgs.lib.concatMapStrings copy names}
+              grep -q 'ExecStart=.*crawl --seeds /nix/store/.*-seeds.toml' $out/clover-search-crawl.service
+              grep -q 'LoadCredential=signing-key:/etc/clover-search/publisher.key' $out/clover-search-publish.service
+              grep -q 'Conflicts=clover-search-crawl.service' $out/clover-search-sources.service
+            '';
+        };
 
         devShells.default = pkgs.mkShell {
           buildInputs = with pkgs; [

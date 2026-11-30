@@ -1,0 +1,193 @@
+# NixOS module: the crawler as a long-running service, a timer that builds and publishes,
+# and (with an environment file holding GITHUB_TOKEN) a timer for GitHub source search.
+# See README.md "Running it" and DESIGN.md §5 "Operations".
+self:
+{ config, lib, pkgs, ... }:
+
+let
+  cfg = config.services.clover-search;
+  inherit (lib) mkOption mkEnableOption mkIf types optionalString escapeShellArg;
+
+  crawlUnit = "clover-search-crawl.service";
+  group = config.users.users.${cfg.user}.group;
+
+  # Global flags first, then the subcommand and its flags.
+  cli = sub: args:
+    "${lib.getExe cfg.package} --data-dir ${escapeShellArg cfg.dataDir} ${sub} ${args}";
+  nodeFlag = optionalString (cfg.nodeUrl != null) "--node ${escapeShellArg cfg.nodeUrl}";
+
+  common = {
+    User = cfg.user;
+    Group = group;
+    # `.env` in the working directory is read too; real environment variables win.
+    WorkingDirectory = cfg.dataDir;
+    NoNewPrivileges = true;
+    PrivateTmp = true;
+  };
+in
+{
+  options.services.clover-search = {
+    enable = mkEnableOption "the clover-search crawler and daily build + publish";
+
+    package = mkOption {
+      type = types.package;
+      default = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+      defaultText = lib.literalExpression "clover-search.packages.\${system}.default";
+      description = "The clover-search package.";
+    };
+
+    user = mkOption {
+      type = types.str;
+      default = "clover-search";
+      description = ''
+        User the services run as. The default user is created as a system user; any
+        other user must exist already (e.g. the user whose data dir is reused).
+      '';
+    };
+
+    dataDir = mkOption {
+      type = types.str;
+      default = "/var/lib/clover-search";
+      description = "`--data-dir`: crawl/, processed/, build/ and build.sqlite. Created if missing.";
+    };
+
+    seedsFile = mkOption {
+      type = types.path;
+      default = ../seeds.toml;
+      defaultText = lib.literalExpression "./seeds.toml of this flake";
+      description = "Seed list passed to `crawl --seeds`.";
+    };
+
+    nodeUrl = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      example = "ws://127.0.0.1:7509/v1/contract/command?encodingProtocol=native";
+      description = "WebSocket API of the Freenet node (`--node`); null uses the built-in default (127.0.0.1:7509).";
+    };
+
+    signingKeyFile = mkOption {
+      type = types.str;
+      example = "/etc/clover-search/publisher.key";
+      description = ''
+        ed25519 key from `clover-search keygen`. An absolute path read by systemd
+        (LoadCredential=), so it can stay root-only and never enters the Nix store.
+      '';
+    };
+
+    publishSchedule = mkOption {
+      type = types.str;
+      default = "daily";
+      description = "systemd OnCalendar= of `build` + `publish`.";
+    };
+
+    republishOlderThan = mkOption {
+      type = types.str;
+      default = "3d";
+      description = ''
+        `publish --republish-older-than`: unchanged shards last published longer ago
+        than this are PUT again, to keep them resident (DESIGN.md §5).
+      '';
+    };
+
+    environmentFile = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      example = "/etc/clover-search/env";
+      description = ''
+        EnvironmentFile= with `GITHUB_TOKEN=...`, read by systemd (may be root-only; an
+        absolute path, never copied to the Nix store). When set, `sources search` runs
+        on `sourcesSearch.schedule`.
+      '';
+    };
+
+    sourcesSearch = {
+      schedule = mkOption {
+        type = types.str;
+        default = "weekly";
+        description = "systemd OnCalendar= of `sources search`.";
+      };
+      limit = mkOption {
+        type = types.ints.positive;
+        default = 10;
+        description = "`sources search --limit`: contracts searched per run.";
+      };
+    };
+  };
+
+  config = mkIf cfg.enable {
+    assertions = [{
+      assertion = !lib.hasPrefix builtins.storeDir cfg.signingKeyFile
+        && (cfg.environmentFile == null || !lib.hasPrefix builtins.storeDir cfg.environmentFile);
+      message = "services.clover-search: signingKeyFile and environmentFile must not be in the Nix store.";
+    }];
+
+    users.users = mkIf (cfg.user == "clover-search") {
+      clover-search = {
+        isSystemUser = true;
+        group = "clover-search";
+        home = cfg.dataDir;
+      };
+    };
+    users.groups = mkIf (cfg.user == "clover-search") { clover-search = { }; };
+
+    systemd.tmpfiles.rules = [ "d ${cfg.dataDir} 0750 ${cfg.user} ${group} -" ];
+
+    systemd.services.clover-search-crawl = {
+      description = "clover-search crawler";
+      wantedBy = [ "multi-user.target" ];
+      after = [ "network.target" ];
+      # A node outage pauses the crawler (it retries on its own); anything fatal restarts it.
+      serviceConfig = common // {
+        ExecStart = cli "crawl" "--seeds ${cfg.seedsFile} ${nodeFlag}";
+        Restart = "on-failure";
+        RestartSec = "60s";
+      };
+    };
+
+    # `build` only reads processed.sqlite (WAL) and the tantivy index, so it runs while
+    # the crawler writes; `publish` then reads the build dir.
+    systemd.services.clover-search-publish = {
+      description = "clover-search build and publish";
+      after = [ "network.target" ];
+      serviceConfig = common // {
+        Type = "oneshot";
+        LoadCredential = "signing-key:${cfg.signingKeyFile}";
+        ExecStart = [
+          (cli "build" "")
+          (cli "publish"
+            "--key %d/signing-key --republish-older-than ${escapeShellArg cfg.republishOlderThan} ${nodeFlag}")
+        ];
+      };
+    };
+    systemd.timers.clover-search-publish = {
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        OnCalendar = cfg.publishSchedule;
+        Persistent = true;
+      };
+    };
+
+    # `sources search` needs the tantivy writer, which the crawler holds while it runs
+    # (tantivy allows one writer per index): stop the crawler for the search and start it
+    # again afterwards, whether the search succeeded or not.
+    systemd.services.clover-search-sources = mkIf (cfg.environmentFile != null) {
+      description = "clover-search GitHub source search";
+      after = [ "network.target" crawlUnit ];
+      conflicts = [ crawlUnit ];
+      serviceConfig = common // {
+        Type = "oneshot";
+        EnvironmentFile = cfg.environmentFile;
+        ExecStart = cli "sources" "search --limit ${toString cfg.sourcesSearch.limit}";
+        # `+`: as root, which may start system units.
+        ExecStopPost = "+${config.systemd.package}/bin/systemctl start --no-block ${crawlUnit}";
+      };
+    };
+    systemd.timers.clover-search-sources = mkIf (cfg.environmentFile != null) {
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        OnCalendar = cfg.sourcesSearch.schedule;
+        Persistent = true;
+      };
+    };
+  };
+}
