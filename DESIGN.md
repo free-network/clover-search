@@ -190,6 +190,14 @@ How it is implemented:
   command that opens the crawl database refuses to start while
   `data/clover.sqlite` exists and `data/crawl/crawl.sqlite` does not.
 
+**Processor versions (automatic re-detection).** Each contract in
+`processed.sqlite` records the processor version it was handled with: one
+constant for classification, plus one per extractor kind, bumped whenever that
+code changes. At crawl start and in `reprocess`, any contract with an outdated
+version is re-classified and re-extracted from its stored blobs and params,
+with no network GET. So adding an extractor (asocial, Delta, …) re-detects
+already-crawled contracts on the next run (user decision, 2026-11-30).
+
 **Fetching.**
 
 * All requests go through our node's WS API via `freenet-stdlib`'s `WebApi`.
