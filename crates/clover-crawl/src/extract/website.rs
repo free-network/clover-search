@@ -5,16 +5,23 @@
 //! links. Opt-out: `<meta name="robots" content="noindex">` per page, or a root
 //! `robots.txt` with `Disallow: /` for the whole site. A root `package.json`
 //! `repository` field adds a code link.
+//!
+//! Every `.wasm` file becomes an [`AppCode`] with its Freenet code hash
+//! ([`wasm_code_hash`]). Code hashes the app's JS/HTML lists next to one of those
+//! (see [`hash_runs`]) become `AppCode` entries too, with `file` = `js:<path>`.
 
+use std::collections::HashSet;
 use std::io::{self, Read};
 use std::path::Path;
+use std::sync::LazyLock;
 
 use anyhow::Context;
+use regex::bytes::Regex;
 use scraper::{ElementRef, Html, Node};
 use xz2::read::XzDecoder;
 
 use super::links::{self, LinkSet};
-use super::{Doc, DocKind, Extracted};
+use super::{AppCode, Doc, DocKind, Extracted};
 
 const MAX_METADATA_LEN: u64 = 1024;
 /// Cap on the decompressed archive (decompression bomb guard).
@@ -46,6 +53,8 @@ pub fn extract(contract_id: &str, state: &[u8]) -> anyhow::Result<Extracted> {
     let mut links = LinkSet::new(contract_id);
     let mut docs = Vec::new();
     let mut disallow_all = false;
+    let mut app_code = Vec::new();
+    let mut script_runs = Vec::new();
 
     let unpacked = Capped { inner: XzDecoder::new(web), left: MAX_UNPACKED };
     let mut archive = tar::Archive::new(unpacked);
@@ -79,12 +88,84 @@ pub fn extract(contract_id: &str, state: &[u8]) -> anyhow::Result<Extracted> {
         } else if ext == "md" || ext == "txt" {
             let text = normalize(&String::from_utf8_lossy(&bytes));
             docs.push(doc(contract_id, &path, path.clone(), text, false));
+        } else if ext == "wasm" {
+            match wasm_code_hash(&bytes) {
+                Some(code_hash) => app_code.push(AppCode { code_hash, file: path.clone() }),
+                None => tracing::warn!(contract_id, path, "`.wasm` file in web archive is not a wasm module"),
+            }
+        }
+        if matches!(ext.as_str(), "js" | "mjs" | "cjs" | "html" | "htm") {
+            script_runs.push((path, hash_runs(&bytes)));
         }
     }
     if disallow_all {
         docs.iter_mut().for_each(|d| d.noindex = true);
     }
-    Ok(Extracted { docs, ..links.into_extracted() })
+    // Code hashes listed in scripts alongside a shipped wasm's hash (e.g. older generations).
+    let shipped: HashSet<String> = app_code.iter().map(|a| a.code_hash.clone()).collect();
+    let mut seen = shipped.clone();
+    for (path, runs) in script_runs {
+        for run in runs.iter().filter(|r| r.iter().any(|h| shipped.contains(h))) {
+            for h in run {
+                if seen.insert(h.clone()) {
+                    app_code.push(AppCode { code_hash: h.clone(), file: format!("js:{path}") });
+                }
+            }
+        }
+    }
+    Ok(Extracted { docs, app_code, ..links.into_extracted() })
+}
+
+const WASM_MAGIC: &[u8] = b"\0asm";
+
+/// Freenet code hash (base58 BLAKE3) of a contract wasm file, as the node computes it
+/// (`ContractCode::from(bytes).hash()`). A file in freenet-stdlib's versioned layout
+/// `[u64 BE 0][32-byte code hash][wasm]` is hashed without its header. `None` if the
+/// bytes are neither.
+pub fn wasm_code_hash(bytes: &[u8]) -> Option<String> {
+    let code = if bytes.starts_with(WASM_MAGIC) {
+        bytes
+    } else if bytes.len() > 40 && bytes[..8] == [0; 8] && bytes[40..].starts_with(WASM_MAGIC) {
+        &bytes[40..]
+    } else {
+        return None;
+    };
+    Some(bs58::encode(blake3::hash(code).as_bytes()).into_string())
+}
+
+/// A quoted base58 string literal that may be a 32-byte hash.
+static QUOTED_B58: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#""([1-9A-HJ-NP-Za-km-z]{32,44})"|'([1-9A-HJ-NP-Za-km-z]{32,44})'|`([1-9A-HJ-NP-Za-km-z]{32,44})`"#)
+        .unwrap()
+});
+
+/// What may sit between two adjacent entries of one array or object literal:
+/// a comma, optionally followed by a property key and a colon.
+static LIST_SEP: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"^\s*,\s*(?:(?:[A-Za-z_$][\w$]*|"[^"\\]*"|'[^'\\]*')\s*:\s*)?$"#).unwrap()
+});
+
+/// Runs of quoted 32-byte base58 literals that are adjacent entries of one array or
+/// object literal, e.g. `{user:"…",legacyUser:"…"}` or `["…","…"]`. A run holding a
+/// shipped wasm's code hash is taken to be a list of code hashes.
+fn hash_runs(bytes: &[u8]) -> Vec<Vec<String>> {
+    let mut runs: Vec<Vec<String>> = Vec::new();
+    let mut prev_end = None;
+    for cap in QUOTED_B58.captures_iter(bytes) {
+        let whole = cap.get(0).unwrap();
+        // The regex only matches ASCII.
+        let lit = std::str::from_utf8((1..=3).find_map(|i| cap.get(i)).unwrap().as_bytes()).unwrap();
+        if !links::is_contract_id(lit) {
+            continue;
+        }
+        let adjacent = prev_end.is_some_and(|e| LIST_SEP.is_match(&bytes[e..whole.start()]));
+        match runs.last_mut() {
+            Some(run) if adjacent => run.push(lit.to_owned()),
+            _ => runs.push(vec![lit.to_owned()]),
+        }
+        prev_end = Some(whole.end());
+    }
+    runs
 }
 
 /// `repository` of a package.json, as a string or `{ "url": ... }`.
@@ -204,13 +285,18 @@ mod tests {
     const ATLAS: &str = "771DvtPMwt2PumPyrFvsz7fpvU1gogcmb5qtS1yYEEH9";
 
     fn container(files: &[(&str, String)]) -> Vec<u8> {
+        let files: Vec<_> = files.iter().map(|(p, b)| (*p, b.as_bytes().to_vec())).collect();
+        container_bytes(&files)
+    }
+
+    fn container_bytes(files: &[(&str, Vec<u8>)]) -> Vec<u8> {
         let mut tar = tar::Builder::new(Vec::new());
         for (path, body) in files {
             let mut h = tar::Header::new_gnu();
             h.set_size(body.len() as u64);
             h.set_mode(0o644);
             h.set_cksum();
-            tar.append_data(&mut h, path, body.as_bytes()).unwrap();
+            tar.append_data(&mut h, path, &body[..]).unwrap();
         }
         let mut xz = xz2::write::XzEncoder::new(Vec::new(), 6);
         xz.write_all(&tar.into_inner().unwrap()).unwrap();
@@ -280,5 +366,86 @@ mod tests {
         let out = extract(OWN, &container(&files)).unwrap();
         assert!(out.docs.iter().all(|d| d.noindex));
         assert_eq!(out.discovered.len(), 4);
+    }
+
+    /// Smallest valid wasm module: magic and version.
+    const WASM: &[u8] = b"\0asm\x01\0\0\0";
+
+    #[test]
+    fn wasm_code_hash_matches_freenet() {
+        use freenet_stdlib::prelude::{APIVersion, ContractCode};
+        let module = [WASM, b"\0\x04name"].concat();
+        let code = ContractCode::from(module.clone());
+        assert_eq!(wasm_code_hash(&module), Some(code.hash_str()));
+        let versioned = code.to_bytes_versioned(APIVersion::Version0_0_1).unwrap();
+        let (loaded, _) = ContractCode::load_versioned_from_bytes(versioned.clone()).unwrap();
+        assert_eq!(wasm_code_hash(&versioned), Some(loaded.hash_str()));
+        assert_eq!(loaded.hash_str(), code.hash_str());
+        assert_eq!(wasm_code_hash(b"not wasm"), None);
+    }
+
+    #[test]
+    fn website_app_code() {
+        let a = [WASM, b"a"].concat();
+        let b = [WASM, b"b"].concat();
+        let (ha, hb) = (wasm_code_hash(&a).unwrap(), wasm_code_hash(&b).unwrap());
+        let old = bs58::encode([1u8; 32]).into_string();
+        let older = bs58::encode([2u8; 32]).into_string();
+        let unrelated = bs58::encode([3u8; 32]).into_string();
+        let js = format!(
+            r#"const K={{current:"{ha}",previous:'{old}', "legacy" : `{older}`}};
+            const L=["{unrelated}","{OWN}"]; f("{unrelated}","{old}"); g("{ha}");"#
+        );
+        let files = [
+            ("contracts/a.wasm", a),
+            ("b.wasm", b),
+            ("junk.wasm", b"not wasm".to_vec()),
+            ("app.js", js.into_bytes()),
+        ];
+        let out = extract(OWN, &container_bytes(&files)).unwrap();
+        let code = |h: &str, f: &str| AppCode { code_hash: h.to_owned(), file: f.to_owned() };
+        assert_eq!(
+            out.app_code,
+            [code(&ha, "contracts/a.wasm"), code(&hb, "b.wasm"), code(&old, "js:app.js"), code(&older, "js:app.js")]
+        );
+    }
+
+    /// Needs a local node that can fetch Freefold's site. Checks that the BLAKE3 of the
+    /// shipped wasm equals the code hashes Freefold's JS uses, and that the node reports
+    /// the same code hash for a live contract derived from one of them.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn live_freefold_app_code() {
+        use freenet_stdlib::prelude::{ContractKey, Parameters};
+        const FREEFOLD: &str = "BQSfdAxj696VenpLbU549RUmHCwETkGmtAJaGfZMHyfS";
+        let node = crate::node::Node::new(crate::node::DEFAULT_URL, 1, std::time::Duration::from_secs(120));
+        let site = node.get(FREEFOLD, false).await.unwrap().expect("Freefold site not found");
+        let out = extract(FREEFOLD, &site.state).unwrap();
+        let hash_of = |file: &str| out.app_code.iter().find(|a| a.file == file).map(|a| a.code_hash.as_str());
+        for (file, js_hash) in [
+            ("community_shard.wasm", "E7ZQ6SvSv16MbZZ2MvJ9E8GU5rzkcDtChw6r5Gy1Uke2"),
+            ("thread_shard.wasm", "9s4wmHa9Emj3NQ6ZbG4uHPh7E17QGUWhKEWd5wq2e2DD"),
+            ("user_shard.wasm", "2UySrw1WoxxT8TXs4Hr1ShHY9EkaLKDKtnr63GtiLaXe"),
+            ("global_index_shard.wasm", "4iHVwavsPRixRHtdgEPQFmidW97VutPU43mnd1Q8kjCh"),
+            ("fold_directory.wasm", "2uGHfUreiKay388cm4LLz25kRVfY9Htb4jkLkp9nEP2S"),
+            ("media_blob.wasm", "J5NY3AePMJ4M2MadqjHnLwnJQLQECvL5DAhGvjkV2cy4"),
+        ] {
+            assert_eq!(hash_of(file), Some(js_hash), "{file}");
+        }
+        // Older generations, listed only in the JS.
+        for legacy in ["GEUEwvSXwBdQH6w71w55HcdSJgtWcwcErPgxyzj5avde", "FNG7DpUsypRwwBc6b2YDP5fpy3cBKpCuJBM7tN3JRJ1s"] {
+            let a = out.app_code.iter().find(|a| a.code_hash == legacy).expect(legacy);
+            assert!(a.file.starts_with("js:"), "{a:?}");
+        }
+        // Parameterless singletons (e.g. the global index): the node's code hash must be ours.
+        let mut confirmed = 0;
+        for a in &out.app_code {
+            let key = ContractKey::from_params(a.code_hash.clone(), Parameters::from(vec![])).unwrap();
+            if let Ok(Some(f)) = node.get(&key.encoded_contract_id(), true).await {
+                assert_eq!(f.code_hash.as_deref(), Some(a.code_hash.as_str()), "{a:?}");
+                confirmed += 1;
+            }
+        }
+        assert!(confirmed > 0, "no parameterless Freefold contract found on the node");
     }
 }

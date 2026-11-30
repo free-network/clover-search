@@ -8,6 +8,7 @@ pub mod freenames;
 
 use serde::{Deserialize, Serialize};
 
+pub mod generic;
 pub mod links;
 pub mod river;
 pub mod unknown;

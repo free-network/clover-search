@@ -2,15 +2,21 @@
 //!
 //! Link patterns (`freenet:<id>`, `freenet://<id>`, `/v1/contract/web/<id>`,
 //! `/v2/contract/web/<id>`, `freenet.org/open#<id>`) yield confirmed links.
-//! Bare base58 strings that decode to exactly 32 bytes yield candidates.
+//! Bare base58 strings that decode to exactly 32 bytes, and 64-char hex strings
+//! (re-encoded as base58), yield candidates.
+//! FreeNames links (`freenet:<name>[/sub]`, `freenet://<name>[/sub]`, `fn:<name>[/sub]`)
+//! are collected as found, one per `(name, sub)`, for the crawler to resolve.
 //! Code-host URLs (GitHub, GitLab, Codeberg) are collected as repo roots.
+//!
+//! [`scan`] takes any bytes: HTML, JS, JSON, raw state, or a contract's wasm code
+//! (string literals sit verbatim in a wasm module's data section).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use regex::bytes::{Captures, Regex};
 
-use super::{Discovered, Extracted};
+use super::{Discovered, Extracted, freenames};
 
 /// ponytail: at most this many candidates per source contract, so a minified
 /// bundle full of random keys can't flood the frontier.
@@ -26,6 +32,10 @@ static LINK: LazyLock<Regex> = LazyLock::new(|| {
 /// Maximal ASCII alphanumeric runs; base58 ids are checked on each run so an id
 /// is never taken from the middle of a longer token.
 static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[0-9A-Za-z]+").unwrap());
+
+/// A FreeNames link candidate; validated by [`freenames::parse_name_link`].
+static NAME_LINK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(?:freenet:(?://)?|fn:)[a-z0-9._~/?#@!$&*+;=%-]+").unwrap());
 
 /// `host[/:]owner/repo`; `:` only in the scp-like `git@host:owner/repo` form.
 static CODE: LazyLock<Regex> = LazyLock::new(|| {
@@ -49,6 +59,8 @@ pub struct LinkSet {
     candidates: usize,
     code_links: Vec<String>,
     code_seen: HashSet<String>,
+    name_links: Vec<String>,
+    name_seen: HashSet<(String, String)>,
 }
 
 impl LinkSet {
@@ -61,10 +73,13 @@ impl LinkSet {
             candidates: 0,
             code_links: Vec::new(),
             code_seen: HashSet::new(),
+            name_links: Vec::new(),
+            name_seen: HashSet::new(),
         }
     }
 
-    /// Scans `bytes` for link patterns, bare base58 ids and code-host URLs.
+    /// Scans `bytes` for link patterns, bare base58 and hex ids, FreeNames links
+    /// and code-host URLs.
     pub fn scan(&mut self, bytes: &[u8]) {
         for cap in LINK.captures_iter(bytes) {
             let m = cap.get(1).unwrap();
@@ -72,11 +87,29 @@ impl LinkSet {
             if bytes.get(m.end()).is_some_and(u8::is_ascii_alphanumeric) {
                 continue;
             }
-            self.add(m.as_bytes(), false);
+            self.add(ascii(m.as_bytes()), false);
         }
         for m in WORD.find_iter(bytes) {
-            if (32..=44).contains(&m.len()) {
-                self.add(m.as_bytes(), true);
+            let word = ascii(m.as_bytes());
+            if (32..=44).contains(&word.len()) {
+                self.add(word, true);
+            } else if word.len() == 64
+                && let Ok(key) = hex::decode(word)
+            {
+                self.add(&bs58::encode(key).into_string(), true);
+            }
+        }
+        for m in NAME_LINK.find_iter(bytes) {
+            // Only at a token start, so `{fn:i,` in minified JS is not a name link.
+            let prev = m.start().checked_sub(1).map(|i| bytes[i]);
+            if prev.is_some_and(|b| !(b.is_ascii_whitespace() || b"\"'`(<>[=".contains(&b))) {
+                continue;
+            }
+            let raw = ascii(m.as_bytes()).trim_end_matches(['.', ',', ';', '!', '?']);
+            if let Some(key) = freenames::parse_name_link(raw)
+                && self.name_seen.insert(key)
+            {
+                self.name_links.push(raw.to_owned());
             }
         }
         for cap in CODE.captures_iter(bytes) {
@@ -86,6 +119,11 @@ impl LinkSet {
         }
     }
 
+    /// Adds a 32-byte binary value (e.g. from decoded JSON or CBOR) as a candidate id.
+    pub fn add_candidate_key(&mut self, key: &[u8; 32]) {
+        self.add(&bs58::encode(key).into_string(), true);
+    }
+
     /// Adds an already normalized repo URL (see [`normalize_code_url`]).
     pub fn add_code_link(&mut self, url: String) {
         if self.code_seen.insert(url.clone()) {
@@ -93,18 +131,17 @@ impl LinkSet {
         }
     }
 
-    /// Everything found, with no docs or aliases.
+    /// Everything found, with no docs, aliases or app code.
     pub fn into_extracted(self) -> Extracted {
         Extracted {
             discovered: self.found,
             code_links: self.code_links,
+            name_links: self.name_links,
             ..Default::default()
         }
     }
 
-    fn add(&mut self, raw: &[u8], candidate: bool) {
-        // Both regexes only match ASCII.
-        let id = std::str::from_utf8(raw).unwrap();
+    fn add(&mut self, id: &str, candidate: bool) {
         if id == self.own_id || !is_contract_id(id) {
             return;
         }
@@ -125,6 +162,11 @@ impl LinkSet {
         self.index.insert(id.to_owned(), self.found.len());
         self.found.push(Discovered { id: id.to_owned(), candidate });
     }
+}
+
+/// The scanner regexes only match ASCII.
+fn ascii(b: &[u8]) -> &str {
+    std::str::from_utf8(b).unwrap()
 }
 
 /// True if `s` is base58 (Bitcoin alphabet) decoding to exactly 32 bytes.
@@ -222,6 +264,46 @@ mod tests {
             })
             .collect();
         assert_eq!(scan(OWN, many.as_bytes()).discovered.len(), MAX_CANDIDATES);
+    }
+
+    #[test]
+    fn hex_candidates() {
+        let key = [0xabu8; 32];
+        let want = vec![Discovered { id: bs58::encode(key).into_string(), candidate: true }];
+        let lower = hex::encode(key);
+        let upper = lower.to_ascii_uppercase();
+        assert_eq!(scan(OWN, format!("key={lower};").as_bytes()).discovered, want);
+        assert_eq!(scan(OWN, format!("{lower} {upper}").as_bytes()).discovered, want);
+        // Not token-bounded, or not 64 chars: ignored.
+        for bad in [format!("{lower}a"), format!("x{lower}"), lower[..62].to_owned()] {
+            assert!(scan(OWN, bad.as_bytes()).discovered.is_empty(), "{bad}");
+        }
+        // Own id in hex is excluded; hex candidates share the cap with base58 ones.
+        let own = hex::encode(bs58::decode(OWN).into_vec().unwrap());
+        assert!(scan(OWN, own.as_bytes()).discovered.is_empty());
+        let many: String = (0..MAX_CANDIDATES as u32 + 10)
+            .map(|i| {
+                let mut k = [9u8; 32];
+                k[..4].copy_from_slice(&i.to_be_bytes());
+                hex::encode(k) + " "
+            })
+            .collect();
+        assert_eq!(scan(OWN, many.as_bytes()).discovered.len(), MAX_CANDIDATES);
+    }
+
+    #[test]
+    fn name_links() {
+        let text = format!(
+            r#"<a href="freenet:scobru/freetunes">tunes</a> see fn:scobru. or FN:Bob,
+            freenet://alice/blog/post-1?x=1 freenet://alice/blog/post-2 (fn:carol/@)
+            freenet:{OTHER} fn:{OTHER} minified {{fn:i,freenet:e}} defn:x fn:-bad fn:ok/Bad_sub"#
+        );
+        let out = scan(OWN, text.as_bytes());
+        assert_eq!(
+            out.name_links,
+            ["freenet:scobru/freetunes", "fn:scobru", "freenet://alice/blog/post-1?x=1", "fn:carol/@"]
+        );
+        assert_eq!(out.discovered, vec![Discovered { id: OTHER.into(), candidate: false }]);
     }
 
     #[test]
