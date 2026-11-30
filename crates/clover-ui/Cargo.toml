@@ -1,0 +1,31 @@
+[package]
+name = "clover-ui"
+edition.workspace = true
+version.workspace = true
+license = "MIT OR Apache-2.0"
+description = "clover-search's search UI: a Dioxus web app served from Freenet"
+
+# Must not depend on clover-crawl (AGPL-3.0): this crate is MIT OR Apache-2.0.
+[dependencies]
+clover-index.workspace = true
+bs58 = "0.5"
+ed25519-dalek = { version = "2.1", default-features = false, features = ["std"] }
+freenet-stdlib = "0.12.2"
+futures = "0.3.31"
+serde.workspace = true
+
+# The app itself only exists in the browser. Native builds compile only the
+# pure modules (links, shard verification, query pipeline) for the unit tests.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+dioxus = { version = "0.7.9", features = ["web"] }
+freenet-stdlib = { version = "0.12.2", features = ["net"] }
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["Location", "MessageEvent", "WebSocket", "Window"] }
+
+[dev-dependencies]
+clover-index = { workspace = true, features = ["build"] }
+
+[build-dependencies]
+bs58 = "0.5"

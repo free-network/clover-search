@@ -1,0 +1,220 @@
+//! Turning index data into things a browser can open, and the `#q=` URL hash.
+
+/// Where a result's link goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    /// A path on the node's own origin, `/v1/contract/web/<id>/…`. Opened with
+    /// `target=_blank`: a new tab escapes the app's sandboxed iframe and the
+    /// node wraps the target contract in its own shell (freenet-core
+    /// `server/path_handlers.rs`).
+    Node(String),
+    /// An `https://` URL outside Freenet (e.g. a River invite on freenet.org).
+    External(String),
+}
+
+impl Target {
+    pub fn href(&self) -> &str {
+        match self {
+            Self::Node(s) | Self::External(s) => s,
+        }
+    }
+}
+
+/// Resolve a doc link from the index (DESIGN §5 "Links").
+///
+/// * `freenet:<id>[/path]` and `freenet://<id>[/path]` → `/v1/contract/web/<id>/path`
+/// * `/v1/contract/web/<id>/…` stays as it is
+/// * `https://…` stays as it is
+///
+/// `<id>` must be a base58 contract id (32 bytes). Anything else is an error,
+/// shown with the result rather than guessed at.
+pub fn resolve(link: &str) -> Result<Target, String> {
+    if let Some(rest) = link.strip_prefix("freenet:") {
+        let rest = rest.strip_prefix("//").unwrap_or(rest);
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let (id, tail) = rest.split_at(end);
+        check_id(id).map_err(|e| format!("{link}: {e}"))?;
+        let tail = tail.strip_prefix('/').unwrap_or(tail);
+        return Ok(Target::Node(format!("/v1/contract/web/{id}/{tail}")));
+    }
+    if let Some(rest) = link.strip_prefix("/v1/contract/web/") {
+        let id = &rest[..rest.find('/').unwrap_or(rest.len())];
+        check_id(id).map_err(|e| format!("{link}: {e}"))?;
+        return Ok(Target::Node(link.to_owned()));
+    }
+    if link.starts_with("https://") && !link.contains(char::is_whitespace) {
+        return Ok(Target::External(link.to_owned()));
+    }
+    Err(format!("unsupported link {link:?}"))
+}
+
+fn check_id(id: &str) -> Result<(), String> {
+    match bs58::decode(id).into_vec() {
+        Ok(b) if b.len() == 32 => Ok(()),
+        Ok(b) => Err(format!("contract id decodes to {} bytes, not 32", b.len())),
+        Err(e) => Err(format!("contract id is not base58: {e}")),
+    }
+}
+
+/// The source badge: `(href, label)` for a repo given as a URL or as
+/// `host/owner/repo`. `None` if it isn't a plain `host/path`.
+pub fn source(repo: &str) -> Option<(String, String)> {
+    let bare = repo
+        .strip_prefix("https://")
+        .or_else(|| repo.strip_prefix("http://"))
+        .unwrap_or(repo)
+        .trim_end_matches('/');
+    let (host, path) = bare.split_once('/')?;
+    let host_ok = host.contains('.')
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-');
+    let path_ok = !path.is_empty()
+        && path
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./~".contains(c));
+    (host_ok && path_ok).then(|| (format!("https://{bare}"), path.to_owned()))
+}
+
+/// The URL hash for a query: `#q=<percent-encoded>`.
+pub fn query_hash(q: &str) -> String {
+    let mut out = String::from("#q=");
+    for b in q.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+            out.push(b as char);
+        } else {
+            out += &format!("%{b:02X}");
+        }
+    }
+    out
+}
+
+/// The query in a URL hash written by [`query_hash`] (or by hand: `+` is a
+/// space). `None` if there is no `q=`.
+pub fn hash_query(hash: &str) -> Option<String> {
+    let hash = hash.strip_prefix('#').unwrap_or(hash);
+    let value = hash.split('&').find_map(|kv| kv.strip_prefix("q="))?;
+    let mut bytes = Vec::with_capacity(value.len());
+    let mut it = value.bytes();
+    while let Some(b) = it.next() {
+        match b {
+            b'+' => bytes.push(b' '),
+            b'%' => {
+                let hex = [it.next(), it.next()];
+                match hex {
+                    [Some(h), Some(l)] if h.is_ascii_hexdigit() && l.is_ascii_hexdigit() => {
+                        let s = [h, l];
+                        bytes.push(u8::from_str_radix(std::str::from_utf8(&s).unwrap(), 16).unwrap())
+                    }
+                    _ => {
+                        bytes.push(b'%');
+                        bytes.extend(hex.into_iter().flatten());
+                    }
+                }
+            }
+            _ => bytes.push(b),
+        }
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// "3 min ago" for a timestamp `ts` (ms) seen at `now` (ms).
+pub fn relative_time(ts: u64, now: u64) -> String {
+    const MIN: u64 = 60_000;
+    const HOUR: u64 = 60 * MIN;
+    const DAY: u64 = 24 * HOUR;
+    let Some(age) = now.checked_sub(ts) else {
+        return "just now".into();
+    };
+    match age {
+        a if a < MIN => "just now".into(),
+        a if a < HOUR => format!("{} min ago", a / MIN),
+        a if a < DAY => format!("{} h ago", a / HOUR),
+        a if a < 30 * DAY => format!("{} d ago", a / DAY),
+        a if a < 365 * DAY => format!("{} mo ago", a / (30 * DAY)),
+        a => format!("{} y ago", a / (365 * DAY)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ID: &str = "E4m5WbaC4cdbpDjL82WfYUnrM9iMnfaaN8Tsn7UHPMjZ";
+
+    #[test]
+    fn freenet_links_go_through_the_node() {
+        let node = |s: &str| Ok(Target::Node(s.to_owned()));
+        assert_eq!(
+            resolve(&format!("freenet:{ID}/news/index.html")),
+            node(&format!("/v1/contract/web/{ID}/news/index.html"))
+        );
+        assert_eq!(resolve(&format!("freenet:{ID}")), node(&format!("/v1/contract/web/{ID}/")));
+        assert_eq!(resolve(&format!("freenet:{ID}/")), node(&format!("/v1/contract/web/{ID}/")));
+        assert_eq!(
+            resolve(&format!("freenet://{ID}/a.html?x=1#top")),
+            node(&format!("/v1/contract/web/{ID}/a.html?x=1#top"))
+        );
+        assert_eq!(
+            resolve(&format!("freenet:{ID}?room=abc")),
+            node(&format!("/v1/contract/web/{ID}/?room=abc"))
+        );
+        let path = format!("/v1/contract/web/{ID}/?room=abc");
+        assert_eq!(resolve(&path), node(&path));
+        assert_eq!(
+            resolve("https://freenet.org/open#x"),
+            Ok(Target::External("https://freenet.org/open#x".into()))
+        );
+    }
+
+    #[test]
+    fn bad_links_are_errors() {
+        assert!(resolve("freenet:alice/blog").is_err(), "a FreeNames name is not an id");
+        assert!(resolve("freenet:0OIl/x").is_err(), "not base58");
+        assert!(resolve("/v1/contract/web/abc/").is_err());
+        assert!(resolve("javascript:alert(1)").is_err());
+        assert!(resolve("http://example.com").is_err());
+        assert!(resolve("").is_err());
+    }
+
+    #[test]
+    fn source_badge() {
+        assert_eq!(
+            source("https://github.com/freenet/river"),
+            Some(("https://github.com/freenet/river".into(), "freenet/river".into()))
+        );
+        assert_eq!(
+            source("gitlab.com/group/sub/repo/"),
+            Some(("https://gitlab.com/group/sub/repo".into(), "group/sub/repo".into()))
+        );
+        assert_eq!(source("javascript:alert(1)//x"), None);
+        assert_eq!(source("github.com"), None);
+        assert_eq!(source("github.com/a b"), None);
+    }
+
+    #[test]
+    fn query_hash_roundtrip() {
+        for q in ["freenet", "hello world", "a&b=c#d%e+f", "zürich 自由", ""] {
+            let h = query_hash(q);
+            assert!(h[3..].bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.~%".contains(&b)));
+            assert_eq!(hash_query(&h).as_deref(), Some(q));
+        }
+        assert_eq!(hash_query("#q=hello+world").as_deref(), Some("hello world"));
+        assert_eq!(hash_query("#x=1&q=a").as_deref(), Some("a"));
+        assert_eq!(hash_query("#q=100%").as_deref(), Some("100%"));
+        assert_eq!(hash_query("#river-processed=1"), None);
+        assert_eq!(hash_query(""), None);
+    }
+
+    #[test]
+    fn relative_times() {
+        let now = 1_790_000_000_000;
+        assert_eq!(relative_time(now + 5_000, now), "just now");
+        assert_eq!(relative_time(now - 59_000, now), "just now");
+        assert_eq!(relative_time(now - 3 * 60_000, now), "3 min ago");
+        assert_eq!(relative_time(now - 5 * 3_600_000, now), "5 h ago");
+        assert_eq!(relative_time(now - 2 * 86_400_000, now), "2 d ago");
+        assert_eq!(relative_time(now - 70 * 86_400_000, now), "2 mo ago");
+        assert_eq!(relative_time(now - 800 * 86_400_000, now), "2 y ago");
+    }
+}
