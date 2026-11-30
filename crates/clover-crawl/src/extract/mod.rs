@@ -57,4 +57,14 @@ pub struct Extracted {
     pub aliases: Vec<Alias>,
     /// Code-host URLs found in the content (github.com, gitlab.com, codeberg.org), normalized to the repo root.
     pub code_links: Vec<String>,
+    /// Contract wasm shipped inside a site archive: lets contracts with this code hash be attributed to the site's app.
+    pub app_code: Vec<AppCode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AppCode {
+    /// Base58 Freenet code hash (BLAKE3 of the wasm bytes).
+    pub code_hash: String,
+    /// Path of the wasm file inside the archive.
+    pub file: String,
 }

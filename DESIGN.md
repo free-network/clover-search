@@ -74,7 +74,11 @@ Workspace crates (Rust; River and Freebird provide Rust types):
 ## 3. Crawler
 
 **Store.** SQLite (`rusqlite`), with schema changes as migrations
-(`rusqlite_migration`).
+(`rusqlite_migration`). Next to it is a content-addressed blob store,
+`data/blobs/<first 2 hex>/<blake3 hex>.zst`, holding zstd-compressed raw
+bytes. Each contract points at its latest state blob and its code blob. A
+wasm shared by many contracts is stored once. A state blob is deleted when it
+is replaced and no other contract references it.
 
 * `contracts(id, code_hash, kind, state_hash, fetched_at, next_fetch, depth, found_via, status)`
 * `docs(doc_id, contract_id, item_key, kind, hash)` — doc ids and change detection; the text itself lives in tantivy (§5)
@@ -115,6 +119,12 @@ Workspace crates (Rust; River and Freebird provide Rust types):
 | **atlas index** | Nothing (Atlas's own summaries are not ours to republish) | Every entry's contract id |
 | **app-owned** (code hash in the app map, see below) | One doc per contract: the state decoded as JSON or CBOR with its human-readable strings indexed (keys used as field hints for the title), or else UTF-8 text runs of 4+ words. Title = app name + first strong string; link = the app's site | Link patterns found in the state |
 | **unknown** | Nothing | Byte scan for the same link patterns as websites |
+
+**Id literals.** Contract wasm code is scanned for link patterns and
+literals on its first fetch. Besides base58, 64-char hex strings that decode
+to 32 bytes, and 32-byte binary values inside decoded JSON or CBOR byte
+arrays, become candidates too. These are noisy: many are signatures or keys
+rather than contract ids.
 
 **Candidates.** Bare base58 matches go into the frontier at low priority with
 `status = candidate`. One GET either confirms the contract exists or drops the
