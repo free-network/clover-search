@@ -18,6 +18,17 @@ pub const MAX_DECODED: u64 = 64 << 20;
 
 pub const MANIFEST_SHARD: &str = "manifest";
 
+/// Version of the shard format and of the ranking it encodes. Readers reject any other
+/// version. 1 (implied by a manifest without `format_version`): postings carried BM25
+/// scores quantized against `score_max`. 2: postings carry weighted term frequencies
+/// and a doc-local proxy, and BM25 is computed at query time (DESIGN §4).
+pub const FORMAT_VERSION: u32 = 2;
+
+/// Format version of a manifest that predates the `format_version` field.
+fn format_version_1() -> u32 {
+    1
+}
+
 pub fn term_shard_name(i: u32) -> String {
     format!("t/{i}")
 }
@@ -47,17 +58,19 @@ pub fn factor_shard_of(doc_id: u32, n: u32) -> u32 {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Manifest {
+    /// [`FORMAT_VERSION`] of the build. Readers check it before anything else.
+    #[serde(default = "format_version_1")]
+    pub format_version: u32,
     /// The build that wrote this manifest.
     pub generation: u64,
     pub tokenizer_version: u32,
     pub n_term_shards: u32,
     pub n_doc_shards: u32,
     pub n_factor_shards: u32,
-    /// Corpus stats (N, avgdl) the BM25 scores were computed with.
+    /// Corpus stats for query-time BM25: the number of indexed docs and their mean
+    /// weighted length ([`Factors::dl`]).
     pub n_docs: u64,
     pub avgdl: f32,
-    /// Top of the posting-score quantization range; see [`quantize_score`].
-    pub score_max: f32,
     /// Query-time ranking weights; see [`crate::rerank`].
     pub weights: Weights,
     /// Unix milliseconds.
@@ -147,27 +160,47 @@ impl Default for Weights {
 pub struct TermShard {
     /// Generation in which this shard's content last changed.
     pub generation: u64,
-    pub terms: BTreeMap<String, Postings>,
+    pub terms: BTreeMap<String, TermEntry>,
 }
 
-/// `(doc_id, quantized score)` sorted by score descending, then doc id ascending,
-/// at most [`MAX_POSTINGS`]. On the wire doc ids are deltas from the previous
-/// entry (signed, since ids restart at each score step) and scores a byte
-/// string of big-endian `u16`s; CBOR's integer encoding makes the small deltas
-/// varint-sized.
+/// One term's entry. Everything in it depends only on the docs containing the term,
+/// not on corpus-wide statistics, so it changes only when one of those docs does.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TermEntry {
+    /// Number of indexed docs containing the term (counted before truncation to
+    /// [`MAX_POSTINGS`]).
+    pub df: u32,
+    pub postings: Postings,
+}
+
+/// One doc containing a term.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Posting {
+    pub doc: u32,
+    /// Weighted term frequency: the sum over fields of the term's frequency times the
+    /// field's weight, saturating at `u16::MAX`.
+    pub tf: u16,
+    /// [`proxy`] of `tf` and the doc's length, quantized with [`quantize_proxy`].
+    pub proxy: u16,
+}
+
+/// Postings sorted by proxy descending, then doc id ascending, at most
+/// [`MAX_POSTINGS`]. On the wire doc ids are deltas from the previous entry (signed,
+/// since ids restart at each proxy step), and `tf`s and proxies are byte strings of
+/// big-endian `u16`s; CBOR's integer encoding makes the small deltas varint-sized.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "PostingsWire", into = "PostingsWire")]
-pub struct Postings(Vec<(u32, u16)>);
+pub struct Postings(Vec<Posting>);
 
 impl Postings {
     /// Sorts into posting order and keeps the best [`MAX_POSTINGS`].
-    pub fn new(mut postings: Vec<(u32, u16)>) -> Self {
-        postings.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    pub fn new(mut postings: Vec<Posting>) -> Self {
+        postings.sort_unstable_by(|a, b| b.proxy.cmp(&a.proxy).then(a.doc.cmp(&b.doc)));
         postings.truncate(MAX_POSTINGS);
         Self(postings)
     }
 
-    pub fn as_slice(&self) -> &[(u32, u16)] {
+    pub fn as_slice(&self) -> &[Posting] {
         &self.0
     }
 }
@@ -176,7 +209,9 @@ impl Postings {
 struct PostingsWire {
     doc_deltas: Vec<i64>,
     #[serde(with = "serde_bytes")]
-    scores: Vec<u8>,
+    tfs: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    proxies: Vec<u8>,
 }
 
 impl From<Postings> for PostingsWire {
@@ -184,15 +219,16 @@ impl From<Postings> for PostingsWire {
         let mut prev = 0i64;
         let doc_deltas =
             p.0.iter()
-                .map(|&(doc, _)| {
-                    let delta = i64::from(doc) - prev;
-                    prev = i64::from(doc);
+                .map(|q| {
+                    let delta = i64::from(q.doc) - prev;
+                    prev = i64::from(q.doc);
                     delta
                 })
                 .collect();
         Self {
             doc_deltas,
-            scores: p.0.into_iter().flat_map(|(_, s)| s.to_be_bytes()).collect(),
+            tfs: p.0.iter().flat_map(|q| q.tf.to_be_bytes()).collect(),
+            proxies: p.0.iter().flat_map(|q| q.proxy.to_be_bytes()).collect(),
         }
     }
 }
@@ -201,21 +237,24 @@ impl TryFrom<PostingsWire> for Postings {
     type Error = &'static str;
 
     fn try_from(w: PostingsWire) -> Result<Self, Self::Error> {
-        if w.scores.len() != 2 * w.doc_deltas.len() {
-            return Err("postings: scores must hold one u16 per doc delta");
+        let n = w.doc_deltas.len();
+        if w.tfs.len() != 2 * n || w.proxies.len() != 2 * n {
+            return Err("postings: tfs and proxies must hold one u16 per doc delta");
         }
+        let u16s = |b: &[u8]| -> Vec<u16> {
+            b.chunks_exact(2)
+                .map(|b| u16::from_be_bytes([b[0], b[1]]))
+                .collect()
+        };
         let mut prev = 0i64;
         w.doc_deltas
             .into_iter()
-            .zip(
-                w.scores
-                    .chunks_exact(2)
-                    .map(|b| u16::from_be_bytes([b[0], b[1]])),
-            )
-            .map(|(delta, score)| {
+            .zip(u16s(&w.tfs))
+            .zip(u16s(&w.proxies))
+            .map(|((delta, tf), proxy)| {
                 prev = prev.checked_add(delta).ok_or("postings: delta overflow")?;
                 let doc = u32::try_from(prev).map_err(|_| "postings: doc id out of range")?;
-                Ok((doc, score))
+                Ok(Posting { doc, tf, proxy })
             })
             .collect::<Result<_, _>>()
             .map(Self)
@@ -261,6 +300,9 @@ pub struct Factors {
     pub kind: DocKind,
     /// Unix milliseconds.
     pub ts: Option<u64>,
+    /// Weighted doc length: the sum over fields of the field's token count times its
+    /// weight, the length BM25 normalizes `tf` by.
+    pub dl: u32,
 }
 
 /// Map a normalized PageRank in `[0, 1]` linearly to a byte (out-of-range clamps).
@@ -283,22 +325,41 @@ pub enum DocKind {
     App,
 }
 
-/// Largest quantized score.
-const Q_MAX: f32 = u16::MAX as f32;
+/// BM25 parameters. Fixed, because the postings' proxy is computed with them.
+pub const BM25_K1: f32 = 1.2;
+pub const BM25_B: f32 = 0.75;
 
-/// Map a non-negative posting score to a `u16` on a log scale shared by all terms:
-/// `q = round(65535 · ln(1+s) / ln(1+score_max))`. Every step is the same relative
-/// change (~0.007% for `score_max` = 100), and because the scale is global, scores
-/// of different terms stay comparable when summed. (Linear per-term-max scaling
-/// was rejected: it erases the IDF difference between a rare and a common term.)
-pub fn quantize_score(s: f32, score_max: f32) -> u16 {
-    let q = Q_MAX * s.max(0.0).ln_1p() / score_max.ln_1p();
-    q.round().clamp(0.0, Q_MAX) as u16
+/// Fixed reference doc length for [`proxy`], in place of the corpus `avgdl` (which
+/// changes with every build). Only the order of postings and the candidate selection
+/// use it; final scores use the manifest's `avgdl`.
+pub const PROXY_REF_DL: f32 = 128.0;
+
+/// BM25 inverse document frequency (the Lucene/tantivy form, never negative).
+pub fn idf(n_docs: u64, df: u32) -> f32 {
+    let (n, df) = (n_docs as f32, df as f32);
+    (1.0 + (n - df + 0.5) / (df + 0.5)).ln()
 }
 
-/// Inverse of [`quantize_score`].
-pub fn dequantize_score(q: u16, score_max: f32) -> f32 {
-    (f32::from(q) / Q_MAX * score_max.ln_1p()).exp_m1()
+/// BM25's term-frequency part, `(k1+1)·tf / (tf + k1·(1 − b + b·dl/avgdl))`.
+pub fn bm25_tf(tf: f32, dl: f32, avgdl: f32) -> f32 {
+    let norm = 1.0 - BM25_B + BM25_B * dl / avgdl.max(f32::MIN_POSITIVE);
+    (BM25_K1 + 1.0) * tf / (tf + BM25_K1 * norm)
+}
+
+/// Doc-local stand-in for [`bm25_tf`] that does not depend on corpus statistics:
+/// BM25 saturation with [`PROXY_REF_DL`] as the average length, scaled to `[0, 1)`.
+pub fn proxy(tf: u16, dl: u32) -> f32 {
+    bm25_tf(f32::from(tf), dl as f32, PROXY_REF_DL) / (BM25_K1 + 1.0)
+}
+
+/// Map a proxy in `[0, 1]` linearly to a `u16` (out-of-range clamps).
+pub fn quantize_proxy(p: f32) -> u16 {
+    (p.clamp(0.0, 1.0) * f32::from(u16::MAX)).round() as u16
+}
+
+/// Inverse of [`quantize_proxy`].
+pub fn dequantize_proxy(q: u16) -> f32 {
+    f32::from(q) / f32::from(u16::MAX)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -340,6 +401,32 @@ pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, DecodeError> {
     Ok(ciborium::from_reader(cbor.as_slice())?)
 }
 
+/// A manifest that can't be used: see [`decode_manifest`].
+#[derive(Debug, thiserror::Error)]
+pub enum ManifestError {
+    #[error("the index has format v{index}, this reader supports v{FORMAT_VERSION}")]
+    Format { index: u32 },
+    #[error(transparent)]
+    Decode(#[from] DecodeError),
+}
+
+/// Decode a manifest, rejecting any format other than [`FORMAT_VERSION`] before the
+/// rest of it is interpreted (another version may not even decode as a [`Manifest`]).
+pub fn decode_manifest(bytes: &[u8]) -> Result<Manifest, ManifestError> {
+    #[derive(Deserialize)]
+    struct Probe {
+        #[serde(default = "format_version_1")]
+        format_version: u32,
+    }
+    let probe: Probe = decode(bytes)?;
+    if probe.format_version != FORMAT_VERSION {
+        return Err(ManifestError::Format {
+            index: probe.format_version,
+        });
+    }
+    Ok(decode(bytes)?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -348,6 +435,7 @@ mod tests {
     #[test]
     fn manifest_roundtrip() {
         let m = Manifest {
+            format_version: FORMAT_VERSION,
             generation: 7,
             tokenizer_version: crate::TOKENIZER_VERSION,
             n_term_shards: 64,
@@ -355,7 +443,6 @@ mod tests {
             n_factor_shards: 4,
             n_docs: 12345,
             avgdl: 321.5,
-            score_max: 42.0,
             weights: Weights::default(),
             built_at: 1_790_000_000_000,
             shard_generations: ShardGenerations {
@@ -365,6 +452,7 @@ mod tests {
             },
         };
         assert_eq!(decode::<Manifest>(&encode(&m)).unwrap(), m);
+        assert_eq!(decode_manifest(&encode(&m)).unwrap(), m);
         m.check().unwrap();
         assert!(m.term_current(2, 3) && !m.term_current(2, 7) && !m.term_current(64, 0));
         assert!(m.factor_current(1, 3) && m.doc_current(15, 2) && !m.doc_current(16, 2));
@@ -384,33 +472,77 @@ mod tests {
         assert!(bad.check().is_err());
     }
 
+    /// Other format versions, including a v1 manifest without the field, are rejected
+    /// by version before anything else is read.
+    #[cfg(feature = "build")]
+    #[test]
+    fn manifest_format_versions() {
+        #[derive(Serialize)]
+        struct V1 {
+            generation: u64,
+            score_max: f32,
+        }
+        let v1 = encode(&V1 {
+            generation: 3,
+            score_max: 9.0,
+        });
+        let err = decode_manifest(&v1).unwrap_err();
+        assert!(matches!(err, ManifestError::Format { index: 1 }), "{err}");
+        assert_eq!(
+            err.to_string(),
+            format!("the index has format v1, this reader supports v{FORMAT_VERSION}")
+        );
+
+        #[derive(Serialize)]
+        struct Future {
+            format_version: u32,
+            something_else: String,
+        }
+        let v99 = encode(&Future {
+            format_version: 99,
+            something_else: "x".into(),
+        });
+        assert!(matches!(
+            decode_manifest(&v99),
+            Err(ManifestError::Format { index: 99 })
+        ));
+        assert!(matches!(
+            decode_manifest(b"garbage"),
+            Err(ManifestError::Decode(_))
+        ));
+    }
+
+    fn posting(doc: u32, tf: u16, proxy: u16) -> Posting {
+        Posting { doc, tf, proxy }
+    }
+
     #[cfg(feature = "build")]
     #[test]
     fn term_shard_roundtrip() {
         let postings = Postings::new(vec![
-            (5, 10),
-            (900, 60_000),
-            (3, 60_000),
-            (4_000_000_000, 10),
-            (0, 1),
-            (7, 300),
+            posting(5, 1, 10),
+            posting(900, 3, 60_000),
+            posting(3, 2, 60_000),
+            posting(4_000_000_000, 1, 10),
+            posting(0, u16::MAX, 1),
+            posting(7, 4, 300),
         ]);
         assert_eq!(
             postings.as_slice(),
             [
-                (3, 60_000),
-                (900, 60_000),
-                (7, 300),
-                (5, 10),
-                (4_000_000_000, 10),
-                (0, 1)
+                posting(3, 2, 60_000),
+                posting(900, 3, 60_000),
+                posting(7, 4, 300),
+                posting(5, 1, 10),
+                posting(4_000_000_000, 1, 10),
+                posting(0, u16::MAX, 1)
             ]
         );
         let shard = TermShard {
             generation: 7,
             terms: BTreeMap::from([
-                ("freenet".into(), postings),
-                ("empty".into(), Postings::default()),
+                ("freenet".into(), TermEntry { df: 1234, postings }),
+                ("empty".into(), TermEntry::default()),
             ]),
         };
         assert_eq!(decode::<TermShard>(&encode(&shard)).unwrap(), shard);
@@ -418,9 +550,13 @@ mod tests {
 
     #[test]
     fn postings_truncate_to_k() {
-        let p = Postings::new((0..1500).map(|d| (d, (d % 1200) as u16)).collect());
+        let p = Postings::new(
+            (0..1500)
+                .map(|d| posting(d, 1, (d % 1200) as u16))
+                .collect(),
+        );
         assert_eq!(p.as_slice().len(), MAX_POSTINGS);
-        assert_eq!(p.as_slice()[0], (1199, 1199));
+        assert_eq!(p.as_slice()[0], posting(1199, 1, 1199));
     }
 
     #[cfg(feature = "build")]
@@ -473,6 +609,7 @@ mod tests {
                         pagerank: quantize_pagerank(1.0),
                         kind: DocKind::Page,
                         ts: None,
+                        dl: 0,
                     },
                 ),
                 (
@@ -481,6 +618,7 @@ mod tests {
                         pagerank: 0,
                         kind: DocKind::Peep,
                         ts: Some(1_790_000_000_000),
+                        dl: u32::MAX,
                     },
                 ),
             ]),
@@ -506,52 +644,66 @@ mod tests {
     }
 
     #[test]
-    fn quantization() {
-        let max = 50.0;
-        assert_eq!(quantize_score(0.0, max), 0);
-        assert_eq!(quantize_score(max, max), u16::MAX);
-        assert_eq!(quantize_score(max * 2.0, max), u16::MAX);
-        assert_eq!(quantize_score(-1.0, max), 0);
-        for s in [0.01f32, 0.3, 1.0, 7.5, 49.0] {
-            let back = dequantize_score(quantize_score(s, max), max);
-            // Half a step: ln(1+max)/65535/2 in ln(1+s), i.e. ~3e-5 relative to 1+s.
-            assert!((back - s).abs() / (1.0 + s) < 5e-5, "{s} -> {back}");
-        }
+    fn bm25_parts() {
+        // Rarer terms weigh more; idf is never negative.
+        assert!(idf(1000, 1) > idf(1000, 10));
+        assert!(idf(1000, 10) > idf(1000, 900));
+        assert!(idf(10, 10) > 0.0);
+        // More occurrences score higher, with saturation; longer docs score lower.
+        assert!(bm25_tf(2.0, 100.0, 100.0) > bm25_tf(1.0, 100.0, 100.0));
+        assert!(bm25_tf(1000.0, 100.0, 100.0) < BM25_K1 + 1.0);
+        assert!(bm25_tf(1.0, 50.0, 100.0) > bm25_tf(1.0, 200.0, 100.0));
+        // At the reference length the proxy is BM25's tf part, scaled to [0, 1).
+        let p = proxy(3, PROXY_REF_DL as u32);
+        assert!((p * (BM25_K1 + 1.0) - bm25_tf(3.0, PROXY_REF_DL, PROXY_REF_DL)).abs() < 1e-6);
+        assert!(proxy(1, 10) > proxy(1, 1000));
+        assert!(proxy(u16::MAX, 0) < 1.0);
     }
 
-    /// Close scores stay apart (with one byte, 0.256 and 0.264 both became 13 at
-    /// `score_max` = 100), so near-ties are not broken by doc id alone.
     #[test]
-    fn close_scores_do_not_tie() {
-        for max in [1.0f32, 10.0, 100.0] {
-            let (a, b) = (quantize_score(0.256, max), quantize_score(0.264, max));
-            assert!(a < b, "max {max}: {a} vs {b}");
-            assert!(dequantize_score(a, max) < dequantize_score(b, max));
+    fn proxy_quantization() {
+        assert_eq!(quantize_proxy(0.0), 0);
+        assert_eq!(quantize_proxy(1.0), u16::MAX);
+        assert_eq!(quantize_proxy(-1.0), 0);
+        assert_eq!(quantize_proxy(2.0), u16::MAX);
+        for p in [0.001f32, 0.3, 0.5, 0.999] {
+            assert!((dequantize_proxy(quantize_proxy(p)) - p).abs() <= 0.5 / 65535.0 + 1e-7);
         }
-        assert!(quantize_score(10.0, 100.0) < quantize_score(10.01, 100.0));
+        // Close proxies stay apart.
+        assert!(quantize_proxy(proxy(1, 300)) > quantize_proxy(proxy(1, 301)));
     }
 
     #[cfg(feature = "build")]
     #[test]
-    fn postings_wire_rejects_odd_scores() {
+    fn postings_wire_rejects_bad_lengths() {
         #[derive(Serialize)]
         struct Wire {
             doc_deltas: Vec<i64>,
             #[serde(with = "serde_bytes")]
-            scores: Vec<u8>,
+            tfs: Vec<u8>,
+            #[serde(with = "serde_bytes")]
+            proxies: Vec<u8>,
         }
         let bad = Wire {
             doc_deltas: vec![1, 2],
-            scores: vec![0, 1, 2],
+            tfs: vec![0, 1, 0, 1],
+            proxies: vec![0, 1, 2],
+        };
+        assert!(decode::<Postings>(&encode(&bad)).is_err());
+        let bad = Wire {
+            doc_deltas: vec![1],
+            tfs: vec![],
+            proxies: vec![0, 1],
         };
         assert!(decode::<Postings>(&encode(&bad)).is_err());
         let good = Wire {
             doc_deltas: vec![4, -1],
-            scores: vec![1, 0, 0, 2],
+            tfs: vec![0, 3, 1, 0],
+            proxies: vec![1, 0, 0, 2],
         };
         assert_eq!(
             decode::<Postings>(&encode(&good)).unwrap().as_slice(),
-            [(4, 256), (3, 2)]
+            [posting(4, 3, 256), posting(3, 256, 2)]
         );
     }
 

@@ -7,8 +7,8 @@ use std::path::Path;
 use anyhow::{Context, Result, ensure};
 use clover_index::{
     DocMeta, DocShard, FactorShard, MANIFEST_SHARD, Manifest, N_CANDIDATES, TOKENIZER_VERSION,
-    TermShard, candidates, decode, doc_shard_name, doc_shard_of, doc_shards, factor_shard_name,
-    factor_shards, rerank, term_shard_name, term_shards, tokenize_query,
+    TermShard, candidates, decode, decode_manifest, doc_shard_name, doc_shard_of, doc_shards,
+    factor_shard_name, factor_shards, rerank, term_shard_name, term_shards, tokenize_query,
 };
 use serde::de::DeserializeOwned;
 
@@ -55,10 +55,12 @@ pub fn query_built(dir: &Path, query: &str, k: usize, now_ms: u64) -> Result<Bui
         decode(bytes).with_context(|| format!("decoding shard {name}"))
     }
 
-    let manifest: Manifest = parse(
+    let manifest: Manifest = decode_manifest(&required(
+        dir,
         MANIFEST_SHARD,
-        &required(dir, MANIFEST_SHARD, load_opt(MANIFEST_SHARD.into())?)?,
-    )?;
+        load_opt(MANIFEST_SHARD.into())?,
+    )?)
+    .with_context(|| format!("reading {}", dir.join(MANIFEST_SHARD).display()))?;
     ensure!(
         manifest.tokenizer_version == TOKENIZER_VERSION,
         "index built with tokenizer v{}, this binary has v{TOKENIZER_VERSION}",

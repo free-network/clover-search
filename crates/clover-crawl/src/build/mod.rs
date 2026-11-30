@@ -2,11 +2,14 @@
 //! shard payloads of DESIGN §5 — `manifest`, `t/<i>`, `f/<k>`, `d/<j>` — plus a JSON
 //! build report.
 //!
-//! * Term shards are read straight from tantivy's term dictionaries and postings, every
-//!   posting scored with tantivy's own BM25 weight. A term's score for a doc is the sum
-//!   over the text fields that use the clover tokenizer (what tantivy's multi-field query
-//!   does), quantized on the global log scale of `clover_index::quantize_score`.
-//! * PageRank over `edges` goes into the factor shards.
+//! * Term shards are read straight from tantivy's term dictionaries and postings. A
+//!   term's posting for a doc holds its weighted term frequency (the raw frequency in
+//!   each clover-tokenized field times the field's [`FIELD_WEIGHTS`] entry, summed) and
+//!   the doc-local `clover_index::proxy` that orders the postings. Nothing in a term
+//!   shard depends on corpus-wide statistics: BM25 is computed at query time.
+//! * PageRank and the weighted doc length (the sum of all its weighted term
+//!   frequencies, i.e. its token counts times the field weights) go into the factor
+//!   shards; `n_docs` and `avgdl` over the indexed docs into the manifest.
 //! * Every shard carries the generation in which its content last changed, and the
 //!   manifest lists them all: a shard whose content (everything but the generation
 //!   field) hashes the same as in the previous build keeps that build's generation, so
@@ -20,23 +23,21 @@ pub mod state;
 
 mod local_query;
 
-use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use clover_index::{
-    DocKind, DocMeta, DocShard, FactorShard, Factors, MANIFEST_SHARD, Manifest, Postings,
-    ShardGenerations, TOKENIZER_VERSION, TermShard, Weights, doc_shard_name, doc_shard_of, encode,
-    factor_shard_name, factor_shard_of, quantize_pagerank, quantize_score, term_shard_name,
-    term_shard_of,
+    DocKind, DocMeta, DocShard, FORMAT_VERSION, FactorShard, Factors, MANIFEST_SHARD, Manifest,
+    Posting, Postings, ShardGenerations, TOKENIZER_VERSION, TermEntry, TermShard, Weights,
+    doc_shard_name, doc_shard_of, encode, factor_shard_name, factor_shard_of, proxy,
+    quantize_pagerank, quantize_proxy, term_shard_name, term_shard_of,
 };
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use tantivy::postings::Postings as _;
-use tantivy::query::Bm25Weight;
 use tantivy::schema::{Field, FieldType, IndexRecordOption, Schema, Value};
-use tantivy::{DocAddress, DocSet, Index, Searcher, TERMINATED, TantivyDocument, Term};
+use tantivy::{DocAddress, DocSet, Index, Searcher, TERMINATED, TantivyDocument};
 
 pub use local_query::{BuiltHit, BuiltResults, query_built};
 pub use state::{BuildState, Counts, ShardContent};
@@ -44,6 +45,12 @@ pub use state::{BuildState, Counts, ShardContent};
 /// Name of the tokenizer `text_index` registers for full-text fields; fields indexed
 /// with it are the ones turned into term shards.
 const CLOVER_TOKENIZER: &str = "clover";
+
+/// Weight of each clover-tokenized field: a term occurrence there counts this many
+/// times towards the doc's term frequency and length. Fixed constants, so a posting
+/// depends only on its own doc. A clover-tokenized field missing here fails the build.
+pub const FIELD_WEIGHTS: [(&str, u32); 4] =
+    [("title", 2), ("text", 1), ("aliases", 2), ("source", 1)];
 
 /// Snippets are the start of the doc text, whitespace collapsed, at most this many chars.
 pub const SNIPPET_CHARS: usize = 200;
@@ -69,7 +76,6 @@ pub struct Report {
     pub n_docs: u64,
     pub n_terms: u64,
     pub avgdl: f32,
-    pub score_max: f32,
     pub excluded: Excluded,
     pub term_shards: KindReport,
     pub factor_shards: KindReport,
@@ -242,18 +248,33 @@ fn field(schema: &Schema, name: &str) -> Result<Field> {
         .with_context(|| format!("tantivy index has no field {name:?}"))
 }
 
-/// Text fields indexed with the clover tokenizer.
-fn text_fields(schema: &Schema) -> Vec<Field> {
-    schema
-        .fields()
-        .filter(|(_, entry)| match entry.field_type() {
-            FieldType::Str(opts) => opts
-                .get_indexing_options()
-                .is_some_and(|i| i.tokenizer() == CLOVER_TOKENIZER),
-            _ => false,
-        })
-        .map(|(f, _)| f)
-        .collect()
+/// Text fields indexed with the clover tokenizer, with their [`FIELD_WEIGHTS`]. Each must
+/// have a weight and index term frequencies.
+fn text_fields(schema: &Schema) -> Result<Vec<(Field, u32)>> {
+    let mut out = Vec::new();
+    for (f, entry) in schema.fields() {
+        let FieldType::Str(opts) = entry.field_type() else {
+            continue;
+        };
+        let Some(indexing) = opts.get_indexing_options() else {
+            continue;
+        };
+        if indexing.tokenizer() != CLOVER_TOKENIZER {
+            continue;
+        }
+        let name = entry.name();
+        let weight = FIELD_WEIGHTS
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|&(_, w)| w)
+            .with_context(|| format!("text field {name:?} has no weight in FIELD_WEIGHTS"))?;
+        ensure!(
+            indexing.index_option().has_freq(),
+            "text field {name:?} is indexed without term frequencies"
+        );
+        out.push((f, weight));
+    }
+    Ok(out)
 }
 
 fn parse_kind(s: &str) -> Result<DocKind> {
@@ -290,8 +311,8 @@ pub fn snippet(text: &str) -> String {
 
 struct Corpus {
     docs: BTreeMap<u32, (DocMeta, Factors)>,
-    /// term → doc → summed BM25.
-    scores: HashMap<String, HashMap<u32, f32>>,
+    /// term → doc → weighted term frequency.
+    tfs: HashMap<String, HashMap<u32, u32>>,
     avgdl: f32,
     excluded: Excluded,
 }
@@ -305,7 +326,7 @@ fn read_corpus(searcher: &Searcher, schema: &Schema, store: &StoreData) -> Resul
     let f_kind = field(schema, "kind")?;
     let f_ts = field(schema, "ts")?;
     let f_author = field(schema, "author")?;
-    let fields = text_fields(schema);
+    let fields = text_fields(schema)?;
     ensure!(
         !fields.is_empty(),
         "tantivy index has no field using the {CLOVER_TOKENIZER:?} tokenizer"
@@ -373,6 +394,7 @@ fn read_corpus(searcher: &Searcher, schema: &Schema, store: &StoreData) -> Resul
                 pagerank: quantize_pagerank(pagerank.get(&contract).copied().unwrap_or(0.0)),
                 kind,
                 ts,
+                dl: 0, // set from the postings below
             };
             ensure!(
                 docs.insert(id, (meta, factors)).is_none(),
@@ -383,53 +405,52 @@ fn read_corpus(searcher: &Searcher, schema: &Schema, store: &StoreData) -> Resul
         seg_ids.push(ids);
     }
 
-    // Pass 2: every posting of every clover-tokenized field, scored with tantivy's BM25.
-    let mut scores: HashMap<String, HashMap<u32, f32>> = HashMap::new();
-    let mut weights: HashMap<(Field, String), Bm25Weight> = HashMap::new();
-    let mut tokens = 0u64;
-    for &field in &fields {
-        tokens += tantivy::query::Bm25StatisticsProvider::total_num_tokens(searcher, field)?;
+    // Pass 2: every posting of every clover-tokenized field: raw term frequencies times
+    // the field weight, summed per term and doc. Every token is one occurrence of some
+    // term, so the same sums per doc are its weighted length. Deleted docs (replaced
+    // copies not merged away yet) have no id and are skipped.
+    let mut tfs: HashMap<String, HashMap<u32, u32>> = HashMap::new();
+    let mut dls: HashMap<u32, u64> = HashMap::new();
+    for &(field, weight) in &fields {
         for (seg, ids) in searcher.segment_readers().iter().zip(&seg_ids) {
             let inverted = seg.inverted_index(field)?;
-            let norms = seg.get_fieldnorms_reader(field)?;
             let mut terms = inverted.terms().stream()?;
             while terms.advance() {
-                let term = std::str::from_utf8(terms.key())
-                    .context("non-UTF-8 term in a text field")?
-                    .to_owned();
+                let term =
+                    std::str::from_utf8(terms.key()).context("non-UTF-8 term in a text field")?;
                 let mut postings = inverted
                     .read_postings_from_terminfo(terms.value(), IndexRecordOption::WithFreqs)?;
-                let w = match weights.entry((field, term.clone())) {
-                    Entry::Occupied(e) => e.into_mut(),
-                    Entry::Vacant(e) => e.insert(Bm25Weight::for_terms(
-                        searcher,
-                        &[Term::from_field_text(field, &term)],
-                    )?),
-                };
                 let mut local = postings.doc();
                 while local != TERMINATED {
                     if let Some(id) = ids[local as usize] {
-                        let s = w.score(norms.fieldnorm_id(local), postings.term_freq());
-                        *scores
-                            .entry(term.clone())
-                            .or_default()
-                            .entry(id)
-                            .or_default() += s;
+                        let tf = postings.term_freq() * weight;
+                        let per_doc = match tfs.get_mut(term) {
+                            Some(m) => m,
+                            None => tfs.entry(term.to_owned()).or_default(),
+                        };
+                        let e = per_doc.entry(id).or_default();
+                        *e = e.saturating_add(tf);
+                        *dls.entry(id).or_default() += u64::from(tf);
                     }
                     local = postings.advance();
                 }
             }
         }
     }
-    let total_docs = searcher.num_docs();
-    let avgdl = if total_docs == 0 {
+    let mut total_dl = 0u64;
+    for (&id, (_, f)) in docs.iter_mut() {
+        let dl = dls.get(&id).copied().unwrap_or(0);
+        f.dl = u32::try_from(dl).with_context(|| format!("doc {id}: length {dl} overflows u32"))?;
+        total_dl += dl;
+    }
+    let avgdl = if docs.is_empty() {
         0.0
     } else {
-        tokens as f32 / total_docs as f32
+        (total_dl as f64 / docs.len() as f64) as f32
     };
     Ok(Corpus {
         docs,
-        scores,
+        tfs,
         avgdl,
         excluded,
     })
@@ -536,21 +557,30 @@ pub fn build(state: &BuildState, opts: &Options) -> Result<Report> {
     let prev = last.map(|l| l.counts).unwrap_or_default();
     let prev_contents = state.shard_contents()?;
 
-    let score_max = corpus
-        .scores
-        .values()
-        .flat_map(HashMap::values)
-        .copied()
-        .fold(0.0f32, f32::max);
-    let terms: BTreeMap<String, Postings> = corpus
-        .scores
+    let terms: BTreeMap<String, TermEntry> = corpus
+        .tfs
         .into_iter()
         .map(|(term, docs)| {
+            let df = u32::try_from(docs.len()).expect("doc ids are u32, so df fits");
             let p = docs
                 .into_iter()
-                .map(|(d, s)| (d, quantize_score(s, score_max.max(f32::MIN_POSITIVE))))
+                .map(|(doc, tf)| {
+                    let tf = u16::try_from(tf).unwrap_or(u16::MAX);
+                    let dl = corpus.docs[&doc].1.dl;
+                    Posting {
+                        doc,
+                        tf,
+                        proxy: quantize_proxy(proxy(tf, dl)),
+                    }
+                })
                 .collect();
-            (term, Postings::new(p))
+            (
+                term,
+                TermEntry {
+                    df,
+                    postings: Postings::new(p),
+                },
+            )
         })
         .collect();
 
@@ -596,6 +626,7 @@ pub fn build(state: &BuildState, opts: &Options) -> Result<Report> {
     })?;
 
     let manifest = Manifest {
+        format_version: FORMAT_VERSION,
         generation,
         tokenizer_version: TOKENIZER_VERSION,
         n_term_shards: n_term,
@@ -603,7 +634,6 @@ pub fn build(state: &BuildState, opts: &Options) -> Result<Report> {
         n_factor_shards: n_factor,
         n_docs: corpus.docs.len() as u64,
         avgdl: corpus.avgdl,
-        score_max,
         weights: Weights::default(),
         built_at: opts.now_ms,
         shard_generations: ShardGenerations {
@@ -624,7 +654,6 @@ pub fn build(state: &BuildState, opts: &Options) -> Result<Report> {
         n_docs: manifest.n_docs,
         n_terms: terms.len() as u64,
         avgdl: manifest.avgdl,
-        score_max,
         excluded: corpus.excluded,
         term_shards: kind_report(&term_shards, generation),
         factor_shards: kind_report(&factor_shards, generation),

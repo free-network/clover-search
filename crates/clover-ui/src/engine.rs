@@ -1,7 +1,8 @@
 //! The query path of DESIGN §6, over any shard transport.
 //!
-//! manifest → term shards → top [`N_CANDIDATES`] by BM25 → factor shards →
-//! rerank → doc shards for the top [`RESULTS`]. Every shard is verified
+//! manifest → term shards → top [`N_CANDIDATES`] by the postings' proxy →
+//! factor shards (doc lengths, PageRank, freshness) → exact BM25 and rerank →
+//! doc shards for the top [`RESULTS`]. Every shard is verified
 //! against the publisher key before it is decoded, and kept for the session.
 //!
 //! Two kinds of trouble, handled differently:
@@ -20,9 +21,10 @@ use std::collections::HashMap;
 use std::future::Future;
 
 use clover_index::{
-    DocMeta, DocShard, FactorShard, MANIFEST_SHARD, Manifest, N_CANDIDATES, TOKENIZER_VERSION,
-    TermShard, candidates, decode, doc_shard_name, doc_shard_of, doc_shards, factor_shard_name,
-    factor_shards, rerank, term_shard_name, term_shards, tokenize_query,
+    DocMeta, DocShard, FORMAT_VERSION, FactorShard, MANIFEST_SHARD, Manifest, ManifestError,
+    N_CANDIDATES, TOKENIZER_VERSION, TermShard, candidates, decode, decode_manifest,
+    doc_shard_name, doc_shard_of, doc_shards, factor_shard_name, factor_shards, rerank,
+    term_shard_name, term_shards, tokenize_query,
 };
 use ed25519_dalek::VerifyingKey;
 use freenet_stdlib::prelude::ContractInstanceId;
@@ -58,6 +60,8 @@ pub enum SearchError {
     Invalid { shard: String, reason: String },
     /// The index was tokenized differently from this UI.
     Tokenizer { index: u32, ui: u32 },
+    /// The index has a shard format this UI can't read.
+    Format { index: u32, ui: u32 },
 }
 
 impl std::fmt::Display for SearchError {
@@ -68,6 +72,10 @@ impl std::fmt::Display for SearchError {
             Self::Tokenizer { index, ui } => write!(
                 f,
                 "The index uses tokenizer v{index}, this UI v{ui}; a matching UI has to be published"
+            ),
+            Self::Format { index, ui } => write!(
+                f,
+                "The index has format v{index}, this UI reads v{ui}; a matching UI has to be published"
             ),
         }
     }
@@ -132,8 +140,7 @@ impl<F: Fetch> Engine<F> {
             Some(m) => m,
             None => {
                 progress(Stage::Manifest);
-                let m: Manifest = self.load(MANIFEST_SHARD.to_owned()).await?;
-                check_manifest(&m)?;
+                let m = self.load_manifest().await?;
                 self.cache.borrow_mut().manifest = Some(m.clone());
                 m
             }
@@ -194,15 +201,34 @@ impl<F: Fetch> Engine<F> {
     }
 
     async fn load<T: DeserializeOwned>(&self, name: String) -> Result<T, SearchError> {
-        let id = shard::instance_id(&self.code_hash, &self.vk, &name);
+        let payload = self.load_payload(&name).await?;
+        decode(&payload).map_err(|e| SearchError::Invalid { shard: name, reason: e.to_string() })
+    }
+
+    /// The manifest, its format version checked before anything else in it is read.
+    async fn load_manifest(&self) -> Result<Manifest, SearchError> {
+        let payload = self.load_payload(MANIFEST_SHARD).await?;
+        let m = decode_manifest(&payload).map_err(|e| match e {
+            ManifestError::Format { index } => SearchError::Format { index, ui: FORMAT_VERSION },
+            ManifestError::Decode(e) => {
+                SearchError::Invalid { shard: MANIFEST_SHARD.into(), reason: e.to_string() }
+            }
+        })?;
+        check_manifest(&m)?;
+        Ok(m)
+    }
+
+    /// The verified payload of shard `name`.
+    async fn load_payload(&self, name: &str) -> Result<Vec<u8>, SearchError> {
+        let id = shard::instance_id(&self.code_hash, &self.vk, name);
         let state = self
             .fetch
-            .get(&name, id)
+            .get(name, id)
             .await
-            .map_err(|reason| SearchError::Fetch { shard: name.clone(), reason })?;
-        let invalid = |reason: String| SearchError::Invalid { shard: name.clone(), reason };
-        let verified = shard::verify(&self.vk, &name, &state).map_err(|e| invalid(e.to_string()))?;
-        decode(verified.payload).map_err(|e| invalid(e.to_string()))
+            .map_err(|reason| SearchError::Fetch { shard: name.to_owned(), reason })?;
+        let verified = shard::verify(&self.vk, name, &state)
+            .map_err(|e| SearchError::Invalid { shard: name.to_owned(), reason: e.to_string() })?;
+        Ok(verified.payload.to_vec())
     }
 }
 
@@ -224,8 +250,8 @@ mod tests {
     use std::collections::BTreeMap;
 
     use clover_index::{
-        DocKind, Factors, Postings, ShardGenerations, Weights, encode, factor_shard_of,
-        quantize_pagerank, quantize_score, term_shard_of, tokenize,
+        DocKind, Factors, Posting, Postings, ShardGenerations, TermEntry, Weights, encode,
+        factor_shard_of, proxy, quantize_pagerank, quantize_proxy, term_shard_of, tokenize,
     };
     use ed25519_dalek::SigningKey;
     use futures::executor::block_on;
@@ -275,15 +301,16 @@ mod tests {
 
     /// A tiny published index: (text, pagerank).
     fn publish(docs: &[(&str, f32)], generation: u64) -> Mem {
+        let total: usize = docs.iter().map(|(t, _)| tokenize(t).len()).sum();
         let m = Manifest {
+            format_version: FORMAT_VERSION,
             generation,
             tokenizer_version: TOKENIZER_VERSION,
             n_term_shards: 4,
             n_doc_shards: 2,
             n_factor_shards: 2,
             n_docs: docs.len() as u64,
-            avgdl: 3.0,
-            score_max: 1.0,
+            avgdl: total as f32 / docs.len() as f32,
             weights: Weights::default(),
             built_at: NOW,
             shard_generations: ShardGenerations {
@@ -293,7 +320,7 @@ mod tests {
             },
         };
         let mut mem = Mem::default();
-        let mut terms: BTreeMap<String, Vec<(u32, u16)>> = BTreeMap::new();
+        let mut terms: BTreeMap<String, Vec<Posting>> = BTreeMap::new();
         let mut factors: BTreeMap<u32, FactorShard> = BTreeMap::new();
         let mut metas: BTreeMap<u32, DocShard> = BTreeMap::new();
         for (id, (text, pr)) in docs.iter().enumerate() {
@@ -302,11 +329,13 @@ mod tests {
             let mut seen = toks.clone();
             seen.sort();
             seen.dedup();
+            let dl = toks.len() as u32;
             for t in seen {
-                let tf = toks.iter().filter(|x| **x == t).count() as f32 / toks.len() as f32;
-                terms.entry(t).or_default().push((id, quantize_score(tf, 1.0)));
+                let tf = toks.iter().filter(|x| **x == t).count() as u16;
+                let proxy = quantize_proxy(proxy(tf, dl));
+                terms.entry(t).or_default().push(Posting { doc: id, tf, proxy });
             }
-            let f = Factors { pagerank: quantize_pagerank(*pr), kind: DocKind::Page, ts: None };
+            let f = Factors { pagerank: quantize_pagerank(*pr), kind: DocKind::Page, ts: None, dl };
             factors
                 .entry(factor_shard_of(id, 2))
                 .or_insert_with(|| FactorShard { generation, docs: BTreeMap::new() })
@@ -322,7 +351,8 @@ mod tests {
             .map(|i| (i, TermShard { generation, terms: BTreeMap::new() }))
             .collect();
         for (t, p) in terms {
-            shards.get_mut(&term_shard_of(&t, 4)).unwrap().terms.insert(t, Postings::new(p));
+            let entry = TermEntry { df: p.len() as u32, postings: Postings::new(p) };
+            shards.get_mut(&term_shard_of(&t, 4)).unwrap().terms.insert(t, entry);
         }
         for (i, s) in shards {
             mem.put(&term_shard_name(i), &s);
@@ -355,7 +385,8 @@ mod tests {
         let engine = Engine::new(&mem, sk().verifying_key(), CODE);
         let mut stages = vec![];
         let o = block_on(engine.search("Freenet", NOW, |s| stages.push(s))).unwrap();
-        // tf 1/2 doubled by pagerank 1 beats tf 2/3, which beats tf 1/2.
+        // BM25 (avgdl 2.25): tf 1 in 2 tokens doubled by pagerank 1 beats tf 2 in 3,
+        // which beats tf 1 in 2.
         assert_eq!(titles(&o), ["freenet node", "freenet freenet blog", "freenet search"]);
         assert!(!o.stale);
         assert_eq!(o.manifest.generation, 1);
@@ -420,6 +451,29 @@ mod tests {
         m.shard_generations.doc.pop();
         mem.put(MANIFEST_SHARD, &m);
         assert!(matches!(search(&mem), Err(SearchError::Invalid { .. })));
+    }
+
+    #[test]
+    fn other_format_versions_are_rejected() {
+        let search = |mem: &Mem| {
+            block_on(Engine::new(mem, sk().verifying_key(), CODE).search("freenet", NOW, |_| {}))
+        };
+        let mut mem = publish(&[("freenet", 0.0)], 1);
+        let mut m = manifest_of(&mem);
+        m.format_version = FORMAT_VERSION + 1;
+        mem.put(MANIFEST_SHARD, &m);
+        let err = search(&mem).unwrap_err();
+        assert_eq!(err, SearchError::Format { index: FORMAT_VERSION + 1, ui: FORMAT_VERSION });
+        assert!(err.to_string().contains("a matching UI has to be published"), "{err}");
+
+        // A v1 manifest (no format_version; postings scored against score_max).
+        #[derive(serde::Serialize)]
+        struct V1 {
+            generation: u64,
+            score_max: f32,
+        }
+        mem.put(MANIFEST_SHARD, &V1 { generation: 1, score_max: 3.0 });
+        assert_eq!(search(&mem).unwrap_err(), SearchError::Format { index: 1, ui: FORMAT_VERSION });
     }
 
     #[test]

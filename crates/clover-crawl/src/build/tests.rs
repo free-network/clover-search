@@ -201,6 +201,22 @@ pub(crate) fn change_doc(c: &Crawl, item_key: &str, text: &str) {
     w.wait_merging_threads().unwrap();
 }
 
+/// Add a new page `item_key` with `text` (no title) to `contract`.
+pub(crate) fn add_doc(c: &Crawl, contract: &str, item_key: &str, text: &str) -> u32 {
+    let mut store = Store::open(&c.db()).unwrap();
+    let id = store
+        .assign_doc_ids(contract, &[(item_key.into(), "page".into())])
+        .unwrap()[0];
+    drop(store);
+    let index = TextIndex::open(&c.index()).unwrap();
+    let mut w = index.writer().unwrap();
+    index
+        .upsert(&w, id, contract, &doc(item_key, "", text, None), &[], &[])
+        .unwrap();
+    w.commit().unwrap();
+    id as u32
+}
+
 /// Make the next build use at least these shard counts, as if a previous build
 /// (generation `generation`, no recorded contents) had needed them.
 pub(crate) fn force_counts(c: &Crawl, state: &BuildState, generation: u64, counts: Counts) {
@@ -398,7 +414,7 @@ fn unchanged_shards_keep_generation_and_bytes() {
     // only the shards of those two terms and that doc's doc shard change.
     change_doc(&c, "A/cook", "recipes for stew");
     let third = run_build(&c, &state, NOW + 2).unwrap();
-    assert_eq!(third.score_max, second.score_max);
+    assert_eq!(third.avgdl, second.avgdl);
     let doc_id: i64 = Connection::open(c.db())
         .unwrap()
         .query_row(
@@ -432,4 +448,92 @@ fn missing_term_shard_file_is_stale() {
     // The manifest and doc shards stay required.
     std::fs::remove_file(c.out().join("manifest")).unwrap();
     assert!(query_built(&c.out(), "freenet", 10, NOW).is_err());
+}
+
+/// Postings hold no corpus-wide statistics: a new doc whose only term is new changes
+/// that term's shard, its own factor and doc shards and the manifest (N and avgdl),
+/// and nothing else.
+#[test]
+fn new_doc_changes_only_its_terms_shards() {
+    let c = crawl();
+    let state = BuildState::open_in_memory().unwrap();
+    let (n_term, n_factor, n_doc) = (8, 2, 4);
+    force_counts(
+        &c,
+        &state,
+        1,
+        Counts {
+            term: n_term,
+            factor: n_factor,
+            doc: n_doc,
+        },
+    );
+    let before = run_build(&c, &state, NOW).unwrap();
+
+    let id = add_doc(&c, "A", "A/zebra", "zebra");
+    let after = run_build(&c, &state, NOW + 1).unwrap();
+    assert_eq!(after.n_docs, before.n_docs + 1);
+    assert_ne!(after.avgdl, before.avgdl);
+    let mut expected = vec![
+        term_shard_name(term_shard_of("zebra", n_term)),
+        factor_shard_name(factor_shard_of(id, n_factor)),
+        doc_shard_name(doc_shard_of(id, n_doc)),
+    ];
+    expected.sort();
+    assert_eq!(changed_in(&after), expected);
+    for (name, s) in &before.shards {
+        if name != MANIFEST_SHARD && !expected.contains(name) {
+            assert_eq!(after.shards[name].hash, s.hash, "{name} changed");
+        }
+    }
+
+    let r = query_built(&c.out(), "zebra", 10, NOW).unwrap();
+    assert!(!r.stale);
+    assert_eq!(r.hits.len(), 1);
+    assert_eq!(r.hits[0].doc.link, "freenet:A/zebra");
+    // Older term shards are still read with the new manifest's N and avgdl.
+    let r = query_built(&c.out(), "freenet", 10, NOW).unwrap();
+    assert!(!r.stale);
+    assert_eq!(r.hits[0].doc.link, "freenet:A/search");
+}
+
+/// Weighted term frequencies and lengths: a title occurrence counts twice, and the
+/// factor shard holds the weighted length.
+#[test]
+fn field_weights_and_lengths() {
+    let c = crawl();
+    let state = BuildState::open_in_memory().unwrap();
+    run_build(&c, &state, NOW).unwrap();
+    let id: i64 = Connection::open(c.db())
+        .unwrap()
+        .query_row(
+            "SELECT doc_id FROM docs WHERE item_key = 'A/search'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let id = id as u32;
+    let shard: TermShard =
+        clover_index::decode(&std::fs::read(c.out().join("t/0")).unwrap()).unwrap();
+    let freenet = &shard.terms["freenet"];
+    assert_eq!(
+        freenet.df, 2,
+        "A/search and B/blog; blocked and hidden docs excluded"
+    );
+    let p = freenet
+        .postings
+        .as_slice()
+        .iter()
+        .find(|p| p.doc == id)
+        .unwrap();
+    // Title "Freenet search" (weight 2) + text "freenet search freenet engine" (1).
+    assert_eq!(p.tf, 2 + 2);
+    let factors: FactorShard =
+        clover_index::decode(&std::fs::read(c.out().join("f/0")).unwrap()).unwrap();
+    assert_eq!(factors.docs[&id].dl, 2 * 2 + 4);
+    let m: Manifest =
+        clover_index::decode(&std::fs::read(c.out().join(MANIFEST_SHARD)).unwrap()).unwrap();
+    assert_eq!(m.format_version, clover_index::FORMAT_VERSION);
+    let total: u32 = factors.docs.values().map(|f| f.dl).sum();
+    assert_eq!(m.avgdl, total as f32 / 3.0);
 }
