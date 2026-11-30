@@ -1,14 +1,16 @@
 //! `clover-search query --built <dir>`: the UI's two-stage query (DESIGN §6) over the shard
-//! files of a build output, reading only the shards each step asks for.
+//! files of a build output, reading only the shards each step asks for. Like the UI, an
+//! unfinished last word (no trailing space) is also matched as a prefix.
 
 use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 use clover_index::{
-    DocMeta, DocShard, FactorShard, MANIFEST_SHARD, Manifest, N_CANDIDATES, TOKENIZER_VERSION,
-    TermShard, candidates, decode, decode_manifest, doc_shard_name, doc_shard_of, doc_shards,
-    factor_shard_name, factor_shards, rerank, term_shard_name, term_shards, tokenize_query,
+    DocMeta, DocShard, FactorShard, MANIFEST_SHARD, Manifest, N_CANDIDATES, PrefixShard,
+    TOKENIZER_VERSION, TermShard, candidates_weighted, decode, decode_manifest, doc_shard_name,
+    doc_shard_of, doc_shards, expand, factor_shard_name, factor_shards, prefix_shard,
+    prefix_shard_name, query_prefix, rerank, term_shard_name, term_shards, tokenize_query,
 };
 use serde::de::DeserializeOwned;
 
@@ -22,8 +24,8 @@ pub struct BuiltHit {
 #[derive(Debug, Clone, PartialEq)]
 pub struct BuiltResults {
     pub hits: Vec<BuiltHit>,
-    /// A shard carries another generation than the manifest lists for it, or a term or
-    /// factor shard file is missing ("index updating").
+    /// A shard carries another generation than the manifest lists for it, or a prefix,
+    /// term or factor shard file is missing ("index updating").
     pub stale: bool,
     /// Shard files read, in order (manifest first).
     pub shards_read: Vec<String>,
@@ -31,7 +33,7 @@ pub struct BuiltResults {
 
 /// Search the build in `dir` for `query`, returning the top `k` at time `now_ms`.
 ///
-/// A missing term or factor shard file is left out and marks the result stale, as
+/// A missing prefix, term or factor shard file is left out and marks the result stale, as
 /// `clover_index::candidates` / `rerank` do for shards absent from their maps (a
 /// partially copied directory). The manifest and doc shards are required: any other
 /// read or decode failure is an error.
@@ -69,16 +71,27 @@ pub fn query_built(dir: &Path, query: &str, k: usize, now_ms: u64) -> Result<Bui
     manifest
         .check()
         .map_err(|e| anyhow::anyhow!("invalid manifest: {e}"))?;
-    let terms = tokenize_query(query);
+    let typed = tokenize_query(query);
+    let prefix = query_prefix(query);
+
+    let mut ps: HashMap<u32, PrefixShard> = HashMap::new();
+    if let Some(i) = prefix.as_deref().and_then(|p| prefix_shard(&manifest, p)) {
+        let name = prefix_shard_name(i);
+        if let Some(bytes) = load_opt(name.clone())? {
+            ps.insert(i, parse(&name, &bytes)?);
+        }
+    }
+    let expanded = expand(&manifest, &typed, prefix.as_deref(), &ps);
 
     let mut ts: HashMap<u32, TermShard> = HashMap::new();
-    for i in term_shards(&manifest, &terms) {
+    for i in term_shards(&manifest, &expanded.names()) {
         let name = term_shard_name(i);
         if let Some(bytes) = load_opt(name.clone())? {
             ts.insert(i, parse(&name, &bytes)?);
         }
     }
-    let c = candidates(&manifest, &terms, &ts, N_CANDIDATES);
+    let mut c = candidates_weighted(&manifest, &expanded.terms, &ts, N_CANDIDATES);
+    c.stale |= expanded.stale;
 
     let mut fs: HashMap<u32, FactorShard> = HashMap::new();
     for i in factor_shards(&manifest, &c) {

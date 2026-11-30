@@ -106,7 +106,11 @@ static CODE: LazyLock<Vec<(FreebirdKind, ContractCode<'static>)>> = LazyLock::ne
 });
 
 fn code(kind: FreebirdKind) -> &'static ContractCode<'static> {
-    &CODE.iter().find(|(k, _)| *k == kind).expect("every kind is vendored").1
+    &CODE
+        .iter()
+        .find(|(k, _)| *k == kind)
+        .expect("every kind is vendored")
+        .1
 }
 
 /// Base58 Freenet code hash of every Freebird contract kind we read.
@@ -116,7 +120,9 @@ pub fn code_hashes() -> Vec<(FreebirdKind, String)> {
 
 /// The Freebird contract kind with this base58 code hash, if any.
 pub fn kind_of(code_hash: &str) -> Option<FreebirdKind> {
-    CODE.iter().find(|(_, c)| c.hash_str() == code_hash).map(|(k, _)| *k)
+    CODE.iter()
+        .find(|(_, c)| c.hash_str() == code_hash)
+        .map(|(k, _)| *k)
 }
 
 // ---- addresses ----
@@ -133,7 +139,10 @@ fn instance_id(kind: FreebirdKind, params: &Value) -> String {
 fn key_params(field: &str, key: &Author) -> Value {
     Value::Map(vec![
         (Value::Text(field.into()), Value::Bytes(key.to_vec())),
-        (Value::Text("ghostkey_master".into()), Value::Bytes(GHOSTKEY_MASTER.to_vec())),
+        (
+            Value::Text("ghostkey_master".into()),
+            Value::Bytes(GHOSTKEY_MASTER.to_vec()),
+        ),
     ])
 }
 
@@ -164,7 +173,10 @@ pub fn directory_ids() -> Vec<String> {
             };
             let params = Value::Map(vec![
                 (Value::Text("seed".into()), Value::Text(seed.into())),
-                (Value::Text("ghostkey_master".into()), Value::Bytes(GHOSTKEY_MASTER.to_vec())),
+                (
+                    Value::Text("ghostkey_master".into()),
+                    Value::Bytes(GHOSTKEY_MASTER.to_vec()),
+                ),
             ]);
             instance_id(FreebirdKind::Directory(g), &params)
         })
@@ -353,11 +365,14 @@ fn profile_payload(g: Generation, p: &ProfileV1) -> Vec<u8> {
 
 fn post_ok(g: Generation, vk: &VerifyingKey, p: &AuthorizedPost) -> bool {
     p.post.id == post_id(vk.as_bytes(), &p.post)
-        && vk.verify_strict(&post_payload(g, &p.post), &p.signature).is_ok()
+        && vk
+            .verify_strict(&post_payload(g, &p.post), &p.signature)
+            .is_ok()
 }
 
 fn profile_ok(g: Generation, vk: &VerifyingKey, p: &AuthorizedProfile) -> bool {
-    vk.verify_strict(&profile_payload(g, &p.profile), &p.signature).is_ok()
+    vk.verify_strict(&profile_payload(g, &p.profile), &p.signature)
+        .is_ok()
 }
 
 // ---- links ----
@@ -373,7 +388,11 @@ pub fn profile_link(author: &Author) -> String {
 
 /// The web app's thread view of one peep (`View::Thread`, `#/thread/<author b58>/<post b58>`).
 pub fn peep_link(author: &Author, post_id: &[u8; 16]) -> String {
-    format!("freenet:{WEBAPP_ID}/#/thread/{}/{}", b58(author), b58(post_id))
+    format!(
+        "freenet:{WEBAPP_ID}/#/thread/{}/{}",
+        b58(author),
+        b58(post_id)
+    )
 }
 
 /// Profile bio opt-out marker (ASCII case-insensitive).
@@ -389,7 +408,10 @@ fn add_ids(out: &mut Extracted, own_id: &str, ids: impl IntoIterator<Item = Stri
     seen.insert(own_id.to_owned());
     for id in ids {
         if seen.insert(id.clone()) {
-            out.discovered.push(Discovered { id, candidate: false });
+            out.discovered.push(Discovered {
+                id,
+                candidate: false,
+            });
         } else if let Some(d) = out.discovered.iter_mut().find(|d| d.id == id) {
             d.candidate = false;
         }
@@ -397,18 +419,24 @@ fn add_ids(out: &mut Extracted, own_id: &str, ids: impl IntoIterator<Item = Stri
 }
 
 fn feed_and_inbox_ids(authors: &[Author]) -> Vec<String> {
-    authors.iter().flat_map(|a| feed_ids(a).into_iter().chain(inbox_ids(a))).collect()
+    authors
+        .iter()
+        .flat_map(|a| feed_ids(a).into_iter().chain(inbox_ids(a)))
+        .collect()
 }
 
 /// Directory state (either generation) → every listed author's feed and inbox ids, all
 /// generations. Also returns the listed authors, so the caller can tell each derived feed's author
 /// to [`extract_feed`].
 pub fn extract_directory(state: &[u8]) -> anyhow::Result<(Extracted, Vec<Author>)> {
-    let s: DirectoryState = ciborium::from_reader(state).context("decoding Freebird directory state")?;
+    let s: DirectoryState =
+        ciborium::from_reader(state).context("decoding Freebird directory state")?;
     let listings: Vec<&AuthorizedListing> = match (&s.attested, &s.anon, &s.listings) {
         (Some(attested), Some(anon), None) => attested.values().chain(anon.values()).collect(),
         (None, None, Some(listings)) => listings.values().collect(),
-        _ => bail!("Freebird directory state has neither the current (attested/anon) nor the live (listings) layout"),
+        _ => bail!(
+            "Freebird directory state has neither the current (attested/anon) nor the live (listings) layout"
+        ),
     };
     let authors: Vec<Author> = listings
         .iter()
@@ -445,18 +473,31 @@ pub fn extract_inbox(state: &[u8]) -> anyhow::Result<(Extracted, Vec<Author>)> {
 /// marks every doc noindex. Followed authors give feed and inbox ids, replied-to authors feed ids,
 /// and peep text and the bio are scanned for links. Also returns the followed and replied-to
 /// authors.
-pub fn extract_feed(feed_id: &str, author: &Author, state: &[u8]) -> anyhow::Result<(Extracted, Vec<Author>)> {
+pub fn extract_feed(
+    feed_id: &str,
+    author: &Author,
+    state: &[u8],
+) -> anyhow::Result<(Extracted, Vec<Author>)> {
     let generation = feed_ids(author)
         .iter()
         .position(|id| id == feed_id)
         .map(|i| GENERATIONS[i])
-        .with_context(|| format!("{feed_id} is not the Freebird feed of author {}", b58(author)))?;
-    let vk = VerifyingKey::from_bytes(author).context("Freebird author key is not an ed25519 key")?;
+        .with_context(|| {
+            format!(
+                "{feed_id} is not the Freebird feed of author {}",
+                b58(author)
+            )
+        })?;
+    let vk =
+        VerifyingKey::from_bytes(author).context("Freebird author key is not an ed25519 key")?;
     let s: FeedState = ciborium::from_reader(state).context("decoding Freebird feed state")?;
 
     let profile = profile_ok(generation, &vk, &s.profile).then_some(&s.profile.profile);
     if profile.is_none() {
-        tracing::warn!(feed_id, "Freebird profile signature invalid; profile ignored");
+        tracing::warn!(
+            feed_id,
+            "Freebird profile signature invalid; profile ignored"
+        );
     }
     let noindex = profile.is_some_and(|p| opted_out(&p.bio));
     let display = profile
@@ -504,12 +545,20 @@ pub fn extract_feed(feed_id: &str, author: &Author, state: &[u8]) -> anyhow::Res
         });
     }
     if bad > 0 {
-        tracing::warn!(feed_id, bad, total = s.posts.posts.len(), "Freebird peeps with invalid signatures dropped");
+        tracing::warn!(
+            feed_id,
+            bad,
+            total = s.posts.posts.len(),
+            "Freebird peeps with invalid signatures dropped"
+        );
     }
 
     let follows: Vec<Author> = s.follows.follows.follows.iter().copied().collect();
     replied.remove(author);
-    let mut out = Extracted { docs, ..links.into_extracted() };
+    let mut out = Extracted {
+        docs,
+        ..links.into_extracted()
+    };
     add_ids(&mut out, feed_id, feed_and_inbox_ids(&follows));
     add_ids(&mut out, feed_id, replied.iter().flat_map(feed_ids));
     let mut authors: BTreeSet<Author> = follows.into_iter().collect();
@@ -558,12 +607,30 @@ pub(crate) mod tests {
         use FreebirdKind::*;
         use Generation::*;
         let pins = [
-            (Directory(Current), "60c17f8627e5021b6e709cdaf4ef3d249243ba136decc1264190c4f84cbaa21b"),
-            (Directory(Live), "c44e9c12c08ef63220925864d2314852adeee6906636dfabc876d83adfb4017f"),
-            (Feed(Current), "c59f2fd487d0a748db20c1a721dca27144541fda2acf750f7856395be1c21aac"),
-            (Feed(Live), "8e46b46c28b11681b4616ad6542acebcf5d5ce3cfc937290b751242703df03f0"),
-            (Inbox(Current), "307b9029cf64fda516fa94f40b6c96a40dd1139d72895a9b7efa91a5adc064ab"),
-            (Inbox(Live), "1534caa1e88b17ba3fda4c39e41616b24c2cbed9493867f26bd3c564e7b0a22f"),
+            (
+                Directory(Current),
+                "60c17f8627e5021b6e709cdaf4ef3d249243ba136decc1264190c4f84cbaa21b",
+            ),
+            (
+                Directory(Live),
+                "c44e9c12c08ef63220925864d2314852adeee6906636dfabc876d83adfb4017f",
+            ),
+            (
+                Feed(Current),
+                "c59f2fd487d0a748db20c1a721dca27144541fda2acf750f7856395be1c21aac",
+            ),
+            (
+                Feed(Live),
+                "8e46b46c28b11681b4616ad6542acebcf5d5ce3cfc937290b751242703df03f0",
+            ),
+            (
+                Inbox(Current),
+                "307b9029cf64fda516fa94f40b6c96a40dd1139d72895a9b7efa91a5adc064ab",
+            ),
+            (
+                Inbox(Live),
+                "1534caa1e88b17ba3fda4c39e41616b24c2cbed9493867f26bd3c564e7b0a22f",
+            ),
         ];
         for (kind, sha) in pins {
             assert_eq!(hex::encode(Sha256::digest(wasm(kind))), sha, "{kind:?}");
@@ -580,15 +647,24 @@ pub(crate) mod tests {
         let author = vk(7);
         assert_eq!(
             directory_ids(),
-            ["9fGcxYMNAdMET8h9mBsBobCHqHKV2YzxCfAN68rB8JBQ", "Lci4MiN15tQ41PKqkzbj2mi9qXMuphQG8vU4tqt5CJG"]
+            [
+                "9fGcxYMNAdMET8h9mBsBobCHqHKV2YzxCfAN68rB8JBQ",
+                "Lci4MiN15tQ41PKqkzbj2mi9qXMuphQG8vU4tqt5CJG"
+            ]
         );
         assert_eq!(
             feed_ids(&author),
-            ["8iQ3nkukYF4Ux7Cixrtm8CBwc9J7ZZRZCxawxo14gatV", "8Drbx64Ahoc6o6MkBZQ15xGBaDCiNLT9t2TXJf6sSR5Q"]
+            [
+                "8iQ3nkukYF4Ux7Cixrtm8CBwc9J7ZZRZCxawxo14gatV",
+                "8Drbx64Ahoc6o6MkBZQ15xGBaDCiNLT9t2TXJf6sSR5Q"
+            ]
         );
         assert_eq!(
             inbox_ids(&author),
-            ["6rqG9SwSeXdG7BagLgoEFLZ2A7UVwsMA3yxcYgsVrsv3", "sCJ9HQJGnHE1NGEWEC73CpWBPymT2ievqDW4iXh7Pgb"]
+            [
+                "6rqG9SwSeXdG7BagLgoEFLZ2A7UVwsMA3yxcYgsVrsv3",
+                "sCJ9HQJGnHE1NGEWEC73CpWBPymT2ievqDW4iXh7Pgb"
+            ]
         );
     }
 
@@ -614,14 +690,22 @@ pub(crate) mod tests {
         for a in &want {
             want_ids.extend(feed_ids(a).into_iter().chain(inbox_ids(a)));
         }
-        assert_eq!(ids(&out), want_ids.iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!(
+            ids(&out),
+            want_ids.iter().map(String::as_str).collect::<Vec<_>>()
+        );
         assert!(out.discovered.iter().all(|d| !d.candidate));
         assert!(out.docs.is_empty());
     }
 
     #[test]
     fn freebird_current_directory() {
-        let l = |seed| AuthorizedListing { listing: Listing { author: vk(seed), last_active: 5 } };
+        let l = |seed| AuthorizedListing {
+            listing: Listing {
+                author: vk(seed),
+                last_active: 5,
+            },
+        };
         let state = DirectoryState {
             attested: Some([(vk(1), l(1))].into()),
             anon: Some([(vk(2), l(2)), (vk(1), l(1))].into()),
@@ -663,20 +747,53 @@ pub(crate) mod tests {
         assert!(extract_inbox(b"\xa0").is_err());
     }
 
-    fn post(g: Generation, k: &SigningKey, time: u64, content: &str, reply: Option<PostRef>) -> AuthorizedPost {
+    fn post(
+        g: Generation,
+        k: &SigningKey,
+        time: u64,
+        content: &str,
+        reply: Option<PostRef>,
+    ) -> AuthorizedPost {
         let a = k.verifying_key().to_bytes();
-        let mut post = PostV1 { id: PostId([0; 16]), time, content: content.into(), in_reply_to: reply };
+        let mut post = PostV1 {
+            id: PostId([0; 16]),
+            time,
+            content: content.into(),
+            in_reply_to: reply,
+        };
         post.id = post_id(&a, &post);
-        AuthorizedPost { signature: k.sign(&post_payload(g, &post)), post }
+        AuthorizedPost {
+            signature: k.sign(&post_payload(g, &post)),
+            post,
+        }
     }
 
-    fn feed(g: Generation, k: &SigningKey, bio: &str, follows: &[Author], posts: Vec<AuthorizedPost>) -> Vec<u8> {
-        let profile = ProfileV1 { name: "Ada".into(), bio: bio.into(), version: 1 };
-        let follows = FollowsV1 { follows: follows.iter().copied().collect(), version: 1 };
+    fn feed(
+        g: Generation,
+        k: &SigningKey,
+        bio: &str,
+        follows: &[Author],
+        posts: Vec<AuthorizedPost>,
+    ) -> Vec<u8> {
+        let profile = ProfileV1 {
+            name: "Ada".into(),
+            bio: bio.into(),
+            version: 1,
+        };
+        let follows = FollowsV1 {
+            follows: follows.iter().copied().collect(),
+            version: 1,
+        };
         cbor(&FeedState {
-            profile: AuthorizedProfile { signature: k.sign(&profile_payload(g, &profile)), profile },
+            profile: AuthorizedProfile {
+                signature: k.sign(&profile_payload(g, &profile)),
+                profile,
+            },
             // Follows signatures are not checked; any signature will do.
-            follows: AuthorizedFollows { signature: k.sign(b"follows"), follows },
+            follows: AuthorizedFollows {
+                signature: k.sign(b"follows"),
+                follows,
+            },
             posts: Posts { posts },
         })
     }
@@ -687,14 +804,35 @@ pub(crate) mod tests {
         let a = vk(7);
         let other = "E4m5WbaC4cdbpDjL82WfYUnrM9iMnfaaN8Tsn7UHPMjZ";
         for (i, g) in GENERATIONS.into_iter().enumerate() {
-            let reply = PostRef { author: vk(9), post: PostId([1; 16]) };
-            let good = post(g, &k, 1_700_000_000_000, &format!("see freenet:{other} https://github.com/a/b"), None);
+            let reply = PostRef {
+                author: vk(9),
+                post: PostId([1; 16]),
+            };
+            let good = post(
+                g,
+                &k,
+                1_700_000_000_000,
+                &format!("see freenet:{other} https://github.com/a/b"),
+                None,
+            );
             let replying = post(g, &k, 1_700_000_001_000, "agreed", Some(reply));
             let mut forged = post(g, &k, 1_700_000_002_000, "real", None);
             forged.post.content = "forged".into();
             // Signed under the other generation's scheme.
-            let wrong_scheme = post(GENERATIONS[1 - i], &k, 1_700_000_003_000, "other scheme", None);
-            let state = feed(g, &k, "hello", &[vk(8)], vec![good.clone(), replying.clone(), forged, wrong_scheme]);
+            let wrong_scheme = post(
+                GENERATIONS[1 - i],
+                &k,
+                1_700_000_003_000,
+                "other scheme",
+                None,
+            );
+            let state = feed(
+                g,
+                &k,
+                "hello",
+                &[vk(8)],
+                vec![good.clone(), replying.clone(), forged, wrong_scheme],
+            );
             let feed_id = &feed_ids(&a)[i];
 
             let (out, authors) = extract_feed(feed_id, &a, &state).unwrap();
@@ -716,15 +854,25 @@ pub(crate) mod tests {
             assert_eq!(peep.ts, Some(1_700_000_000_000));
             assert_eq!(
                 peep.link,
-                format!("freenet:{WEBAPP_ID}/#/thread/{}/{}", b58(&a), b58(&good.post.id.0))
+                format!(
+                    "freenet:{WEBAPP_ID}/#/thread/{}/{}",
+                    b58(&a),
+                    b58(&good.post.id.0)
+                )
             );
-            assert_eq!(out.docs[0].link, format!("freenet:{WEBAPP_ID}/#/author/{}", b58(&a)));
+            assert_eq!(
+                out.docs[0].link,
+                format!("freenet:{WEBAPP_ID}/#/author/{}", b58(&a))
+            );
             assert!(out.docs.iter().all(|d| !d.noindex));
 
             let mut want = vec![other.to_owned()];
             want.extend(feed_ids(&vk(8)).into_iter().chain(inbox_ids(&vk(8))));
             want.extend(feed_ids(&vk(9)));
-            assert_eq!(ids(&out), want.iter().map(String::as_str).collect::<Vec<_>>());
+            assert_eq!(
+                ids(&out),
+                want.iter().map(String::as_str).collect::<Vec<_>>()
+            );
             assert!(out.discovered.iter().all(|d| !d.candidate));
             assert_eq!(out.code_links, ["https://github.com/a/b"]);
         }
@@ -735,13 +883,25 @@ pub(crate) mod tests {
         let k = sk(7);
         let a = vk(7);
         let g = Generation::Live;
-        let state = feed(g, &k, "quiet please #NoIndex", &[], vec![post(g, &k, 5, "hi", None)]);
+        let state = feed(
+            g,
+            &k,
+            "quiet please #NoIndex",
+            &[],
+            vec![post(g, &k, 5, "hi", None)],
+        );
         let (out, _) = extract_feed(&feed_ids(&a)[1], &a, &state).unwrap();
         assert_eq!(out.docs.len(), 2);
         assert!(out.docs.iter().all(|d| d.noindex));
 
         // A profile signed under the wrong scheme is ignored: the key stands in for the name.
-        let state = feed(Generation::Current, &k, "", &[], vec![post(g, &k, 5, "hi", None)]);
+        let state = feed(
+            Generation::Current,
+            &k,
+            "",
+            &[],
+            vec![post(g, &k, 5, "hi", None)],
+        );
         let (out, _) = extract_feed(&feed_ids(&a)[1], &a, &state).unwrap();
         assert_eq!(out.docs.len(), 1);
         assert_eq!(out.docs[0].author, Some(b58(&a)));
@@ -763,7 +923,11 @@ pub(crate) mod tests {
                 Ok(Some(f)) => {
                     let kind = kind_of(f.code.as_ref().map(|c| c.hash.as_str()).unwrap());
                     let (_, listed) = extract_directory(&f.state).unwrap();
-                    println!("directory {g:?} {id}: {kind:?}, {} bytes, {} authors", f.state.len(), listed.len());
+                    println!(
+                        "directory {g:?} {id}: {kind:?}, {} bytes, {} authors",
+                        f.state.len(),
+                        listed.len()
+                    );
                     if authors.is_empty() {
                         authors = listed;
                     }
@@ -785,7 +949,11 @@ pub(crate) mod tests {
                         let kind = kind_of(f.code.as_ref().map(|c| c.hash.as_str()).unwrap());
                         let (out, follows) = extract_feed(&id, a, &f.state).unwrap();
                         let peeps = out.docs.iter().filter(|d| d.kind == DocKind::Peep).count();
-                        let stored = ciborium::from_reader::<FeedState, _>(&f.state[..]).unwrap().posts.posts.len();
+                        let stored = ciborium::from_reader::<FeedState, _>(&f.state[..])
+                            .unwrap()
+                            .posts
+                            .posts
+                            .len();
                         let profile = out.docs.iter().find(|d| d.kind == DocKind::Profile);
                         println!(
                             "feed {g:?} {id}: {kind:?}, {peeps}/{stored} peeps verified, profile {:?}, {} follows/replied, {} discovered",
@@ -794,7 +962,10 @@ pub(crate) mod tests {
                             out.discovered.len()
                         );
                     }
-                    other => println!("feed {g:?} {id}: {:?}", other.map(|o| o.map(|f| f.state.len()))),
+                    other => println!(
+                        "feed {g:?} {id}: {:?}",
+                        other.map(|o| o.map(|f| f.state.len()))
+                    ),
                 }
             }
         }

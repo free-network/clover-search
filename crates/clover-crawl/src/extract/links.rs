@@ -45,10 +45,36 @@ static CODE: LazyLock<Regex> = LazyLock::new(|| {
 
 /// First path segments on code hosts that are site pages, not owners.
 const NON_REPO_OWNERS: &[&str] = &[
-    "about", "apps", "collections", "contact", "customer-stories", "dashboard", "enterprise", "explore",
-    "features", "help", "issues", "join", "login", "logout", "marketplace", "new", "notifications", "orgs",
-    "pricing", "pulls", "search", "security", "settings", "signup", "site", "sponsors", "topics", "trending",
-    "user", "users",
+    "about",
+    "apps",
+    "collections",
+    "contact",
+    "customer-stories",
+    "dashboard",
+    "enterprise",
+    "explore",
+    "features",
+    "help",
+    "issues",
+    "join",
+    "login",
+    "logout",
+    "marketplace",
+    "new",
+    "notifications",
+    "orgs",
+    "pricing",
+    "pulls",
+    "search",
+    "security",
+    "settings",
+    "signup",
+    "site",
+    "sponsors",
+    "topics",
+    "trending",
+    "user",
+    "users",
 ];
 
 /// Deduplicated ids found in one source contract.
@@ -160,7 +186,10 @@ impl LinkSet {
             self.candidates += 1;
         }
         self.index.insert(id.to_owned(), self.found.len());
-        self.found.push(Discovered { id: id.to_owned(), candidate });
+        self.found.push(Discovered {
+            id: id.to_owned(),
+            candidate,
+        });
     }
 }
 
@@ -221,7 +250,9 @@ fn code_repo(hay: &[u8], cap: &Captures) -> Option<String> {
     }
     let repo = repo.trim_end_matches('.');
     let repo = repo.strip_suffix(".git").unwrap_or(repo);
-    if repo.is_empty() || (host == "github.com" && !(github_owner_ok(&owner) && github_repo_ok(repo))) {
+    if repo.is_empty()
+        || (host == "github.com" && !(github_owner_ok(&owner) && github_repo_ok(repo)))
+    {
         return None;
     }
     Some(format!("https://{host}/{owner}/{repo}"))
@@ -250,7 +281,9 @@ fn text_follows(rest: &[u8]) -> bool {
 fn github_owner_ok(owner: &str) -> bool {
     (1..=39).contains(&owner.len())
         && !owner.starts_with('-')
-        && owner.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && owner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 /// A GitHub repository name: 1–100 chars of ASCII letters, digits, `.`, `-` and `_`,
@@ -259,7 +292,9 @@ fn github_repo_ok(repo: &str) -> bool {
     (1..=100).contains(&repo.len())
         && repo != "."
         && repo != ".."
-        && repo.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
+        && repo
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
 }
 
 #[cfg(test)]
@@ -280,25 +315,55 @@ mod tests {
     fn scanner_cases() {
         // Valid 32-byte key is a candidate; link pattern confirms it.
         let key = b58(32, 0);
-        assert_eq!(scan(OWN, key.as_bytes()).discovered, vec![Discovered { id: key.clone(), candidate: true }]);
+        assert_eq!(
+            scan(OWN, key.as_bytes()).discovered,
+            vec![Discovered {
+                id: key.clone(),
+                candidate: true
+            }]
+        );
         let text = format!("x {key} y freenet://{key}/index.html");
-        assert_eq!(scan(OWN, text.as_bytes()).discovered, vec![Discovered { id: key.clone(), candidate: false }]);
+        assert_eq!(
+            scan(OWN, text.as_bytes()).discovered,
+            vec![Discovered {
+                id: key.clone(),
+                candidate: false
+            }]
+        );
 
         // 31- and 33-byte decodes are rejected even inside link patterns.
         for (n, zeros) in [(31, 0), (33, 10)] {
             let bad = b58(n, zeros);
-            assert!((32..=44).contains(&bad.len()), "test key length {}", bad.len());
-            assert!(scan(OWN, format!("{bad} freenet:{bad}").as_bytes()).discovered.is_empty());
+            assert!(
+                (32..=44).contains(&bad.len()),
+                "test key length {}",
+                bad.len()
+            );
+            assert!(
+                scan(OWN, format!("{bad} freenet:{bad}").as_bytes())
+                    .discovered
+                    .is_empty()
+            );
         }
 
         // Own id excluded; every link pattern recognised.
         let text = format!(
             "freenet:{OWN} /v1/contract/web/{OWN}/ /v2/contract/web/{OTHER}/a freenet.org/open#{OTHER}"
         );
-        assert_eq!(scan(OWN, text.as_bytes()).discovered, vec![Discovered { id: OTHER.into(), candidate: false }]);
+        assert_eq!(
+            scan(OWN, text.as_bytes()).discovered,
+            vec![Discovered {
+                id: OTHER.into(),
+                candidate: false
+            }]
+        );
 
         // An id embedded in a longer token is not an id.
-        assert!(scan(OWN, format!("{OTHER}xyz").as_bytes()).discovered.is_empty());
+        assert!(
+            scan(OWN, format!("{OTHER}xyz").as_bytes())
+                .discovered
+                .is_empty()
+        );
 
         // Candidates are capped per source.
         let many: String = (0..MAX_CANDIDATES as u32 + 10)
@@ -314,13 +379,26 @@ mod tests {
     #[test]
     fn hex_candidates() {
         let key = [0xabu8; 32];
-        let want = vec![Discovered { id: bs58::encode(key).into_string(), candidate: true }];
+        let want = vec![Discovered {
+            id: bs58::encode(key).into_string(),
+            candidate: true,
+        }];
         let lower = hex::encode(key);
         let upper = lower.to_ascii_uppercase();
-        assert_eq!(scan(OWN, format!("key={lower};").as_bytes()).discovered, want);
-        assert_eq!(scan(OWN, format!("{lower} {upper}").as_bytes()).discovered, want);
+        assert_eq!(
+            scan(OWN, format!("key={lower};").as_bytes()).discovered,
+            want
+        );
+        assert_eq!(
+            scan(OWN, format!("{lower} {upper}").as_bytes()).discovered,
+            want
+        );
         // Not token-bounded, or not 64 chars: ignored.
-        for bad in [format!("{lower}a"), format!("x{lower}"), lower[..62].to_owned()] {
+        for bad in [
+            format!("{lower}a"),
+            format!("x{lower}"),
+            lower[..62].to_owned(),
+        ] {
             assert!(scan(OWN, bad.as_bytes()).discovered.is_empty(), "{bad}");
         }
         // Own id in hex is excluded; hex candidates share the cap with base58 ones.
@@ -346,9 +424,20 @@ mod tests {
         let out = scan(OWN, text.as_bytes());
         assert_eq!(
             out.name_links,
-            ["freenet:scobru/freetunes", "fn:scobru", "freenet://alice/blog/post-1?x=1", "fn:carol/@"]
+            [
+                "freenet:scobru/freetunes",
+                "fn:scobru",
+                "freenet://alice/blog/post-1?x=1",
+                "fn:carol/@"
+            ]
         );
-        assert_eq!(out.discovered, vec![Discovered { id: OTHER.into(), candidate: false }]);
+        assert_eq!(
+            out.discovered,
+            vec![Discovered {
+                id: OTHER.into(),
+                candidate: false
+            }]
+        );
     }
 
     #[test]
@@ -373,9 +462,18 @@ mod tests {
             ]
         );
         for (input, want) in [
-            ("git+https://github.com/freenet/freenet-core.git", Some("https://github.com/freenet/freenet-core")),
-            ("git@github.com:freenet/river.git", Some("https://github.com/freenet/river")),
-            ("github:Scobru/freenames", Some("https://github.com/scobru/freenames")),
+            (
+                "git+https://github.com/freenet/freenet-core.git",
+                Some("https://github.com/freenet/freenet-core"),
+            ),
+            (
+                "git@github.com:freenet/river.git",
+                Some("https://github.com/freenet/river"),
+            ),
+            (
+                "github:Scobru/freenames",
+                Some("https://github.com/scobru/freenames"),
+            ),
             ("gitlab:group/proj", Some("https://gitlab.com/group/proj")),
             ("freenet/river", Some("https://github.com/freenet/river")),
             ("https://bitbucket.org/a/b", None),
@@ -385,9 +483,19 @@ mod tests {
             ("https://github.com/-lead/repo", None),
             (&format!("https://github.com/{}/repo", "a".repeat(40)), None),
             (&format!("https://github.com/a/{}", "r".repeat(101)), None),
-            (&format!("https://github.com/{}/{}", "a".repeat(39), "r".repeat(100)), Some(&*format!("https://github.com/{}/{}", "a".repeat(39), "r".repeat(100)))),
+            (
+                &format!("https://github.com/{}/{}", "a".repeat(39), "r".repeat(100)),
+                Some(&*format!(
+                    "https://github.com/{}/{}",
+                    "a".repeat(39),
+                    "r".repeat(100)
+                )),
+            ),
             // GitLab owners may have `_` and `.`.
-            ("https://gitlab.com/dot.ted_owner/repo", Some("https://gitlab.com/dot.ted_owner/repo")),
+            (
+                "https://gitlab.com/dot.ted_owner/repo",
+                Some("https://gitlab.com/dot.ted_owner/repo"),
+            ),
         ] {
             assert_eq!(normalize_code_url(input).as_deref(), want, "{input}");
         }
@@ -411,7 +519,10 @@ mod tests {
         );
         assert_eq!(
             scan(OWN, text.as_bytes()).code_links,
-            ["one", "two", "three", "four", "five", "six", "seven", "eight"].map(|r| format!("https://github.com/a/{r}"))
+            [
+                "one", "two", "three", "four", "five", "six", "seven", "eight"
+            ]
+            .map(|r| format!("https://github.com/a/{r}"))
         );
     }
 }

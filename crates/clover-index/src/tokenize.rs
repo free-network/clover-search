@@ -30,10 +30,21 @@ pub fn tokenize(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Tokenize a search query. Identical to [`tokenize`] by construction; kept as its
-/// own entry point so query-only behaviour (prefix terms, later) has a home.
+/// Tokenize a search query. Identical to [`tokenize`] by construction; the unfinished
+/// last word is [`query_prefix`].
 pub fn tokenize_query(q: &str) -> Vec<String> {
     tokenize(q)
+}
+
+/// The query's unfinished last word, for prefix search: the last word, normalized like
+/// [`tokenize`] (NFKC, lowercase) but not stemmed, when it runs to the end of the query
+/// (no trailing space or punctuation) and has at least [`crate::PREFIX_MIN_CHARS`]
+/// chars.
+pub fn query_prefix(q: &str) -> Option<String> {
+    let normalized = q.nfkc().collect::<String>().to_lowercase();
+    let (start, word) = normalized.unicode_word_indices().next_back()?;
+    (start + word.len() == normalized.len() && word.chars().count() >= crate::PREFIX_MIN_CHARS)
+        .then(|| word.to_owned())
 }
 
 #[cfg(test)]
@@ -44,6 +55,18 @@ mod tests {
     fn stems_english() {
         assert_eq!(tokenize("Running runners ran"), ["run", "runner", "ran"]);
         assert_eq!(tokenize_query("running"), tokenize("runs"));
+    }
+
+    #[test]
+    fn prefix_is_the_unfinished_last_word() {
+        assert_eq!(query_prefix("Freenet SEARCHI").as_deref(), Some("searchi"));
+        assert_eq!(query_prefix("ｆｒｅｅ").as_deref(), Some("free"));
+        assert_eq!(query_prefix("Größ").as_deref(), Some("größ"));
+        assert_eq!(query_prefix("freenet "), None);
+        assert_eq!(query_prefix("freenet."), None);
+        assert_eq!(query_prefix("search f"), None);
+        assert_eq!(query_prefix("自由"), None);
+        assert_eq!(query_prefix(""), None);
     }
 
     #[test]

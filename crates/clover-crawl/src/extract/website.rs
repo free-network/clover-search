@@ -56,21 +56,35 @@ pub fn extract(contract_id: &str, state: &[u8]) -> anyhow::Result<Extracted> {
     let mut app_code = Vec::new();
     let mut script_runs = Vec::new();
 
-    let unpacked = Capped { inner: XzDecoder::new(web), left: MAX_UNPACKED };
+    let unpacked = Capped {
+        inner: XzDecoder::new(web),
+        left: MAX_UNPACKED,
+    };
     let mut archive = tar::Archive::new(unpacked);
     for entry in archive.entries().context("reading web archive")? {
         let mut entry = entry.context("reading web archive")?;
         if !entry.header().entry_type().is_file() {
             continue;
         }
-        let path = entry.path()?.to_string_lossy().trim_start_matches("./").to_owned();
+        let path = entry
+            .path()?
+            .to_string_lossy()
+            .trim_start_matches("./")
+            .to_owned();
         let size = entry.size();
         if size > MAX_FILE {
-            tracing::warn!(contract_id, path, size, "skipping oversize file in web archive");
+            tracing::warn!(
+                contract_id,
+                path,
+                size,
+                "skipping oversize file in web archive"
+            );
             continue;
         }
         let mut bytes = Vec::with_capacity(size as usize);
-        entry.read_to_end(&mut bytes).context("reading web archive")?;
+        entry
+            .read_to_end(&mut bytes)
+            .context("reading web archive")?;
 
         links.scan(&bytes);
         let ext = Path::new(&path)
@@ -90,8 +104,15 @@ pub fn extract(contract_id: &str, state: &[u8]) -> anyhow::Result<Extracted> {
             docs.push(doc(contract_id, &path, path.clone(), text, false));
         } else if ext == "wasm" {
             match wasm_code_hash(&bytes) {
-                Some(code_hash) => app_code.push(AppCode { code_hash, file: path.clone() }),
-                None => tracing::warn!(contract_id, path, "`.wasm` file in web archive is not a wasm module"),
+                Some(code_hash) => app_code.push(AppCode {
+                    code_hash,
+                    file: path.clone(),
+                }),
+                None => tracing::warn!(
+                    contract_id,
+                    path,
+                    "`.wasm` file in web archive is not a wasm module"
+                ),
             }
         }
         if matches!(ext.as_str(), "js" | "mjs" | "cjs" | "html" | "htm") {
@@ -105,15 +126,25 @@ pub fn extract(contract_id: &str, state: &[u8]) -> anyhow::Result<Extracted> {
     let shipped: HashSet<String> = app_code.iter().map(|a| a.code_hash.clone()).collect();
     let mut seen = shipped.clone();
     for (path, runs) in script_runs {
-        for run in runs.iter().filter(|r| r.iter().any(|h| shipped.contains(h))) {
+        for run in runs
+            .iter()
+            .filter(|r| r.iter().any(|h| shipped.contains(h)))
+        {
             for h in run {
                 if seen.insert(h.clone()) {
-                    app_code.push(AppCode { code_hash: h.clone(), file: format!("js:{path}") });
+                    app_code.push(AppCode {
+                        code_hash: h.clone(),
+                        file: format!("js:{path}"),
+                    });
                 }
             }
         }
     }
-    Ok(Extracted { docs, app_code, ..links.into_extracted() })
+    Ok(Extracted {
+        docs,
+        app_code,
+        ..links.into_extracted()
+    })
 }
 
 const WASM_MAGIC: &[u8] = b"\0asm";
@@ -154,7 +185,8 @@ fn hash_runs(bytes: &[u8]) -> Vec<Vec<String>> {
     for cap in QUOTED_B58.captures_iter(bytes) {
         let whole = cap.get(0).unwrap();
         // The regex only matches ASCII.
-        let lit = std::str::from_utf8((1..=3).find_map(|i| cap.get(i)).unwrap().as_bytes()).unwrap();
+        let lit =
+            std::str::from_utf8((1..=3).find_map(|i| cap.get(i)).unwrap().as_bytes()).unwrap();
         if !links::is_contract_id(lit) {
             continue;
         }
@@ -190,7 +222,8 @@ fn page(contract_id: &str, path: &str, bytes: &[u8], links: &mut LinkSet) -> Doc
                         links.scan(v.as_bytes());
                     }
                 }
-                let text_of = || normalize(&ElementRef::wrap(node).unwrap().text().collect::<String>());
+                let text_of =
+                    || normalize(&ElementRef::wrap(node).unwrap().text().collect::<String>());
                 match el.name() {
                     "title" if title.is_none() => title = Some(text_of()),
                     "h1" if h1.is_none() => h1 = Some(text_of()),
@@ -200,7 +233,9 @@ fn page(contract_id: &str, path: &str, bytes: &[u8], links: &mut LinkSet) -> Doc
                         if name.eq_ignore_ascii_case("description") {
                             description = Some(normalize(content));
                         } else if name.eq_ignore_ascii_case("robots") {
-                            noindex |= content.split(',').any(|d| d.trim().eq_ignore_ascii_case("noindex"));
+                            noindex |= content
+                                .split(',')
+                                .any(|d| d.trim().eq_ignore_ascii_case("noindex"));
                         }
                     }
                     _ => {}
@@ -210,7 +245,10 @@ fn page(contract_id: &str, path: &str, bytes: &[u8], links: &mut LinkSet) -> Doc
             Node::Text(t)
                 if !node.ancestors().any(|a| {
                     a.value().as_element().is_some_and(|e| {
-                        matches!(e.name(), "head" | "script" | "style" | "template" | "noscript")
+                        matches!(
+                            e.name(),
+                            "head" | "script" | "style" | "template" | "noscript"
+                        )
                     })
                 }) =>
             {
@@ -265,10 +303,11 @@ struct Capped<R> {
 impl<R: Read> Read for Capped<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.inner.read(buf)?;
-        self.left = self
-            .left
-            .checked_sub(n as u64)
-            .ok_or_else(|| io::Error::other(format!("web archive unpacks to more than {MAX_UNPACKED} bytes")))?;
+        self.left = self.left.checked_sub(n as u64).ok_or_else(|| {
+            io::Error::other(format!(
+                "web archive unpacks to more than {MAX_UNPACKED} bytes"
+            ))
+        })?;
         Ok(n)
     }
 }
@@ -285,7 +324,10 @@ pub(crate) mod tests {
     const ATLAS: &str = "771DvtPMwt2PumPyrFvsz7fpvU1gogcmb5qtS1yYEEH9";
 
     fn container(files: &[(&str, String)]) -> Vec<u8> {
-        let files: Vec<_> = files.iter().map(|(p, b)| (*p, b.as_bytes().to_vec())).collect();
+        let files: Vec<_> = files
+            .iter()
+            .map(|(p, b)| (*p, b.as_bytes().to_vec()))
+            .collect();
         container_bytes(&files)
     }
 
@@ -331,7 +373,10 @@ pub(crate) mod tests {
             ("about.html", about),
             ("app.js", js),
             ("docs/notes.md", "# Notes\nplain text".to_owned()),
-            ("package.json", r#"{"repository": {"type": "git", "url": "github:Scobru/FreeNames"}}"#.to_owned()),
+            (
+                "package.json",
+                r#"{"repository": {"type": "git", "url": "github:Scobru/FreeNames"}}"#.to_owned(),
+            ),
         ];
         let state = container(&files);
         assert!(is_webapp(&state));
@@ -339,19 +384,38 @@ pub(crate) mod tests {
         assert!(!is_webapp(b"not a container"));
 
         let out = extract(OWN, &state).unwrap();
-        let [index, about, notes] = &out.docs[..] else { panic!("{:#?}", out.docs) };
+        let [index, about, notes] = &out.docs[..] else {
+            panic!("{:#?}", out.docs)
+        };
         assert_eq!(index.item_key, "index.html");
         assert_eq!(index.link, format!("freenet:{OWN}/index.html"));
         assert_eq!(index.title, "Clover Home");
-        assert_eq!(index.text, "Search for Freenet Welcome Hello about same site freenet.org");
+        assert_eq!(
+            index.text,
+            "Search for Freenet Welcome Hello about same site freenet.org"
+        );
         assert!(!index.noindex);
         assert_eq!((about.title.as_str(), about.noindex), ("About us", true));
-        assert_eq!((notes.item_key.as_str(), notes.text.as_str()), ("docs/notes.md", "# Notes plain text"));
+        assert_eq!(
+            (notes.item_key.as_str(), notes.text.as_str()),
+            ("docs/notes.md", "# Notes plain text")
+        );
 
-        let link = |id: &str| Discovered { id: id.to_owned(), candidate: false };
+        let link = |id: &str| Discovered {
+            id: id.to_owned(),
+            candidate: false,
+        };
         assert_eq!(
             out.discovered,
-            vec![link(FREENET_ORG), link(BLOG), Discovered { id: bare, candidate: true }, link(ATLAS)]
+            vec![
+                link(FREENET_ORG),
+                link(BLOG),
+                Discovered {
+                    id: bare,
+                    candidate: true
+                },
+                link(ATLAS)
+            ]
         );
         assert_eq!(out.code_links, ["https://github.com/scobru/freenames"]);
         assert!(out.aliases.is_empty());
@@ -403,10 +467,18 @@ pub(crate) mod tests {
             ("app.js", js.into_bytes()),
         ];
         let out = extract(OWN, &container_bytes(&files)).unwrap();
-        let code = |h: &str, f: &str| AppCode { code_hash: h.to_owned(), file: f.to_owned() };
+        let code = |h: &str, f: &str| AppCode {
+            code_hash: h.to_owned(),
+            file: f.to_owned(),
+        };
         assert_eq!(
             out.app_code,
-            [code(&ha, "contracts/a.wasm"), code(&hb, "b.wasm"), code(&old, "js:app.js"), code(&older, "js:app.js")]
+            [
+                code(&ha, "contracts/a.wasm"),
+                code(&hb, "b.wasm"),
+                code(&old, "js:app.js"),
+                code(&older, "js:app.js")
+            ]
         );
     }
 
@@ -418,8 +490,16 @@ pub(crate) mod tests {
     #[ignore]
     async fn live_freebird_code_links() {
         const FREEBIRD: &str = "8nXH9SDHE28yPVbudRJDnf3mJi1AFZeV9EYGsqeya1Nv";
-        let node = crate::node::Node::new(crate::node::DEFAULT_URL, 1, std::time::Duration::from_secs(120));
-        let site = node.get(FREEBIRD, false).await.unwrap().expect("Freebird site not found");
+        let node = crate::node::Node::new(
+            crate::node::DEFAULT_URL,
+            1,
+            std::time::Duration::from_secs(120),
+        );
+        let site = node
+            .get(FREEBIRD, false)
+            .await
+            .unwrap()
+            .expect("Freebird site not found");
         let out = extract(FREEBIRD, &site.state).unwrap();
         assert!(out.code_links.is_empty(), "{:?}", out.code_links);
     }
@@ -432,34 +512,80 @@ pub(crate) mod tests {
     async fn live_freefold_app_code() {
         use freenet_stdlib::prelude::{ContractKey, Parameters};
         const FREEFOLD: &str = "BQSfdAxj696VenpLbU549RUmHCwETkGmtAJaGfZMHyfS";
-        let node = crate::node::Node::new(crate::node::DEFAULT_URL, 1, std::time::Duration::from_secs(120));
-        let site = node.get(FREEFOLD, false).await.unwrap().expect("Freefold site not found");
+        let node = crate::node::Node::new(
+            crate::node::DEFAULT_URL,
+            1,
+            std::time::Duration::from_secs(120),
+        );
+        let site = node
+            .get(FREEFOLD, false)
+            .await
+            .unwrap()
+            .expect("Freefold site not found");
         let out = extract(FREEFOLD, &site.state).unwrap();
-        let hash_of = |file: &str| out.app_code.iter().find(|a| a.file == file).map(|a| a.code_hash.as_str());
+        let hash_of = |file: &str| {
+            out.app_code
+                .iter()
+                .find(|a| a.file == file)
+                .map(|a| a.code_hash.as_str())
+        };
         for (file, js_hash) in [
-            ("community_shard.wasm", "E7ZQ6SvSv16MbZZ2MvJ9E8GU5rzkcDtChw6r5Gy1Uke2"),
-            ("thread_shard.wasm", "9s4wmHa9Emj3NQ6ZbG4uHPh7E17QGUWhKEWd5wq2e2DD"),
-            ("user_shard.wasm", "2UySrw1WoxxT8TXs4Hr1ShHY9EkaLKDKtnr63GtiLaXe"),
-            ("global_index_shard.wasm", "4iHVwavsPRixRHtdgEPQFmidW97VutPU43mnd1Q8kjCh"),
-            ("fold_directory.wasm", "2uGHfUreiKay388cm4LLz25kRVfY9Htb4jkLkp9nEP2S"),
-            ("media_blob.wasm", "J5NY3AePMJ4M2MadqjHnLwnJQLQECvL5DAhGvjkV2cy4"),
+            (
+                "community_shard.wasm",
+                "E7ZQ6SvSv16MbZZ2MvJ9E8GU5rzkcDtChw6r5Gy1Uke2",
+            ),
+            (
+                "thread_shard.wasm",
+                "9s4wmHa9Emj3NQ6ZbG4uHPh7E17QGUWhKEWd5wq2e2DD",
+            ),
+            (
+                "user_shard.wasm",
+                "2UySrw1WoxxT8TXs4Hr1ShHY9EkaLKDKtnr63GtiLaXe",
+            ),
+            (
+                "global_index_shard.wasm",
+                "4iHVwavsPRixRHtdgEPQFmidW97VutPU43mnd1Q8kjCh",
+            ),
+            (
+                "fold_directory.wasm",
+                "2uGHfUreiKay388cm4LLz25kRVfY9Htb4jkLkp9nEP2S",
+            ),
+            (
+                "media_blob.wasm",
+                "J5NY3AePMJ4M2MadqjHnLwnJQLQECvL5DAhGvjkV2cy4",
+            ),
         ] {
             assert_eq!(hash_of(file), Some(js_hash), "{file}");
         }
         // Older generations, listed only in the JS.
-        for legacy in ["GEUEwvSXwBdQH6w71w55HcdSJgtWcwcErPgxyzj5avde", "FNG7DpUsypRwwBc6b2YDP5fpy3cBKpCuJBM7tN3JRJ1s"] {
-            let a = out.app_code.iter().find(|a| a.code_hash == legacy).expect(legacy);
+        for legacy in [
+            "GEUEwvSXwBdQH6w71w55HcdSJgtWcwcErPgxyzj5avde",
+            "FNG7DpUsypRwwBc6b2YDP5fpy3cBKpCuJBM7tN3JRJ1s",
+        ] {
+            let a = out
+                .app_code
+                .iter()
+                .find(|a| a.code_hash == legacy)
+                .expect(legacy);
             assert!(a.file.starts_with("js:"), "{a:?}");
         }
         // Parameterless singletons (e.g. the global index): the node's code hash must be ours.
         let mut confirmed = 0;
         for a in &out.app_code {
-            let key = ContractKey::from_params(a.code_hash.clone(), Parameters::from(vec![])).unwrap();
+            let key =
+                ContractKey::from_params(a.code_hash.clone(), Parameters::from(vec![])).unwrap();
             if let Ok(Some(f)) = node.get(&key.encoded_contract_id(), true).await {
-                assert_eq!(f.code.as_ref().map(|c| c.hash.as_str()), Some(a.code_hash.as_str()), "{a:?}");
+                assert_eq!(
+                    f.code.as_ref().map(|c| c.hash.as_str()),
+                    Some(a.code_hash.as_str()),
+                    "{a:?}"
+                );
                 confirmed += 1;
             }
         }
-        assert!(confirmed > 0, "no parameterless Freefold contract found on the node");
+        assert!(
+            confirmed > 0,
+            "no parameterless Freefold contract found on the node"
+        );
     }
 }

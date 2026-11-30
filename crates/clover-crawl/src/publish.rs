@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use clover_index::{
-    MANIFEST_SHARD, Manifest, decode, doc_shard_name, factor_shard_name, term_shard_name,
+    MANIFEST_SHARD, Manifest, decode, doc_shard_name, factor_shard_name, prefix_shard_name,
+    term_shard_name,
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use freenet_stdlib::client_api::{
@@ -109,6 +110,7 @@ fn shard_names(m: &Manifest) -> Vec<String> {
         .map(term_shard_name)
         .chain((0..m.n_factor_shards).map(factor_shard_name))
         .chain((0..m.n_doc_shards).map(doc_shard_name))
+        .chain((0..m.n_prefix_shards).map(prefix_shard_name))
         .chain([MANIFEST_SHARD.to_string()])
         .collect()
 }
@@ -352,7 +354,7 @@ mod tests {
 
         let p = plan(&state, &c.out(), &vk, None, NOW).unwrap();
         let names: Vec<&str> = p.shards.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, ["t/0", "f/0", "d/0", "manifest"]);
+        assert_eq!(names, ["t/0", "f/0", "d/0", "p/0", "manifest"]);
         assert!(
             p.shards
                 .iter()
@@ -360,19 +362,19 @@ mod tests {
         );
 
         let mut rec = Recorder::default();
-        assert_eq!(execute(&state, &k, &p, &mut rec, || NOW).await.unwrap(), 4);
-        assert_eq!(&rec.0[3].0[32..], b"manifest");
+        assert_eq!(execute(&state, &k, &p, &mut rec, || NOW).await.unwrap(), 5);
+        assert_eq!(&rec.0[4].0[32..], b"manifest");
 
         // Nothing changed: nothing to publish.
         let p = plan(&state, &c.out(), &vk, None, NOW + 1).unwrap();
         assert!(p.shards.is_empty());
-        assert_eq!(p.unchanged, 4);
+        assert_eq!(p.unchanged, 5);
 
         // Old enough: republished with the version they were published with.
         let day = Duration::from_secs(86_400);
         let later = NOW + 2 * 86_400_000;
         let p = plan(&state, &c.out(), &vk, Some(day), later).unwrap();
-        assert_eq!(p.shards.len(), 4);
+        assert_eq!(p.shards.len(), 5);
         assert!(
             p.shards
                 .iter()
@@ -392,7 +394,7 @@ mod tests {
                 .unwrap()
                 .shards
                 .len(),
-            4
+            5
         );
 
         // A one-shard change: that shard (new version) and the manifest go out.
@@ -433,12 +435,13 @@ mod tests {
             term: 8,
             factor: 2,
             doc: 4,
+            prefix: 2,
         };
         force_counts(&c, &state, 1, counts);
         run_build(&c, &state, NOW).unwrap();
         let k = key();
         let p = plan(&state, &c.out(), &k.verifying_key(), None, NOW).unwrap();
-        assert_eq!(p.shards.len(), 1 + 8 + 2 + 4);
+        assert_eq!(p.shards.len(), 1 + 8 + 2 + 4 + 2);
         execute(&state, &k, &p, &mut Recorder::default(), || NOW)
             .await
             .unwrap();
@@ -447,8 +450,8 @@ mod tests {
         let r = run_build(&c, &state, NOW + 1).unwrap();
         let changed = changed_in(&r);
         assert!(
-            !changed.is_empty() && changed.len() <= 3,
-            "two term shards and a doc shard at most: {changed:?}"
+            !changed.is_empty() && changed.len() <= 3 + 2,
+            "two term shards, a doc shard and two prefix shards at most: {changed:?}"
         );
         let p = plan(&state, &c.out(), &k.verifying_key(), None, NOW + 2).unwrap();
         let mut names: Vec<&str> = p.shards.iter().map(|s| s.name.as_str()).collect();
@@ -460,7 +463,7 @@ mod tests {
                 .iter()
                 .all(|s| s.action == Action::Changed && s.version == NOW + 1)
         );
-        assert_eq!(p.unchanged, 8 + 2 + 4 - changed.len());
+        assert_eq!(p.unchanged, 8 + 2 + 4 + 2 - changed.len());
     }
 
     #[test]

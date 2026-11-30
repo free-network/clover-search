@@ -283,11 +283,12 @@ fn build_then_query_locally() {
         (
             report.term_shards.count,
             report.factor_shards.count,
-            report.doc_shards.count
+            report.doc_shards.count,
+            report.prefix_shards.count
         ),
-        (1, 1, 1)
+        (1, 1, 1, 1)
     );
-    assert_eq!(report.shards.len(), 4);
+    assert_eq!(report.shards.len(), 5);
     for (name, s) in &report.shards {
         let bytes = std::fs::read(c.out().join(name)).unwrap();
         assert_eq!(payload_hash(&bytes), s.hash, "{name}");
@@ -303,6 +304,9 @@ fn build_then_query_locally() {
     assert_eq!(top.snippet, "freenet search freenet engine");
     assert_eq!(top.source.as_deref(), Some("https://github.com/high/a"));
     assert_eq!(top.aliases, ["alice/search", "bob/search"]);
+    // "Freenet" without a trailing space is also a prefix: the prefix shard is read.
+    assert_eq!(r.shards_read, ["manifest", "p/0", "t/0", "f/0", "d/0"]);
+    let r = query_built(&c.out(), "Freenet ", 10, NOW).unwrap();
     assert_eq!(r.shards_read, ["manifest", "t/0", "f/0", "d/0"]);
 
     // Title terms are indexed too, and stemming matches.
@@ -331,6 +335,7 @@ fn generations_advance_and_counts_never_shrink() {
                 term: 4,
                 factor: 2,
                 doc: 8,
+                prefix: 2,
             },
             3,
             &c.out(),
@@ -343,12 +348,13 @@ fn generations_advance_and_counts_never_shrink() {
         (
             r.term_shards.count,
             r.factor_shards.count,
-            r.doc_shards.count
+            r.doc_shards.count,
+            r.prefix_shards.count
         ),
-        (4, 2, 8)
+        (4, 2, 8, 2)
     );
     // Empty shards are written too, so stale published content gets overwritten.
-    assert_eq!(r.shards.len(), 1 + 4 + 2 + 8);
+    assert_eq!(r.shards.len(), 1 + 4 + 2 + 8 + 2);
     let hits = query_built(&c.out(), "freenet", 10, NOW).unwrap();
     assert_eq!(hits.hits[0].doc.link, "freenet:A/search");
 }
@@ -389,13 +395,14 @@ fn unchanged_shards_keep_generation_and_bytes() {
         term: 8,
         factor: 2,
         doc: 4,
+        prefix: 4,
     };
     force_counts(&c, &state, 1, counts);
     let first = run_build(&c, &state, NOW).unwrap();
     assert_eq!(first.generation, 2);
     assert_eq!(
         changed_in(&first).len(),
-        8 + 2 + 4,
+        8 + 2 + 4 + 4,
         "nothing recorded before"
     );
 
@@ -406,7 +413,10 @@ fn unchanged_shards_keep_generation_and_bytes() {
     assert_eq!(
         (
             first.term_shards.changed,
-            second.term_shards.changed + second.factor_shards.changed + second.doc_shards.changed
+            second.term_shards.changed
+                + second.factor_shards.changed
+                + second.doc_shards.changed
+                + second.prefix_shards.changed
         ),
         (8, 0)
     );
@@ -421,6 +431,7 @@ fn unchanged_shards_keep_generation_and_bytes() {
     assert_eq!(m.shard_generations.term, [2; 8]);
     assert_eq!(m.shard_generations.factor, [2; 2]);
     assert_eq!(m.shard_generations.doc, [2; 4]);
+    assert_eq!(m.shard_generations.prefix, [2; 4]);
     let r = query_built(&c.out(), "freenet", 10, NOW).unwrap();
     assert!(
         !r.stale,
@@ -428,7 +439,8 @@ fn unchanged_shards_keep_generation_and_bytes() {
     );
 
     // One doc changes a word for another of the same length and document frequency:
-    // only the shards of those two terms and that doc's doc shard change.
+    // only the shards of those two terms, of their prefixes, and that doc's doc shard
+    // change.
     change_doc(&c, "A/cook", "recipes for stew");
     let third = run_build(&c, &state, NOW + 2).unwrap();
     assert_eq!(third.avgdl, second.avgdl);
@@ -444,6 +456,11 @@ fn unchanged_shards_keep_generation_and_bytes() {
         .iter()
         .map(|w| term_shard_name(term_shard_of(&clover_index::tokenize(w)[0], 8)))
         .chain([doc_shard_name(doc_shard_of(doc_id as u32, 4))])
+        .chain(
+            ["so", "sou", "soup", "st", "ste", "stew"]
+                .iter()
+                .map(|p| prefix_shard_name(prefix_shard_of(p, 4))),
+        )
         .collect();
     expected.sort();
     expected.dedup();
@@ -468,13 +485,13 @@ fn missing_term_shard_file_is_stale() {
 }
 
 /// Postings hold no corpus-wide statistics: a new doc whose only term is new changes
-/// that term's shard, its own factor and doc shards and the manifest (N and avgdl),
-/// and nothing else.
+/// that term's shard, the shards of its new prefixes, its own factor and doc shards
+/// and the manifest (N and avgdl), and nothing else.
 #[test]
 fn new_doc_changes_only_its_terms_shards() {
     let c = crawl();
     let state = BuildState::open_in_memory().unwrap();
-    let (n_term, n_factor, n_doc) = (8, 2, 4);
+    let (n_term, n_factor, n_doc, n_prefix) = (8, 2, 4, 4);
     force_counts(
         &c,
         &state,
@@ -483,6 +500,7 @@ fn new_doc_changes_only_its_terms_shards() {
             term: n_term,
             factor: n_factor,
             doc: n_doc,
+            prefix: n_prefix,
         },
     );
     let before = run_build(&c, &state, NOW).unwrap();
@@ -496,7 +514,13 @@ fn new_doc_changes_only_its_terms_shards() {
         factor_shard_name(factor_shard_of(id, n_factor)),
         doc_shard_name(doc_shard_of(id, n_doc)),
     ];
+    expected.extend(
+        ["ze", "zeb", "zebr"]
+            .iter()
+            .map(|p| prefix_shard_name(prefix_shard_of(p, n_prefix))),
+    );
     expected.sort();
+    expected.dedup();
     assert_eq!(changed_in(&after), expected);
     for (name, s) in &before.shards {
         if name != MANIFEST_SHARD && !expected.contains(name) {
@@ -567,4 +591,64 @@ fn every_doc_kind_round_trips_through_the_index() {
     ] {
         assert_eq!(super::parse_kind(doc_kind_str(kind)).unwrap(), kind);
     }
+}
+
+/// Prefix shards: every 2–4 char prefix of the terms, completions ranked by df; a
+/// query's unfinished last word is expanded with them, a finished one is not.
+#[test]
+fn prefix_shards_and_prefix_queries() {
+    let c = crawl();
+    let state = BuildState::open_in_memory().unwrap();
+    let report = run_build(&c, &state, NOW).unwrap();
+    let shard: PrefixShard =
+        clover_index::decode(&std::fs::read(c.out().join("p/0")).unwrap()).unwrap();
+    assert_eq!(report.n_prefixes, shard.prefixes.len() as u64);
+    let terms: TermShard =
+        clover_index::decode(&std::fs::read(c.out().join("t/0")).unwrap()).unwrap();
+    let df = |t: &str| terms.terms[t].df;
+    for (prefix, completions) in &shard.prefixes {
+        assert!((2..=4).contains(&prefix.chars().count()), "{prefix}");
+        assert!(completions.iter().all(|t| t.starts_with(prefix.as_str())));
+        assert!(
+            completions.windows(2).all(|w| df(&w[0]) >= df(&w[1])),
+            "{prefix}: {completions:?} not ranked by df"
+        );
+    }
+    // Every term of 2+ chars is under its prefixes; blocked docs' terms are not.
+    assert_eq!(shard.prefixes["fr"], ["freenet"]);
+    assert_eq!(shard.prefixes["se"], ["search"]);
+    assert!(shard.prefixes["so"].contains(&"soup".to_string()));
+    assert!(
+        !shard.prefixes.contains_key("sp"),
+        "spam is from blocked docs only"
+    );
+
+    // An unfinished word matches by prefix, a finished one does not.
+    let links = |q: &str| -> Vec<String> {
+        query_built(&c.out(), q, 10, NOW)
+            .unwrap()
+            .hits
+            .into_iter()
+            .map(|h| h.doc.link)
+            .collect()
+    };
+    assert_eq!(links("freen"), ["freenet:A/search", "freenet:B/blog"]);
+    assert!(links("freen ").is_empty());
+    assert_eq!(links("soup rec"), ["freenet:A/cook"]);
+    // A prefix match counts half a typed match.
+    let full = query_built(&c.out(), "cook search", 10, NOW).unwrap();
+    let pre = query_built(&c.out(), "cook sea", 10, NOW).unwrap();
+    let score =
+        |r: &BuiltResults, link: &str| r.hits.iter().find(|h| h.doc.link == link).unwrap().score;
+    let (f, p) = (
+        score(&full, "freenet:A/search"),
+        score(&pre, "freenet:A/search"),
+    );
+    assert!((p - 0.5 * f).abs() < 1e-5, "{p} vs {f}");
+
+    // A missing prefix shard marks the result stale; the typed terms still match.
+    std::fs::remove_file(c.out().join("p/0")).unwrap();
+    let r = query_built(&c.out(), "freenet", 10, NOW).unwrap();
+    assert!(r.stale);
+    assert_eq!(r.hits.len(), 2);
 }
