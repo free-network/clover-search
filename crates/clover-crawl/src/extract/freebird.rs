@@ -744,7 +744,7 @@ mod tests {
         for (g, id) in GENERATIONS.iter().zip(directory_ids()) {
             match node.get(&id, true).await {
                 Ok(Some(f)) => {
-                    let kind = kind_of(f.code_hash.as_deref().unwrap());
+                    let kind = kind_of(f.code.as_ref().map(|c| c.hash.as_str()).unwrap());
                     let (_, listed) = extract_directory(&f.state).unwrap();
                     println!("directory {g:?} {id}: {kind:?}, {} bytes, {} authors", f.state.len(), listed.len());
                     if authors.is_empty() {
@@ -765,7 +765,7 @@ mod tests {
                 match node.get(&id, true).await {
                     Ok(Some(f)) => {
                         feeds += 1;
-                        let kind = kind_of(f.code_hash.as_deref().unwrap());
+                        let kind = kind_of(f.code.as_ref().map(|c| c.hash.as_str()).unwrap());
                         let (out, follows) = extract_feed(&id, a, &f.state).unwrap();
                         let peeps = out.docs.iter().filter(|d| d.kind == DocKind::Peep).count();
                         let stored = ciborium::from_reader::<FeedState, _>(&f.state[..]).unwrap().posts.posts.len();

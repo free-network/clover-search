@@ -514,7 +514,7 @@ mod tests {
             .await
             .unwrap()
             .expect("official room not found");
-        assert_eq!(room.code_hash.as_deref(), Some(code_hash.as_str()));
+        assert_eq!(room.code.as_ref().map(|c| c.hash.as_str()), Some(code_hash.as_str()));
         let ex = extract_room(&owner, &id, &room.state).unwrap();
         for d in &ex.docs {
             println!(

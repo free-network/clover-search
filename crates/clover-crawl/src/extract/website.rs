@@ -442,7 +442,7 @@ mod tests {
         for a in &out.app_code {
             let key = ContractKey::from_params(a.code_hash.clone(), Parameters::from(vec![])).unwrap();
             if let Ok(Some(f)) = node.get(&key.encoded_contract_id(), true).await {
-                assert_eq!(f.code_hash.as_deref(), Some(a.code_hash.as_str()), "{a:?}");
+                assert_eq!(f.code.as_ref().map(|c| c.hash.as_str()), Some(a.code_hash.as_str()), "{a:?}");
                 confirmed += 1;
             }
         }
