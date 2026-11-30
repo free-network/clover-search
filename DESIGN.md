@@ -68,7 +68,7 @@ Workspace crates (Rust; River and Freebird provide Rust types):
 |---|---|
 | `clover-index` | Index format, tokenizer, query and ranking. Used by the builder, the CLI and the UI (compiled to wasm), so all three rank identically |
 | `clover-crawl` | Frontier, fetcher, extractors, SQLite stores (crawl and processed), tantivy (doc text, BM25) |
-| `clover-search` (bin, in `crates/clover`) | `crawl`, `reprocess`, `migrate-layout`, `build`, `publish`, `query` (local), `seeds`, `sources`, `blobs` |
+| `clover-search` (bin, in `crates/clover`) | `crawl`, `reprocess`, `migrate-layout`, `build`, `publish`, `query` (local), `seeds`, `sources`, `blobs`; run as services by the NixOS module in `nix/module.nix` (§5 "Operations") |
 | `clover-ui` | Dioxus search UI, deployed with `deploy-tool` from `~/freenet-shared` (`type = "dioxus"`) |
 | `signed-shard-contract` | Lives in `~/freenet-shared`; reusable by other publishers |
 
@@ -423,7 +423,9 @@ pure-Rust `ruzstd`. Both use the same format.
   changed, with `version = build time`. The manifest changes on every build.
 * The manifest goes last.
 * A shard is re-published periodically even when unchanged, to keep it
-  resident; the interval is tuned once real eviction behaviour is observed.
+  resident (`publish --republish-older-than`; the NixOS module defaults to
+  `3d`, see "Operations"); the interval is tuned once real eviction
+  behaviour is observed.
 
 **Consistency.** Shards update one by one, not atomically. Each payload
 carries its own generation, and the manifest lists the generation it expects
@@ -475,6 +477,41 @@ segments over HTTP range requests, but that doesn't carry over to Freenet:
   their terms' postings changed.
 * **A large client.** The UI would ship the whole tantivy engine as wasm,
   where it currently needs only a small decoder and ranker.
+
+### Operations
+
+The flake's NixOS module (`nixosModules.default`, `nix/module.nix`,
+`services.clover-search`) runs the pipeline as system units under one user
+(user decision, 2026-11-30: recurring crawl + publish):
+
+| Unit | When | Runs |
+|---|---|---|
+| `clover-search-crawl.service` | always (`Restart=on-failure`, 60 s) | `crawl --seeds <seedsFile>` (no `--once`) |
+| `clover-search-publish.timer` | `publishSchedule`, default daily | `build`, then `publish --key %d/signing-key --republish-older-than 3d` |
+| `clover-search-sources.timer` | `sourcesSearch.schedule`, default weekly; only with `environmentFile` | `sources search --limit 10` |
+
+* **Secrets stay out of the store.** The signing key is passed with
+  `LoadCredential=` and `GITHUB_TOKEN` with `EnvironmentFile=`; systemd reads
+  both as root, so they can be root-only files. Store paths are rejected.
+* **Build runs while the crawler writes.** `build` opens the tantivy index
+  with a reader only (`Index::open_in_dir` + `reader()`; no `IndexWriter`, so
+  no writer lock) and reads `processed.sqlite` (WAL, so the crawler's writes
+  don't block it). Tantivy's meta lock keeps the crawler's segment GC from
+  deleting files while the reader opens them. The write order per fetch
+  (tantivy before the processed database) means a build can see a doc in
+  tantivy without its doc row yet; it is counted as `not_in_store` and left
+  out until the next build. `build` and `publish` run one after the other in
+  one unit, so `publish` never reads a half-written build dir.
+* **`sources search` needs the crawler stopped.** It opens a tantivy
+  `IndexWriter`, and the crawler holds the index's single writer lock for its
+  whole run. The sources unit has `Conflicts=` with the crawler (systemd
+  stops the crawler first) and starts it again in `ExecStopPost=`, whether
+  the search succeeded or not. Stopping the crawler is safe: per-fetch
+  writes are ordered so that an interrupted fetch only leaves that
+  contract's processed data stale until it is fetched again (§3).
+* **Node outages** don't fail the crawler (it pauses, §3 "Fetching"); a
+  `publish` that can't reach the node fails the unit, and the next run
+  catches up (`Persistent=true`).
 
 ## 6. Query path (in `clover-ui`, shared with `clover-search query`)
 
@@ -736,3 +773,20 @@ Smaller choices made during implementation and accepted in bulk
 * The blocklist is applied by contract id when crawling, and by author when
   building.
 * `--once` stops when nothing is due.
+
+**Operations (NixOS module, 2026-11-30, awaiting approval)**
+* System units with a configurable `user`, not user units or home-manager:
+  the machine has no home-manager, and the Freenet node only needs to be
+  reachable on 127.0.0.1:7509, whoever runs it. The default user
+  `clover-search` is created as a system user with data in
+  `/var/lib/clover-search`; set `user` and `dataDir` to reuse an existing
+  data dir.
+* Publish daily; re-publish unchanged shards older than 3 days, so each
+  unchanged shard is PUT again every 3–4 days.
+* `sources search` weekly, 10 contracts per run (the CLI default), and only
+  when `environmentFile` is set.
+* `sources search` stops the crawler for its run and starts it afterwards
+  (`Conflicts=` + `ExecStopPost=`); this also starts a crawler that was
+  stopped by hand.
+* `build` and `publish` share one oneshot unit; a failed build skips the
+  publish.
