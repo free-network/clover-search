@@ -17,7 +17,7 @@ use crate::classify::{self, Kind, classify};
 use crate::extract::{
     Alias, Discovered, Doc, Extracted, freenames, generic, links, unknown, website,
 };
-use crate::node::{Fetched, Node};
+use crate::node::{Fetched, Node, is_unavailable};
 use crate::seeds::parse_id;
 use crate::store::{Due, FetchOutcome, Status, Store};
 use crate::text_index::{TextIndex, doc_kind_str};
@@ -35,6 +35,8 @@ pub trait Fetcher {
     fn get(&self, id: &str, with_code: bool) -> impl Future<Output = Result<Option<Fetched>>>;
     /// Instance ids of every contract the node hosts.
     fn hosted(&self) -> impl Future<Output = Result<Vec<String>>>;
+    /// Check that the node is reachable again after a [`NodeUnavailable`](crate::node::NodeUnavailable).
+    fn probe(&self) -> impl Future<Output = Result<()>>;
 }
 
 impl Fetcher for Node {
@@ -44,6 +46,48 @@ impl Fetcher for Node {
 
     fn hosted(&self) -> impl Future<Output = Result<Vec<String>>> {
         Node::hosted(self)
+    }
+
+    fn probe(&self) -> impl Future<Output = Result<()>> {
+        Node::probe(self)
+    }
+}
+
+/// Retry interval while the node is unreachable: doubling from the first to the last.
+const NODE_RETRY_FIRST: Duration = Duration::from_secs(5);
+const NODE_RETRY_MAX: Duration = Duration::from_secs(5 * 60);
+
+/// Probe the node until it answers, backing off from 5 s to 5 min. Errors other than
+/// [`NodeUnavailable`](crate::node::NodeUnavailable) end the crawl.
+async fn wait_for_node<F: Fetcher>(fetcher: &F, cause: &anyhow::Error) -> Result<()> {
+    let mut wait = NODE_RETRY_FIRST;
+    warn!(retry_in_s = wait.as_secs(), "{cause:#}; pausing the crawl");
+    loop {
+        tokio::time::sleep(wait).await;
+        match fetcher.probe().await {
+            Ok(()) => {
+                info!("node reachable again; resuming the crawl");
+                return Ok(());
+            }
+            Err(e) if is_unavailable(&e) => {
+                wait = (wait * 2).min(NODE_RETRY_MAX);
+                warn!(retry_in_s = wait.as_secs(), "{e:#}");
+            }
+            Err(e) => return Err(e.context("probing the node")),
+        }
+    }
+}
+
+/// Run `op` against the node, pausing through outages until it gets an answer.
+async fn through_outages<F: Fetcher, T, Fut: Future<Output = Result<T>>>(
+    fetcher: &F,
+    mut op: impl FnMut() -> Fut,
+) -> Result<T> {
+    loop {
+        match op().await {
+            Err(e) if is_unavailable(&e) => wait_for_node(fetcher, &e).await?,
+            other => return other,
+        }
     }
 }
 
@@ -161,14 +205,23 @@ pub async fn crawl<F: Fetcher>(
     let mut busy: HashSet<String> = HashSet::new();
     let budget_left = |started: usize| opts.max_fetches.is_none_or(|max| started < max);
     let mut next_refresh = Instant::now();
+    // Set when a fetch found the node unreachable: start nothing new, let the fetches in
+    // flight finish, then wait for the node.
+    let mut outage: Option<anyhow::Error> = None;
 
     loop {
-        if Instant::now() >= next_refresh {
-            seed_from_node(c.store, fetcher).await?;
+        if in_flight.is_empty()
+            && let Some(cause) = outage.take()
+        {
+            wait_for_node(fetcher, &cause).await?;
+        }
+        if outage.is_none() && Instant::now() >= next_refresh {
+            let store: &Store = c.store;
+            through_outages(fetcher, move || seed_from_node(store, fetcher)).await?;
             next_refresh = Instant::now() + NODE_CACHE_REFRESH;
         }
         let free = opts.concurrency - in_flight.len();
-        if free > 0 && budget_left(started) {
+        if outage.is_none() && free > 0 && budget_left(started) {
             for due in c.store.due(unix_now(), free + busy.len())? {
                 if in_flight.len() == opts.concurrency || !budget_left(started) {
                     break;
@@ -185,6 +238,9 @@ pub async fn crawl<F: Fetcher>(
         }
 
         let Some((due, result)) = in_flight.next().await else {
+            if outage.is_some() {
+                continue;
+            }
             if !budget_left(started) || opts.once {
                 break;
             }
@@ -198,7 +254,16 @@ pub async fn crawl<F: Fetcher>(
             continue;
         };
         busy.remove(&due.id);
-        c.handle(due, result)?;
+        match result {
+            // Not the contract's fault: it stays due with its failure count, and the fetch
+            // doesn't count against the budget.
+            Err(e) if is_unavailable(&e) => {
+                debug!(id = %due.id, "not fetched: node unreachable");
+                started -= 1;
+                outage.get_or_insert(e);
+            }
+            result => c.handle(due, result)?,
+        }
     }
     Ok(c.stats)
 }
@@ -602,10 +667,36 @@ mod tests {
         params: HashMap<String, Vec<u8>>,
         calls: RefCell<Vec<(String, bool)>>,
         hosted: Vec<String>,
+        /// Node outage: this many GETs, node-cache queries and probes (counted together)
+        /// fail with `NodeUnavailable`.
+        down_for: std::cell::Cell<usize>,
+        /// Calls that still succeed before the outage of `down_for` starts.
+        up_for: std::cell::Cell<usize>,
+        probes: std::cell::Cell<usize>,
+    }
+
+    impl FakeNode {
+        fn down(&self) -> Result<()> {
+            if self.up_for.get() > 0 {
+                self.up_for.set(self.up_for.get() - 1);
+                return Ok(());
+            }
+            let n = self.down_for.get();
+            if n == 0 {
+                return Ok(());
+            }
+            self.down_for.set(n - 1);
+            Err(crate::node::NodeUnavailable {
+                url: "ws://fake".into(),
+                reason: "connection refused".into(),
+            }
+            .into())
+        }
     }
 
     impl Fetcher for FakeNode {
         async fn get(&self, id: &str, with_code: bool) -> Result<Option<Fetched>> {
+            self.down()?;
             self.calls.borrow_mut().push((id.to_string(), with_code));
             match self.states.get(id) {
                 None => bail!("connection reset"),
@@ -626,7 +717,45 @@ mod tests {
         }
 
         async fn hosted(&self) -> Result<Vec<String>> {
+            self.down()?;
             Ok(self.hosted.clone())
+        }
+
+        async fn probe(&self) -> Result<()> {
+            self.probes.set(self.probes.get() + 1);
+            self.down()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn node_outage_pauses_without_failing_contracts() {
+        let (a, b, missing) = (id(1), id(2), id(3));
+        let mut e = env();
+        let mut node = FakeNode::default();
+        for x in [&a, &b, &missing] {
+            e.store.add_seed(x).unwrap();
+        }
+        node.states.insert(a.clone(), Some(Vec::new()));
+        node.states.insert(b.clone(), Some(Vec::new()));
+        // Down for the node-cache query and two probes; the third probe gets through.
+        node.down_for.set(3);
+        let stats = e.crawl(&node).await;
+        assert_eq!(node.probes.get(), 3);
+        assert_eq!((stats.fetched, stats.failed), (2, 1));
+        assert_eq!(e.store.status(&a).unwrap(), Some(Status::Ok));
+        // A per-request error still backs off the contract.
+        assert_eq!(e.store.status(&missing).unwrap(), Some(Status::Failed));
+
+        // Down mid-crawl: the GETs that hit the outage are retried, nothing fails.
+        e.store.reschedule_all(0).unwrap();
+        node.states.insert(a.clone(), Some(b"v2".to_vec()));
+        node.states.insert(missing.clone(), Some(Vec::new()));
+        node.up_for.set(2);
+        node.down_for.set(4);
+        let stats = e.crawl(&node).await;
+        assert_eq!(stats.failed, 0);
+        for x in [&a, &b, &missing] {
+            assert_eq!(e.store.status(x).unwrap(), Some(Status::Ok), "{x}");
         }
     }
 
