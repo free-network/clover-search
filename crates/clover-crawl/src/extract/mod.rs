@@ -2,6 +2,8 @@
 //! Each kind lives in its own module and exposes
 //! `pub fn extract(state: &[u8], params: &[u8]) -> anyhow::Result<Extracted>`.
 
+pub mod freenames;
+
 use serde::{Deserialize, Serialize};
 
 /// One searchable item inside a contract (a page, a peep, a profile, a room).
