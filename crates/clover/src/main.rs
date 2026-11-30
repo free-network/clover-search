@@ -84,7 +84,7 @@ enum Command {
     Query {
         #[arg(required = true)]
         terms: Vec<String>,
-        /// Search a `clover build` output instead, ranked exactly like the UI.
+        /// Search a `clover-search build` output instead, ranked exactly like the UI.
         #[arg(long)]
         built: Option<PathBuf>,
     },
@@ -107,7 +107,7 @@ enum Command {
         /// Build and publish state.
         #[arg(long, default_value = "data/build.sqlite")]
         build_db: PathBuf,
-        /// ed25519 signing key file (from `clover keygen`).
+        /// ed25519 signing key file (from `clover-search keygen`).
         #[arg(long, env = "CLOVER_SIGNING_KEY")]
         key: PathBuf,
         /// signed-shard-contract wasm (raw module), e.g. freenet-shared's
@@ -121,7 +121,7 @@ enum Command {
         #[arg(long, value_parser = clover_crawl::publish::parse_duration)]
         republish_older_than: Option<Duration>,
     },
-    /// Create a new signing key file for `clover publish`.
+    /// Create a new signing key file for `clover-search publish`.
     Keygen { path: PathBuf },
 }
 

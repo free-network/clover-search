@@ -84,7 +84,7 @@ pub fn App() -> Element {
     let q = query();
 
     rsx! {
-        document::Title { if home { "clover — search Freenet" } else { "{q} — clover" } }
+        document::Title { if home { "clover-search — search Freenet" } else { "{q} — clover-search" } }
         document::Link { rel: "icon", href: FAVICON }
         style { {CSS} }
         div { class: if home { "page home" } else { "page" },
@@ -100,7 +100,7 @@ pub fn App() -> Element {
                         query.set(String::new());
                     },
                     Clover { class: "logo", stem: true }
-                    span { "clo" span { class: "accent", "ver" } }
+                    span { "clo" span { class: "accent", "ver" } "-search" }
                 }
                 if home {
                     p { class: "tagline", "Full-text search for Freenet, answered by your own node." }

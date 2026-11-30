@@ -1,4 +1,4 @@
-//! `clover publish` and `clover keygen`: sign the shards of a build and PUT the changed
+//! `clover-search publish` and `clover-search keygen`: sign the shards of a build and PUT the changed
 //! ones into Freenet as `signed-shard-contract` instances (DESIGN §5), manifest last.
 
 use std::io::Write;

@@ -1,4 +1,4 @@
-//! `clover query --built <dir>`: the UI's two-stage query (DESIGN §6) over the shard
+//! `clover-search query --built <dir>`: the UI's two-stage query (DESIGN §6) over the shard
 //! files of a build output, reading only the shards each step asks for.
 
 use std::collections::HashMap;

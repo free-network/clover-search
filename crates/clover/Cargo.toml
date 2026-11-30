@@ -1,5 +1,5 @@
 [package]
-name = "clover"
+name = "clover-search"
 edition.workspace = true
 version.workspace = true
 license = "AGPL-3.0-or-later"

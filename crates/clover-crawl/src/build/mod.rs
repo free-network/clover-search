@@ -1,4 +1,4 @@
-//! `clover build`: turn the crawl (SQLite store + tantivy index) into the published
+//! `clover-search build`: turn the crawl (SQLite store + tantivy index) into the published
 //! shard payloads of DESIGN §5 — `manifest`, `t/<i>`, `f/<k>`, `d/<j>` — plus a JSON
 //! build report.
 //!

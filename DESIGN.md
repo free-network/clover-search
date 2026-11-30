@@ -67,7 +67,7 @@ Workspace crates (Rust; River and Freebird provide Rust types):
 |---|---|
 | `clover-index` | Index format, tokenizer, query and ranking. Used by the builder, the CLI and the UI (compiled to wasm), so all three rank identically |
 | `clover-crawl` | Frontier, fetcher, extractors, SQLite store (crawl state), tantivy (doc text, BM25) |
-| `clover` (bin) | `crawl`, `build`, `publish`, `query` (local), `seeds` |
+| `clover-search` (bin, in `crates/clover`) | `crawl`, `build`, `publish`, `query` (local), `seeds` |
 | `clover-ui` | Dioxus search UI, deployed with `deploy-tool` from `~/freenet-shared` (`type = "dioxus"`) |
 | `signed-shard-contract` | Lives in `~/freenet-shared`; reusable by other publishers |
 
@@ -260,8 +260,8 @@ key is compiled into the UI and documented in `FREENET.md`.
 
 * It stores the doc text and computes the corpus statistics and BM25 scores,
   so we don't write our own.
-* `clover query` runs against it for local testing.
-* To emit term shards, `clover build` walks tantivy's term dictionary and
+* `clover-search query` runs against it for local testing.
+* To emit term shards, `clover-search build` walks tantivy's term dictionary and
   postings and scores each posting with tantivy's BM25 weight.
 * `clover-index` defines the tokenizer, and the builder registers it in
   tantivy through `tantivy-tokenizer-api`. Builder and UI therefore split text
@@ -284,7 +284,7 @@ segments over HTTP range requests, but that doesn't carry over to Freenet:
 * **A large client.** The UI would ship the whole tantivy engine as wasm,
   where it currently needs only a small decoder and ranker.
 
-## 6. Query path (in `clover-ui`, shared with `clover query`)
+## 6. Query path (in `clover-ui`, shared with `clover-search query`)
 
 1. GET `manifest` (cached by the UI).
 2. Tokenize the query with the same tokenizer as the builder. Terms map to
@@ -299,6 +299,8 @@ segments over HTTP range requests, but that doesn't carry over to Freenet:
 A typical one-to-three-term query costs 1 + ≤3 + ≤n_factor_shards + ≤20 GETs.
 Factor shards are tiny, so there are few of them. Fetched shards are cached
 for the session.
+
+**Name.** The product is called **clover-search**: that is the UI wordmark, the page title and the CLI binary. Internal crates keep the `clover-*` names.
 
 **Look.** A reddish palette with clover motifs (logo, accents, result
 bullets), on a background that flows red → white → green.
@@ -342,7 +344,7 @@ contracts the network routed through our node, so they reach well beyond our
 own links. (`NodeQuery::NeighborHostingInfo` would also list neighbours'
 contracts, but the node doesn't implement it yet.)
 
-`clover seeds add <id|link>` adds more seeds by hand.
+`clover-search seeds add <id|link>` adds more seeds by hand.
 
 ## 8. Policy
 
@@ -360,11 +362,11 @@ contracts, but the node doesn't implement it yet.)
 
 1. `clover-index` (format, tokenizer, ranking) with a self-check;
    `clover-crawl` with the SQLite store and the website extractor;
-   `clover crawl` and `clover query` working locally against our node.
+   `clover-search crawl` and `clover-search query` working locally against our node.
 2. Freebird extractors (directory, feed, inbox).
 3. River room extractor (name and description).
-4. `signed-shard-contract` in `~/freenet-shared`, plus `clover build` and
-   `clover publish`.
+4. `signed-shard-contract` in `~/freenet-shared`, plus `clover-search build` and
+   `clover-search publish`.
 5. `clover-ui`, deployed with `deploy-tool`.
 6. Later: the Delta extractor, Atlas descriptor export, several indexers with
    a client-side trust list, prefix search.
