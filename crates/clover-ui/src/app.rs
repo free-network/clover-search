@@ -259,7 +259,7 @@ pub fn App() -> Element {
                         query.set(String::new());
                     },
                     Clover { class: "logo", stem: true }
-                    span { "clo" span { class: "accent", "ver" } "-search" }
+                    span { "clo" span { class: "accent", "ver" } "-se" span { class: "accent-green", "arch" } }
                 }
                 if home {
                     p { class: "tagline", "Full-text search for Freenet, answered by your own node." }

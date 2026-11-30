@@ -653,7 +653,8 @@ another publisher's index by knowing nothing but its verifying key.
 **Look.** A reddish palette with clover motifs (logo, accents, result
 bullets), on a background that flows red → white → green. The keyboard
 focus ring is the palette's green (at least 4.9:1 against every background,
-light and dark).
+light and dark). The wordmark is clo·**ver** (red)·-se·**arch** (the same
+green).
 
 Tokenizer: Unicode word segmentation (`unicode-segmentation`), lowercasing,
 NFKC, and the English Snowball stemmer applied to every pure-ASCII token, with
