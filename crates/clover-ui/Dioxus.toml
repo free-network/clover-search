@@ -1,0 +1,9 @@
+[application]
+name = "clover-ui"
+default_platform = "web"
+out_dir = "dist"
+asset_dir = "assets"
+
+# deploy-tool passes `--base-path /v1/contract/web/<web container id>/`.
+[web.app]
+title = "clover-search — search Freenet"

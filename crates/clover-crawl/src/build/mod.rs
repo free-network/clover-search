@@ -1,0 +1,631 @@
+//! `clover-search build`: turn the crawl (SQLite store + tantivy index) into the published
+//! shard payloads of DESIGN §5 — `manifest`, `t/<i>`, `f/<k>`, `d/<j>` — plus a JSON
+//! build report.
+//!
+//! * Term shards are read straight from tantivy's term dictionaries and postings, every
+//!   posting scored with tantivy's own BM25 weight. A term's score for a doc is the sum
+//!   over the text fields that use the clover tokenizer (what tantivy's multi-field query
+//!   does), quantized on the global log scale of `clover_index::quantize_score`.
+//! * PageRank over `edges` goes into the factor shards.
+//! * Docs are excluded when their contract or author is blocklisted, or when the store
+//!   has no doc row for them (noindex docs never get one).
+
+pub mod pagerank;
+pub mod sizing;
+pub mod state;
+
+mod local_query;
+
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail, ensure};
+use clover_index::{
+    DocKind, DocMeta, DocShard, FactorShard, Factors, MANIFEST_SHARD, Manifest, Postings,
+    TOKENIZER_VERSION, TermShard, Weights, doc_shard_name, doc_shard_of, encode, factor_shard_name,
+    factor_shard_of, quantize_pagerank, quantize_score, term_shard_name, term_shard_of,
+};
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+use tantivy::postings::Postings as _;
+use tantivy::query::Bm25Weight;
+use tantivy::schema::{Field, FieldType, IndexRecordOption, Schema, Value};
+use tantivy::{DocAddress, DocSet, Index, Searcher, TERMINATED, TantivyDocument, Term};
+
+pub use local_query::{BuiltHit, BuiltResults, query_built};
+pub use state::{BuildState, Counts};
+
+/// Name of the tokenizer `text_index` registers for full-text fields; fields indexed
+/// with it are the ones turned into term shards.
+const CLOVER_TOKENIZER: &str = "clover";
+
+/// Snippets are the start of the doc text, whitespace collapsed, at most this many chars.
+pub const SNIPPET_CHARS: usize = 200;
+
+/// Name of the build report in the output directory.
+pub const REPORT_FILE: &str = "report.json";
+
+pub struct Options<'a> {
+    /// Crawl store (SQLite).
+    pub db: &'a Path,
+    /// Crawl tantivy index.
+    pub index_dir: &'a Path,
+    /// Output directory; replaced if it holds a previous build.
+    pub out: &'a Path,
+    /// Unix milliseconds; the manifest's `built_at` and the publish version.
+    pub now_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Report {
+    pub generation: u64,
+    pub built_at: u64,
+    pub n_docs: u64,
+    pub n_terms: u64,
+    pub avgdl: f32,
+    pub score_max: f32,
+    pub excluded: Excluded,
+    pub term_shards: KindReport,
+    pub factor_shards: KindReport,
+    pub doc_shards: KindReport,
+    /// Every payload file by shard name, manifest included.
+    pub shards: BTreeMap<String, ShardReport>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Excluded {
+    pub blocked_contract: u64,
+    pub blocked_author: u64,
+    /// In tantivy but without a doc row in the store (noindex, or removed since).
+    pub not_in_store: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KindReport {
+    pub count: u32,
+    pub total_bytes: u64,
+    pub p95_bytes: u64,
+    pub max_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShardReport {
+    pub bytes: u64,
+    /// BLAKE3 of the payload file, hex.
+    pub hash: String,
+}
+
+/// BLAKE3 hex of a shard payload, as recorded in the report and by the publisher.
+pub fn payload_hash(payload: &[u8]) -> String {
+    blake3::hash(payload).to_hex().to_string()
+}
+
+/// Everything the crawl store contributes.
+struct StoreData {
+    /// doc_id → contract id, for every doc with a doc row.
+    docs: HashMap<u64, String>,
+    blocked_contracts: HashSet<String>,
+    blocked_authors: HashSet<String>,
+    contracts: Vec<String>,
+    edges: Vec<(String, String)>,
+    /// contract id → best source repo URL.
+    sources: HashMap<String, String>,
+    /// contract id → alias names, sorted.
+    aliases: HashMap<String, Vec<String>>,
+}
+
+const REQUIRED_TABLES: [&str; 6] = [
+    "docs",
+    "contracts",
+    "edges",
+    "blocklist",
+    "sources",
+    "aliases",
+];
+
+fn load_store(path: &Path) -> Result<StoreData> {
+    ensure!(
+        path.exists(),
+        "crawl store {} does not exist",
+        path.display()
+    );
+    let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let missing: Vec<&str> = REQUIRED_TABLES
+        .iter()
+        .copied()
+        .filter(|t| {
+            conn.query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                [t],
+                |_| Ok(()),
+            )
+            .is_err()
+        })
+        .collect();
+    if !missing.is_empty() {
+        bail!(
+            "crawl store {} lacks table(s) {} — run a crawler that creates them",
+            path.display(),
+            missing.join(", ")
+        );
+    }
+
+    let mut stmt = conn.prepare("SELECT doc_id, contract_id FROM docs")?;
+    let docs = stmt
+        .query_map([], |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let strings = |sql: &str| -> Result<Vec<String>> {
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    };
+    let blocked_contracts =
+        strings("SELECT contract_id FROM blocklist WHERE contract_id IS NOT NULL")?
+            .into_iter()
+            .collect();
+    let blocked_authors = strings("SELECT author FROM blocklist WHERE author IS NOT NULL")?
+        .into_iter()
+        .collect();
+    let contracts = strings("SELECT id FROM contracts ORDER BY id")?;
+    let mut stmt = conn.prepare("SELECT src_contract, dst_contract FROM edges")?;
+    let edges = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+
+    // Best source per contract, as the crawler picks it (`Store::best_source`): highest
+    // confidence, then method known > code-search > atlas > site-links, then the smallest
+    // URL. The rows come best first; the first one per contract wins.
+    let mut sources: HashMap<String, String> = HashMap::new();
+    let mut stmt = conn.prepare(
+        "SELECT contract_id, repo_url, confidence, method FROM sources
+         ORDER BY contract_id,
+            CASE confidence WHEN 'high' THEN 0 WHEN 'medium' THEN 1 WHEN 'low' THEN 2 END,
+            CASE method WHEN 'known' THEN 0 WHEN 'code-search' THEN 1
+                        WHEN 'atlas' THEN 2 WHEN 'site-links' THEN 3 END,
+            repo_url",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    })?;
+    for row in rows {
+        let (contract, url, confidence, method) = row?;
+        ensure!(
+            ["high", "medium", "low"].contains(&confidence.as_str()),
+            "sources: unknown confidence {confidence:?}"
+        );
+        ensure!(
+            ["known", "code-search", "atlas", "site-links"].contains(&method.as_str()),
+            "sources: unknown method {method:?}"
+        );
+        sources.entry(contract).or_insert(url);
+    }
+
+    let mut aliases: HashMap<String, Vec<String>> = HashMap::new();
+    let mut stmt =
+        conn.prepare("SELECT DISTINCT target, name FROM aliases ORDER BY target, name")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)))?;
+    for row in rows {
+        let (target, name) = row?;
+        aliases.entry(target).or_default().push(name);
+    }
+
+    Ok(StoreData {
+        docs,
+        blocked_contracts,
+        blocked_authors,
+        contracts,
+        edges,
+        sources,
+        aliases,
+    })
+}
+
+fn field(schema: &Schema, name: &str) -> Result<Field> {
+    schema
+        .get_field(name)
+        .with_context(|| format!("tantivy index has no field {name:?}"))
+}
+
+/// Text fields indexed with the clover tokenizer.
+fn text_fields(schema: &Schema) -> Vec<Field> {
+    schema
+        .fields()
+        .filter(|(_, entry)| match entry.field_type() {
+            FieldType::Str(opts) => opts
+                .get_indexing_options()
+                .is_some_and(|i| i.tokenizer() == CLOVER_TOKENIZER),
+            _ => false,
+        })
+        .map(|(f, _)| f)
+        .collect()
+}
+
+fn parse_kind(s: &str) -> Result<DocKind> {
+    Ok(match s {
+        "page" => DocKind::Page,
+        "peep" => DocKind::Peep,
+        "profile" => DocKind::Profile,
+        "room" => DocKind::Room,
+        other => bail!("unknown doc kind {other:?} in the tantivy index"),
+    })
+}
+
+/// Start of `text`, whitespace collapsed, at most [`SNIPPET_CHARS`] chars.
+pub fn snippet(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = 0;
+    for word in text.split_whitespace() {
+        let sep = usize::from(!out.is_empty());
+        let len = word.chars().count();
+        if chars + sep + len > SNIPPET_CHARS {
+            if out.is_empty() {
+                out.extend(word.chars().take(SNIPPET_CHARS));
+            }
+            break;
+        }
+        if sep == 1 {
+            out.push(' ');
+        }
+        out.push_str(word);
+        chars += sep + len;
+    }
+    out
+}
+
+struct Corpus {
+    docs: BTreeMap<u32, (DocMeta, Factors)>,
+    /// term → doc → summed BM25.
+    scores: HashMap<String, HashMap<u32, f32>>,
+    avgdl: f32,
+    excluded: Excluded,
+}
+
+fn read_corpus(searcher: &Searcher, schema: &Schema, store: &StoreData) -> Result<Corpus> {
+    let f_doc_id = field(schema, "doc_id")?;
+    let f_contract = field(schema, "contract_id")?;
+    let f_title = field(schema, "title")?;
+    let f_text = field(schema, "text")?;
+    let f_link = field(schema, "link")?;
+    let f_kind = field(schema, "kind")?;
+    let f_ts = field(schema, "ts")?;
+    let f_author = field(schema, "author")?;
+    let fields = text_fields(schema);
+    ensure!(
+        !fields.is_empty(),
+        "tantivy index has no field using the {CLOVER_TOKENIZER:?} tokenizer"
+    );
+
+    let pagerank = pagerank::pagerank(
+        store.contracts.iter().map(String::as_str),
+        store.edges.iter().map(|(s, d)| (s.as_str(), d.as_str())),
+    );
+
+    // Pass 1: stored fields → doc metadata, and each segment's local doc → our doc id.
+    let mut excluded = Excluded::default();
+    let mut docs: BTreeMap<u32, (DocMeta, Factors)> = BTreeMap::new();
+    let mut seg_ids: Vec<Vec<Option<u32>>> = Vec::new();
+    for (seg_ord, seg) in searcher.segment_readers().iter().enumerate() {
+        let mut ids = vec![None; seg.max_doc() as usize];
+        for local in 0..seg.max_doc() {
+            if seg.is_deleted(local) {
+                continue;
+            }
+            let d: TantivyDocument = searcher.doc(DocAddress::new(seg_ord as u32, local))?;
+            let text = |f| d.get_first(f).and_then(|v| v.as_str()).map(str::to_owned);
+            let doc_id = d
+                .get_first(f_doc_id)
+                .and_then(|v| v.as_u64())
+                .context("tantivy doc without doc_id")?;
+            let contract = text(f_contract)
+                .with_context(|| format!("tantivy doc {doc_id} without contract_id"))?;
+            let author = text(f_author);
+            let Some(store_contract) = store.docs.get(&doc_id) else {
+                excluded.not_in_store += 1;
+                continue;
+            };
+            ensure!(
+                *store_contract == contract,
+                "doc {doc_id}: tantivy says contract {contract}, the store says {store_contract}"
+            );
+            if store.blocked_contracts.contains(&contract) {
+                excluded.blocked_contract += 1;
+                continue;
+            }
+            if author
+                .as_ref()
+                .is_some_and(|a| store.blocked_authors.contains(a))
+            {
+                excluded.blocked_author += 1;
+                continue;
+            }
+            let id = u32::try_from(doc_id)
+                .with_context(|| format!("doc id {doc_id} does not fit the u32 format"))?;
+            let kind =
+                parse_kind(&text(f_kind).with_context(|| format!("doc {doc_id} without kind"))?)?;
+            let ts = d.get_first(f_ts).and_then(|v| v.as_u64());
+            let meta = DocMeta {
+                link: text(f_link).with_context(|| format!("doc {doc_id} without link"))?,
+                title: text(f_title).unwrap_or_default(),
+                snippet: snippet(&text(f_text).unwrap_or_default()),
+                kind,
+                ts,
+                author,
+                source: store.sources.get(&contract).cloned(),
+                aliases: store.aliases.get(&contract).cloned().unwrap_or_default(),
+            };
+            let factors = Factors {
+                pagerank: quantize_pagerank(pagerank.get(&contract).copied().unwrap_or(0.0)),
+                kind,
+                ts,
+            };
+            ensure!(
+                docs.insert(id, (meta, factors)).is_none(),
+                "doc id {id} is indexed twice in tantivy"
+            );
+            ids[local as usize] = Some(id);
+        }
+        seg_ids.push(ids);
+    }
+
+    // Pass 2: every posting of every clover-tokenized field, scored with tantivy's BM25.
+    let mut scores: HashMap<String, HashMap<u32, f32>> = HashMap::new();
+    let mut weights: HashMap<(Field, String), Bm25Weight> = HashMap::new();
+    let mut tokens = 0u64;
+    for &field in &fields {
+        tokens += tantivy::query::Bm25StatisticsProvider::total_num_tokens(searcher, field)?;
+        for (seg, ids) in searcher.segment_readers().iter().zip(&seg_ids) {
+            let inverted = seg.inverted_index(field)?;
+            let norms = seg.get_fieldnorms_reader(field)?;
+            let mut terms = inverted.terms().stream()?;
+            while terms.advance() {
+                let term = std::str::from_utf8(terms.key())
+                    .context("non-UTF-8 term in a text field")?
+                    .to_owned();
+                let mut postings = inverted
+                    .read_postings_from_terminfo(terms.value(), IndexRecordOption::WithFreqs)?;
+                let w = match weights.entry((field, term.clone())) {
+                    Entry::Occupied(e) => e.into_mut(),
+                    Entry::Vacant(e) => e.insert(Bm25Weight::for_terms(
+                        searcher,
+                        &[Term::from_field_text(field, &term)],
+                    )?),
+                };
+                let mut local = postings.doc();
+                while local != TERMINATED {
+                    if let Some(id) = ids[local as usize] {
+                        let s = w.score(norms.fieldnorm_id(local), postings.term_freq());
+                        *scores
+                            .entry(term.clone())
+                            .or_default()
+                            .entry(id)
+                            .or_default() += s;
+                    }
+                    local = postings.advance();
+                }
+            }
+        }
+    }
+    let total_docs = searcher.num_docs();
+    let avgdl = if total_docs == 0 {
+        0.0
+    } else {
+        tokens as f32 / total_docs as f32
+    };
+    Ok(Corpus {
+        docs,
+        scores,
+        avgdl,
+        excluded,
+    })
+}
+
+fn kind_report(shards: &[Vec<u8>]) -> KindReport {
+    let sizes: Vec<usize> = shards.iter().map(Vec::len).collect();
+    KindReport {
+        count: shards.len() as u32,
+        total_bytes: sizes.iter().sum::<usize>() as u64,
+        p95_bytes: sizing::p95(&sizes) as u64,
+        max_bytes: sizes.iter().copied().max().unwrap_or(0) as u64,
+    }
+}
+
+/// Run a build: read the crawl, write the shards to `opts.out`, record the generation in
+/// `state`. Returns the report (also written to `<out>/report.json`).
+pub fn build(state: &BuildState, opts: &Options) -> Result<Report> {
+    let store = load_store(opts.db)?;
+    ensure!(
+        opts.index_dir.join("meta.json").exists(),
+        "no tantivy index in {}",
+        opts.index_dir.display()
+    );
+    let index = Index::open_in_dir(opts.index_dir)
+        .with_context(|| format!("opening tantivy index in {}", opts.index_dir.display()))?;
+    let searcher = index.reader()?.searcher();
+    let corpus = read_corpus(&searcher, &index.schema(), &store)?;
+
+    let last = state.last_build()?;
+    let generation = last.map_or(1, |l| l.generation + 1);
+    let prev = last.map(|l| l.counts).unwrap_or_default();
+
+    let score_max = corpus
+        .scores
+        .values()
+        .flat_map(HashMap::values)
+        .copied()
+        .fold(0.0f32, f32::max);
+    let terms: BTreeMap<String, Postings> = corpus
+        .scores
+        .into_iter()
+        .map(|(term, docs)| {
+            let p = docs
+                .into_iter()
+                .map(|(d, s)| (d, quantize_score(s, score_max.max(f32::MIN_POSITIVE))))
+                .collect();
+            (term, Postings::new(p))
+        })
+        .collect();
+
+    let (n_term, term_shards) = sizing::choose_count(prev.term, sizing::P95_LIMIT, |n| {
+        let mut shards: Vec<TermShard> = (0..n)
+            .map(|_| TermShard {
+                generation,
+                terms: BTreeMap::new(),
+            })
+            .collect();
+        for (term, p) in &terms {
+            shards[term_shard_of(term, n) as usize]
+                .terms
+                .insert(term.clone(), p.clone());
+        }
+        Ok(shards.iter().map(encode).collect())
+    })?;
+    let (n_factor, factor_shards) = sizing::choose_count(prev.factor, sizing::P95_LIMIT, |n| {
+        let mut shards: Vec<FactorShard> = (0..n)
+            .map(|_| FactorShard {
+                generation,
+                docs: BTreeMap::new(),
+            })
+            .collect();
+        for (&id, (_, f)) in &corpus.docs {
+            shards[factor_shard_of(id, n) as usize].docs.insert(id, *f);
+        }
+        Ok(shards.iter().map(encode).collect())
+    })?;
+    let (n_doc, doc_shards) = sizing::choose_count(prev.doc, sizing::P95_LIMIT, |n| {
+        let mut shards: Vec<DocShard> = (0..n)
+            .map(|_| DocShard {
+                generation,
+                docs: BTreeMap::new(),
+            })
+            .collect();
+        for (&id, (m, _)) in &corpus.docs {
+            shards[doc_shard_of(id, n) as usize]
+                .docs
+                .insert(id, m.clone());
+        }
+        Ok(shards.iter().map(encode).collect())
+    })?;
+
+    let manifest = Manifest {
+        generation,
+        tokenizer_version: TOKENIZER_VERSION,
+        n_term_shards: n_term,
+        n_doc_shards: n_doc,
+        n_factor_shards: n_factor,
+        n_docs: corpus.docs.len() as u64,
+        avgdl: corpus.avgdl,
+        score_max,
+        weights: Weights::default(),
+        built_at: opts.now_ms,
+    };
+
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    let report = Report {
+        generation,
+        built_at: opts.now_ms,
+        n_docs: manifest.n_docs,
+        n_terms: terms.len() as u64,
+        avgdl: manifest.avgdl,
+        score_max,
+        excluded: corpus.excluded,
+        term_shards: kind_report(&term_shards),
+        factor_shards: kind_report(&factor_shards),
+        doc_shards: kind_report(&doc_shards),
+        shards: BTreeMap::new(),
+    };
+    files.push((MANIFEST_SHARD.to_string(), encode(&manifest)));
+    files.extend(
+        term_shards
+            .into_iter()
+            .enumerate()
+            .map(|(i, p)| (term_shard_name(i as u32), p)),
+    );
+    files.extend(
+        factor_shards
+            .into_iter()
+            .enumerate()
+            .map(|(i, p)| (factor_shard_name(i as u32), p)),
+    );
+    files.extend(
+        doc_shards
+            .into_iter()
+            .enumerate()
+            .map(|(i, p)| (doc_shard_name(i as u32), p)),
+    );
+    let report = Report {
+        shards: files
+            .iter()
+            .map(|(name, p)| {
+                (
+                    name.clone(),
+                    ShardReport {
+                        bytes: p.len() as u64,
+                        hash: payload_hash(p),
+                    },
+                )
+            })
+            .collect(),
+        ..report
+    };
+
+    write_output(opts.out, &files, &report)?;
+    state.record_build(
+        generation,
+        opts.now_ms,
+        Counts {
+            term: n_term,
+            factor: n_factor,
+            doc: n_doc,
+        },
+        manifest.n_docs,
+        opts.out,
+    )?;
+    Ok(report)
+}
+
+/// Write into `<out>.partial`, then swap it in place of `out`. An existing `out` is only
+/// replaced if it is empty or holds a previous build (has a report).
+fn write_output(out: &Path, files: &[(String, Vec<u8>)], report: &Report) -> Result<()> {
+    if out.exists() {
+        let empty = std::fs::read_dir(out)
+            .with_context(|| format!("reading {}", out.display()))?
+            .next()
+            .is_none();
+        ensure!(
+            empty || out.join(REPORT_FILE).exists(),
+            "{} exists and is not a build output; refusing to replace it",
+            out.display()
+        );
+    }
+    let mut partial = out.as_os_str().to_owned();
+    partial.push(".partial");
+    let partial = PathBuf::from(partial);
+    if partial.exists() {
+        std::fs::remove_dir_all(&partial)
+            .with_context(|| format!("removing {}", partial.display()))?;
+    }
+    for (name, payload) in files {
+        let path = partial.join(name);
+        std::fs::create_dir_all(path.parent().expect("shard path has a parent"))?;
+        std::fs::write(&path, payload).with_context(|| format!("writing {}", path.display()))?;
+    }
+    std::fs::write(
+        partial.join(REPORT_FILE),
+        serde_json::to_vec_pretty(report)?,
+    )?;
+    if out.exists() {
+        std::fs::remove_dir_all(out).with_context(|| format!("removing {}", out.display()))?;
+    }
+    std::fs::rename(&partial, out)
+        .with_context(|| format!("renaming {} to {}", partial.display(), out.display()))?;
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

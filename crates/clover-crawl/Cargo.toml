@@ -11,11 +11,12 @@ atlas-common = { package = "fn-atlas-common", git = "https://github.com/freenet/
 blake3 = "1.8.8"
 bs58 = "0.5"
 ciborium.workspace = true
-clover-index.workspace = true
-ed25519-dalek = { version = "2.2", default-features = false, features = ["std", "serde"] }
+clover-index = { workspace = true, features = ["build"] }
+ed25519-dalek = { version = "2.2", features = ["serde"] }
 freenet-migrate = "0.8"
 freenet-stdlib = { version = "0.12.2", features = ["net"] }
 futures = "0.3.34"
+getrandom = "0.3"
 hex = "0.4"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }

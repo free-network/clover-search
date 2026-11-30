@@ -1,4 +1,4 @@
-# Crawl seeds (DESIGN.md §7). `clover crawl` enqueues every [[contract]] entry.
+# Crawl seeds (DESIGN.md §7). `clover-search crawl` enqueues every [[contract]] entry.
 
 [[contract]]
 id = "E4m5WbaC4cdbpDjL82WfYUnrM9iMnfaaN8Tsn7UHPMjZ"

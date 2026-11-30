@@ -1,0 +1,8 @@
+# deploy-tool (from ~/freenet-shared) config: publishes crates/clover-ui as a
+# Freenet web container. See crates/clover-ui/README.md.
+[project]
+id = "clover-search"
+
+[app]
+type = "dioxus"
+package-id = "clover-ui"

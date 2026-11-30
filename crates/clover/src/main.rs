@@ -89,7 +89,45 @@ enum Command {
     Query {
         #[arg(required = true)]
         terms: Vec<String>,
+        /// Search a `clover-search build` output instead, ranked exactly like the UI.
+        #[arg(long)]
+        built: Option<PathBuf>,
     },
+    /// Build the published shards (manifest, t/, f/, d/) from the crawl.
+    Build {
+        /// Output directory; a previous build there is replaced.
+        #[arg(long, default_value = "data/build")]
+        out: PathBuf,
+        /// Build and publish state.
+        #[arg(long, default_value = "data/build.sqlite")]
+        build_db: PathBuf,
+    },
+    /// Sign and PUT the shards of a build that changed since the last publish.
+    Publish {
+        #[command(flatten)]
+        node: NodeArgs,
+        /// Build output to publish.
+        #[arg(long, default_value = "data/build")]
+        dir: PathBuf,
+        /// Build and publish state.
+        #[arg(long, default_value = "data/build.sqlite")]
+        build_db: PathBuf,
+        /// ed25519 signing key file (from `clover-search keygen`).
+        #[arg(long, env = "CLOVER_SIGNING_KEY")]
+        key: PathBuf,
+        /// signed-shard-contract wasm (raw module), e.g. freenet-shared's
+        /// `signed-shard-contract/signed_shard_contract.wasm`. Required unless --dry-run.
+        #[arg(long)]
+        contract_wasm: Option<PathBuf>,
+        /// Print what would be published and stop.
+        #[arg(long)]
+        dry_run: bool,
+        /// Also re-PUT unchanged shards last published longer ago than this (e.g. 7d).
+        #[arg(long, value_parser = clover_crawl::publish::parse_duration)]
+        republish_older_than: Option<Duration>,
+    },
+    /// Create a new signing key file for `clover-search publish`.
+    Keygen { path: PathBuf },
 }
 
 #[derive(Subcommand)]
@@ -184,6 +222,65 @@ fn open_blobs(cli: &Cli) -> Result<Blobs> {
     Blobs::open(&data_path(&cli.blobs_dir, "blobs"))
 }
 
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock before 1970")
+        .as_millis() as u64
+}
+
+async fn publish(
+    node: &NodeArgs,
+    dir: &Path,
+    build_db: &Path,
+    key: &Path,
+    contract_wasm: Option<&Path>,
+    dry_run: bool,
+    republish_older_than: Option<Duration>,
+) -> Result<()> {
+    use clover_crawl::publish::{self, NodePutter, shard_contract};
+    let state = clover_crawl::build::BuildState::open(build_db)?;
+    let key = publish::load_key(key)?;
+    let vk = key.verifying_key();
+    let plan = publish::plan(&state, dir, &vk, republish_older_than, unix_ms())?;
+    let wasm = contract_wasm
+        .map(|p| std::fs::read(p).with_context(|| format!("reading {}", p.display())))
+        .transpose()?;
+    if let Some(w) = &wasm {
+        publish::check_wasm(w)?;
+    }
+    println!(
+        "publisher {}  generation {}  {} to publish, {} unchanged",
+        publish::vk_base58(&vk),
+        plan.manifest.generation,
+        plan.shards.len(),
+        plan.unchanged
+    );
+    for s in &plan.shards {
+        let id = match &wasm {
+            Some(w) => publish::instance_id(w, &shard_contract::params(&vk, &s.name)?),
+            None => "(id needs --contract-wasm)".into(),
+        };
+        println!(
+            "  {:<10} {:<9} {:>8} B  v{}  {id}",
+            s.name,
+            format!("{:?}", s.action),
+            s.payload.len(),
+            s.version
+        );
+    }
+    if dry_run {
+        println!("dry run: nothing published");
+        return Ok(());
+    }
+    let wasm = wasm.context("--contract-wasm is required to publish")?;
+    let mut putter =
+        NodePutter::connect(&node.node, wasm, Duration::from_secs(node.timeout)).await?;
+    let n = publish::execute(&state, &key, &plan, &mut putter, unix_ms).await?;
+    println!("published {n} shards");
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -258,7 +355,72 @@ async fn main() -> Result<()> {
             out.write_all(&bytes)?;
             out.flush()?;
         }
-        Command::Query { terms } => {
+        Command::Query {
+            terms,
+            built: Some(dir),
+        } => {
+            let r = clover_crawl::build::query_built(dir, &terms.join(" "), 10, unix_ms())?;
+            if r.stale {
+                println!("(index updating: shards from different generations)");
+            }
+            if r.hits.is_empty() {
+                println!("no results");
+            }
+            for h in r.hits {
+                println!(
+                    "{:7.3}  {}\n         {}\n         {}",
+                    h.score, h.doc.title, h.doc.link, h.doc.snippet
+                );
+            }
+        }
+        Command::Build { out, build_db } => {
+            let state = clover_crawl::build::BuildState::open(build_db)?;
+            let report = clover_crawl::build::build(
+                &state,
+                &clover_crawl::build::Options {
+                    db: &data_path(&cli.db, "clover.sqlite"),
+                    index_dir: &data_path(&cli.index_dir, "index"),
+                    out,
+                    now_ms: unix_ms(),
+                },
+            )?;
+            let summary = clover_crawl::build::Report {
+                shards: Default::default(),
+                ..report
+            };
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+            println!("wrote {}", out.display());
+        }
+        Command::Keygen { path } => {
+            let vk = clover_crawl::publish::keygen(path)?;
+            println!("wrote {}", path.display());
+            println!(
+                "public key (base58): {}",
+                clover_crawl::publish::vk_base58(&vk)
+            );
+            println!("public key (hex):    {}", hex::encode(vk.as_bytes()));
+        }
+        Command::Publish {
+            node,
+            dir,
+            build_db,
+            key,
+            contract_wasm,
+            dry_run,
+            republish_older_than,
+        } => {
+            publish(
+                node,
+                dir,
+                build_db,
+                key,
+                contract_wasm.as_deref(),
+                *dry_run,
+                *republish_older_than,
+            )
+            .await?
+        }
+        Command::Query { terms, built: None } => {
             let hits = open_index(&cli)?.query(&terms.join(" "), 10)?;
             if hits.is_empty() {
                 println!("no results");
