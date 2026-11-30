@@ -242,6 +242,9 @@ segments over HTTP range requests, but that doesn't carry over to Freenet:
 A typical one-to-three-term query costs 1 + ≤3 + ≤20 GETs. Doc shards are
 grouped so the top 20 usually fall into a few of them.
 
+**Look.** A reddish palette with clover motifs (logo, accents, result
+bullets), on a background that flows red → white → green.
+
 Tokenizer: Unicode word segmentation (`unicode-segmentation`), lowercasing,
 NFKC, and an English Snowball stemmer only for docs detected as English
 (`whatlang`). Prefix search and fuzzy matching come later.

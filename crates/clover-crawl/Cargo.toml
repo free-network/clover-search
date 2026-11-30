@@ -1,0 +1,9 @@
+[package]
+name = "clover-crawl"
+edition.workspace = true
+version.workspace = true
+license = "AGPL-3.0-or-later"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true

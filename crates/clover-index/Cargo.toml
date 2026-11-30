@@ -1,0 +1,8 @@
+[package]
+name = "clover-index"
+edition.workspace = true
+version.workspace = true
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+serde.workspace = true

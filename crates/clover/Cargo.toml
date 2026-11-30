@@ -1,0 +1,10 @@
+[package]
+name = "clover"
+edition.workspace = true
+version.workspace = true
+license = "AGPL-3.0-or-later"
+
+[dependencies]
+anyhow.workspace = true
+clover-index.workspace = true
+clover-crawl.workspace = true

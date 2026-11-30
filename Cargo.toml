@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = ["crates/clover-index", "crates/clover-crawl", "crates/clover"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+
+[workspace.dependencies]
+clover-index = { path = "crates/clover-index" }
+clover-crawl = { path = "crates/clover-crawl" }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }

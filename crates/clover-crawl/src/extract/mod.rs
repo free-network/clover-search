@@ -1,0 +1,44 @@
+//! Extractors turn one contract's state into docs and discovered contract ids.
+//! Each kind lives in its own module and exposes
+//! `pub fn extract(state: &[u8], params: &[u8]) -> anyhow::Result<Extracted>`.
+
+use serde::{Deserialize, Serialize};
+
+/// One searchable item inside a contract (a page, a peep, a profile, a room).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Doc {
+    /// Stable key of the item within its contract, e.g. a page path or a post id (hex).
+    pub item_key: String,
+    pub kind: DocKind,
+    pub title: String,
+    pub text: String,
+    /// Link shown in results, e.g. `freenet:<id>/path`.
+    pub link: String,
+    pub author: Option<String>,
+    /// Unix milliseconds.
+    pub ts: Option<u64>,
+    /// Opted out of indexing (links are still followed).
+    pub noindex: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DocKind {
+    Page,
+    Peep,
+    Profile,
+    Room,
+}
+
+/// A contract instance id (base58) found while extracting.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Discovered {
+    pub id: String,
+    /// Bare base58 match not backed by a link pattern; verify with a GET before trusting.
+    pub candidate: bool,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Extracted {
+    pub docs: Vec<Doc>,
+    pub discovered: Vec<Discovered>,
+}
