@@ -19,10 +19,10 @@ signed-shard-contract = { git = "https://github.com/free-network/freenet-shared"
 # The app itself only exists in the browser. Native builds compile only the
 # pure modules (links, shard verification, query pipeline) for the unit tests.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-# Pinned to what the installed dx (0.7.9, whose wasm-bindgen-cli is 0.2.118)
-# accepts: dx refuses a dioxus or wasm-bindgen of another version. Bump these
-# together with dx.
-dioxus = { version = "=0.7.9", features = ["web"] }
+# Pinned to the dx and wasm-bindgen-cli in flake.nix (dx 0.7.10,
+# wasm-bindgen-cli 0.2.118): dx refuses a dioxus or wasm-bindgen of another
+# version. Bump these together with the flake.
+dioxus = { version = "=0.7.10", features = ["web"] }
 freenet-stdlib = { version = "0.12.2", features = ["net"] }
 js-sys = "=0.3.95"
 wasm-bindgen = "=0.2.118"

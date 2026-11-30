@@ -3,3 +3,4 @@
 /data
 /.claude/
 .env
+/data-crawl.log
