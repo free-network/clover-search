@@ -110,8 +110,8 @@ enum Command {
         /// ed25519 signing key file (from `clover-search keygen`).
         #[arg(long, env = "CLOVER_SIGNING_KEY")]
         key: PathBuf,
-        /// signed-shard-contract wasm (raw module), e.g. freenet-shared's
-        /// `signed-shard-contract/signed_shard_contract.wasm`. Required unless --dry-run.
+        /// signed-shard-contract wasm (raw module) to publish with instead of the one bundled in
+        /// the signed-shard-contract crate. Changing it changes every shard's address.
         #[arg(long)]
         contract_wasm: Option<PathBuf>,
         /// Print what would be published and stop.
@@ -192,12 +192,11 @@ async fn publish(
     let key = publish::load_key(key)?;
     let vk = key.verifying_key();
     let plan = publish::plan(&state, dir, &vk, republish_older_than, unix_ms())?;
-    let wasm = contract_wasm
-        .map(|p| std::fs::read(p).with_context(|| format!("reading {}", p.display())))
-        .transpose()?;
-    if let Some(w) = &wasm {
-        publish::check_wasm(w)?;
-    }
+    let wasm = match contract_wasm {
+        Some(p) => std::fs::read(p).with_context(|| format!("reading {}", p.display()))?,
+        None => shard_contract::CONTRACT_WASM.to_vec(),
+    };
+    publish::check_wasm(&wasm)?;
     println!(
         "publisher {}  generation {}  {} to publish, {} unchanged",
         publish::vk_base58(&vk),
@@ -206,10 +205,7 @@ async fn publish(
         plan.unchanged
     );
     for s in &plan.shards {
-        let id = match &wasm {
-            Some(w) => publish::instance_id(w, &shard_contract::params(&vk, &s.name)?),
-            None => "(id needs --contract-wasm)".into(),
-        };
+        let id = publish::instance_id(&wasm, &shard_contract::params(&vk, &s.name)?);
         println!(
             "  {:<10} {:<9} {:>8} B  v{}  {id}",
             s.name,
@@ -222,7 +218,6 @@ async fn publish(
         println!("dry run: nothing published");
         return Ok(());
     }
-    let wasm = wasm.context("--contract-wasm is required to publish")?;
     let mut putter =
         NodePutter::connect(&node.node, wasm, Duration::from_secs(node.timeout)).await?;
     let n = publish::execute(&state, &key, &plan, &mut putter, unix_ms).await?;
