@@ -246,7 +246,7 @@ fn check_manifest(m: &Manifest) -> Result<(), SearchError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeMap;
 
     use clover_index::{
@@ -258,12 +258,12 @@ mod tests {
 
     use super::*;
 
-    const NOW: u64 = 1_790_000_000_000;
-    const CODE: [u8; 32] = [9; 32];
+    pub(crate) const NOW: u64 = 1_790_000_000_000;
+    pub(crate) const CODE: [u8; 32] = [9; 32];
 
     /// The network: signed states by instance id, and a log of GETs.
     #[derive(Default)]
-    struct Mem {
+    pub(crate) struct Mem {
         states: HashMap<ContractInstanceId, Vec<u8>>,
         gets: RefCell<Vec<String>>,
     }
@@ -275,7 +275,7 @@ mod tests {
         }
     }
 
-    fn sk() -> SigningKey {
+    pub(crate) fn sk() -> SigningKey {
         SigningKey::from_bytes(&[3; 32])
     }
 
@@ -300,7 +300,7 @@ mod tests {
     }
 
     /// A tiny published index: (text, pagerank).
-    fn publish(docs: &[(&str, f32)], generation: u64) -> Mem {
+    pub(crate) fn publish(docs: &[(&str, f32)], generation: u64) -> Mem {
         let total: usize = docs.iter().map(|(t, _)| tokenize(t).len()).sum();
         let m = Manifest {
             format_version: FORMAT_VERSION,

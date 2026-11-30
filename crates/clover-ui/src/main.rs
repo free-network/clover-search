@@ -7,7 +7,9 @@
 
 mod engine;
 mod link;
+mod multi;
 mod shard;
+mod trust;
 
 #[cfg(target_arch = "wasm32")]
 mod app;

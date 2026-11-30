@@ -1,0 +1,268 @@
+//! Searching several publishers' indexes at once and merging the results
+//! (DESIGN §6 "Several indexes").
+//!
+//! Each publisher's index runs the whole [`Engine`] pipeline on its own, in
+//! parallel. Indexes are independent, so one that fails is reported next to
+//! the results of the others instead of failing the search.
+//!
+//! **Merge rule.** BM25 scores of different indexes are not comparable (their
+//! `N`, `avgdl` and weights differ), so each index's scores are divided by
+//! that index's top score: every index's best hit scores 1. Results are then
+//! deduplicated by link (the resolved target, so `freenet:X` and
+//! `freenet://X/` are one), keeping the best normalized score and the
+//! metadata of the index that gave it, and recording every index that found
+//! the link. Order: normalized score, then the number of indexes that found
+//! the link, then the rank within the index that gave the score, then
+//! trust-list order. The top [`RESULTS`] are kept.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+use clover_index::DocMeta;
+use futures::future::join_all;
+
+use crate::engine::{Engine, Fetch, Hit, Outcome, RESULTS, SearchError, Stage};
+use crate::link;
+use crate::trust::Publisher;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct IndexResult {
+    pub publisher: Publisher,
+    pub result: Result<Outcome, SearchError>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MergedHit {
+    /// The link the hit was deduplicated by.
+    pub key: String,
+    pub meta: DocMeta,
+    /// Normalized score, in `[0, 1]`.
+    pub score: f32,
+    /// Positions in the trust list of the indexes that found it, ascending.
+    pub found_by: Vec<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Search {
+    pub hits: Vec<MergedHit>,
+    /// One per trust-list entry, in its order.
+    pub indexes: Vec<IndexResult>,
+}
+
+impl Search {
+    /// The errors, if every index failed.
+    pub fn all_failed(&self) -> Option<Vec<(&Publisher, &SearchError)>> {
+        self.indexes
+            .iter()
+            .map(|i| i.result.as_ref().err().map(|e| (&i.publisher, e)))
+            .collect()
+    }
+}
+
+/// Search every index in parallel. `progress(i, stage)` reports index `i`'s
+/// round trips as [`Engine::search`] does.
+pub async fn search_all<F: Fetch>(
+    indexes: &[(Publisher, &Engine<F>)],
+    query: &str,
+    now_ms: u64,
+    progress: impl FnMut(usize, Stage),
+) -> Search {
+    let progress = RefCell::new(progress);
+    let progress = &progress;
+    let results = join_all(indexes.iter().enumerate().map(|(i, (_, engine))| async move {
+        engine.search(query, now_ms, |s| (progress.borrow_mut())(i, s)).await
+    }))
+    .await;
+    let per_index: Vec<&[Hit]> = results
+        .iter()
+        .map(|r| r.as_ref().map_or(&[][..], |o| &o.hits[..]))
+        .collect();
+    let hits = merge(&per_index, RESULTS);
+    let indexes = indexes
+        .iter()
+        .zip(results)
+        .map(|((publisher, _), result)| IndexResult { publisher: publisher.clone(), result })
+        .collect();
+    Search { hits, indexes }
+}
+
+/// The merge rule of this module's docs, over each index's hits in trust-list
+/// order (a failed index passes none).
+pub fn merge(per_index: &[&[Hit]], limit: usize) -> Vec<MergedHit> {
+    struct Entry {
+        hit: MergedHit,
+        rank: usize,
+    }
+    let mut entries: Vec<Entry> = vec![];
+    let mut by_key: HashMap<String, usize> = HashMap::new();
+    for (i, hits) in per_index.iter().enumerate() {
+        let top = hits.iter().map(|h| h.score).fold(0.0f32, f32::max);
+        for (rank, h) in hits.iter().enumerate() {
+            let score = if top > 0.0 && top.is_finite() { h.score / top } else { 0.0 };
+            let key = link_key(&h.meta.link);
+            match by_key.get(&key) {
+                Some(&e) => {
+                    let e = &mut entries[e];
+                    if !e.hit.found_by.contains(&i) {
+                        e.hit.found_by.push(i);
+                    }
+                    if score > e.hit.score {
+                        e.hit.score = score;
+                        e.hit.meta = h.meta.clone();
+                        e.rank = rank;
+                    }
+                }
+                None => {
+                    by_key.insert(key.clone(), entries.len());
+                    let hit = MergedHit { key, meta: h.meta.clone(), score, found_by: vec![i] };
+                    entries.push(Entry { hit, rank });
+                }
+            }
+        }
+    }
+    // Stable: equal entries keep trust-list order.
+    entries.sort_by(|a, b| {
+        b.hit
+            .score
+            .total_cmp(&a.hit.score)
+            .then(b.hit.found_by.len().cmp(&a.hit.found_by.len()))
+            .then(a.rank.cmp(&b.rank))
+    });
+    entries.into_iter().take(limit).map(|e| e.hit).collect()
+}
+
+/// What two links must share to be one result: the URL the browser opens,
+/// or the link itself if it doesn't resolve.
+fn link_key(l: &str) -> String {
+    match link::resolve(l) {
+        Ok(t) => t.href().to_owned(),
+        Err(_) => l.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clover_index::DocKind;
+
+    use super::*;
+
+    const A: &str = "E4m5WbaC4cdbpDjL82WfYUnrM9iMnfaaN8Tsn7UHPMjZ";
+    const B: &str = "CaK7kGohya2cLhoXQTLgBsrjDVLZKszD6ktexjRSaXCf";
+
+    fn hit(link: &str, title: &str, score: f32) -> Hit {
+        Hit {
+            doc_id: 0,
+            score,
+            meta: DocMeta {
+                link: link.into(),
+                title: title.into(),
+                snippet: String::new(),
+                kind: DocKind::Page,
+                ts: None,
+                author: None,
+                source: None,
+                aliases: vec![],
+            },
+        }
+    }
+
+    fn view(m: &[MergedHit]) -> Vec<(&str, f32, Vec<usize>)> {
+        m.iter().map(|h| (h.meta.title.as_str(), h.score, h.found_by.clone())).collect()
+    }
+
+    #[test]
+    fn one_index_keeps_its_order() {
+        let a = [hit("https://a", "a", 8.0), hit("https://b", "b", 4.0), hit("https://c", "c", 4.0)];
+        let m = merge(&[&a], 20);
+        assert_eq!(
+            view(&m),
+            [("a", 1.0, vec![0]), ("b", 0.5, vec![0]), ("c", 0.5, vec![0])]
+        );
+        assert_eq!(merge(&[&a], 2).len(), 2);
+    }
+
+    #[test]
+    fn scores_are_normalized_per_index() {
+        // Index 1 scores on a ten times larger scale; its second hit (0.8 of
+        // its best) still beats index 0's second (0.5).
+        let i0 = [hit("https://a", "a", 2.0), hit("https://b", "b", 1.0)];
+        let i1 = [hit("https://x", "x", 20.0), hit("https://y", "y", 16.0)];
+        let m = merge(&[&i0, &i1], 20);
+        assert_eq!(
+            view(&m),
+            [("a", 1.0, vec![0]), ("x", 1.0, vec![1]), ("y", 0.8, vec![1]), ("b", 0.5, vec![0])]
+        );
+    }
+
+    #[test]
+    fn same_link_is_one_result_with_every_index() {
+        let i0 = [hit("https://top", "top", 10.0), hit(&format!("freenet:{A}"), "a from 0", 5.0)];
+        let i1 = [hit(&format!("freenet://{A}/"), "a from 1", 9.0), hit("https://z", "z", 3.0)];
+        let i2 = [hit(&format!("/v1/contract/web/{A}/"), "a from 2", 1.0)];
+        let m = merge(&[&i0, &i1, &i2], 20);
+        // "a" is index 1's best (1.0, its metadata), found by all three, so it
+        // ranks above index 0's best, found by one.
+        assert_eq!(
+            view(&m),
+            [
+                ("a from 1", 1.0, vec![0, 1, 2]),
+                ("top", 1.0, vec![0]),
+                ("z", 1.0 / 3.0, vec![1]),
+            ]
+        );
+        assert_eq!(m[0].key, format!("/v1/contract/web/{A}/"));
+    }
+
+    #[test]
+    fn a_failing_index_does_not_fail_the_others() {
+        use ed25519_dalek::SigningKey;
+        use futures::executor::block_on;
+
+        use crate::engine::tests::{CODE, NOW, publish, sk};
+
+        let good = publish(&[("freenet search", 0.0), ("freenet node", 1.0)], 1);
+        let other = publish(&[("freenet blog", 0.0)], 7);
+        let e_good = Engine::new(&good, sk().verifying_key(), CODE);
+        let e_other = Engine::new(&other, sk().verifying_key(), CODE);
+        // Nothing is published under this key: its manifest GET fails.
+        let stranger = SigningKey::from_bytes(&[5; 32]).verifying_key();
+        let e_broken = Engine::new(&good, stranger, CODE);
+        let p = |n: u8, label: &str| Publisher { vk: [n; 32], label: Some(label.into()) };
+        let indexes = [(p(0, "good"), &e_good), (p(1, "broken"), &e_broken), (p(2, "other"), &e_other)];
+
+        let mut seen = vec![];
+        let s = block_on(search_all(&indexes, "freenet", NOW, |i, st| seen.push((i, st))));
+        assert!(seen.contains(&(0, Stage::Manifest)) && seen.contains(&(1, Stage::Manifest)));
+        assert!(seen.contains(&(2, Stage::Terms(1))));
+        assert!(s.all_failed().is_none());
+        assert_eq!(s.indexes.len(), 3);
+        assert_eq!(s.indexes[1].publisher.name(), "broken");
+        assert!(matches!(s.indexes[1].result, Err(SearchError::Fetch { .. })));
+        assert_eq!(s.indexes[2].result.as_ref().unwrap().manifest.generation, 7);
+        // Every doc in the test index links to the same page, so all of them
+        // are one result, found by both working indexes.
+        assert_eq!(s.hits.len(), 1);
+        assert_eq!(s.hits[0].found_by, [0, 2]);
+        assert_eq!(s.hits[0].score, 1.0);
+
+        let all_broken = [(p(1, "broken"), &e_broken)];
+        let s = block_on(search_all(&all_broken, "freenet", NOW, |_, _| {}));
+        let errors = s.all_failed().unwrap();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].0.name(), "broken");
+        assert!(s.hits.is_empty());
+    }
+
+    #[test]
+    fn failed_and_degenerate_indexes() {
+        let i0 = [hit(&format!("freenet:{B}"), "b", 3.0)];
+        let zero = [hit("https://z", "z", 0.0)];
+        let m = merge(&[&[], &i0, &zero], 20);
+        assert_eq!(view(&m), [("b", 1.0, vec![1]), ("z", 0.0, vec![2])]);
+        assert!(merge(&[], 20).is_empty());
+        // An unresolvable link is still a result, deduplicated by its text.
+        let bad = [hit("gopher://x", "g", 1.0)];
+        let m = merge(&[&bad, &bad], 20);
+        assert_eq!(view(&m), [("g", 1.0, vec![0, 1])]);
+    }
+}
