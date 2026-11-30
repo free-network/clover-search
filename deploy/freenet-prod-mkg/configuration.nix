@@ -1,4 +1,4 @@
-{ modulesPath, ... }:
+{ modulesPath, pkgs, ... }:
 
 {
   imports = [
@@ -9,6 +9,7 @@
   ];
 
   networking = {
+    nftables.enable = true;
     dhcpcd.enable = false;
     useDHCP = false;
     useHostResolvConf = false;
@@ -27,6 +28,9 @@
   };
 
   nix.settings.experimental-features = [ "nix-command" "flakes" ];
+
+  # /etc/nixos is a git repo (flakes only see tracked files).
+  environment.systemPackages = [ pkgs.git ];
 
   # clover-search: continuous crawl, daily build + publish, seeding, weekly
   # GitHub source search. Secrets are root-only files read by systemd, never in

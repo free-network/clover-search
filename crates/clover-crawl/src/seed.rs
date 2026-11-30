@@ -196,6 +196,73 @@ impl Subscriber for NodeSubscriber {
         let instance: ContractInstanceId = key
             .parse()
             .map_err(|e| SubError::Refused(anyhow!("invalid id {key}: {e}")))?;
+        match self.subscribe_once(api, key, instance).await {
+            // A node that never held the contract (a fresh node seeding chunks another
+            // node published) refuses to subscribe until the contract is cached: GET it
+            // with its code once, then subscribe again.
+            Err(SubError::Refused(e)) if format!("{e:#}").contains("not cached locally") => {
+                self.get_once(api, key, instance).await?;
+                self.subscribe_once(api, key, instance).await
+            }
+            r => r,
+        }
+    }
+
+    async fn alive(&self, api: &mut WebApi) -> bool {
+        self.alive_inner(api).await
+    }
+}
+
+impl NodeSubscriber {
+    async fn get_once(
+        &self,
+        api: &mut WebApi,
+        key: &str,
+        instance: ContractInstanceId,
+    ) -> Result<(), SubError> {
+        api.send(ClientRequest::ContractOp(ContractRequest::Get {
+            key: instance,
+            return_contract_code: true,
+            subscribe: false,
+            blocking_subscribe: false,
+        }))
+        .await
+        .map_err(|e| SubError::Connection(anyhow!("sending GET {key}: {e}")))?;
+        loop {
+            let r = tokio::time::timeout(self.timeout, api.recv())
+                .await
+                .map_err(|_| SubError::Connection(anyhow!("GET {key} timed out")))?;
+            match r {
+                Ok(HostResponse::ContractResponse(ContractResponse::GetResponse { key: k, .. }))
+                    if *k.id() == instance =>
+                {
+                    return Ok(());
+                }
+                Ok(HostResponse::ContractResponse(ContractResponse::NotFound { instance_id }))
+                    if instance_id == instance =>
+                {
+                    return Err(SubError::Refused(anyhow!("{key} not found")));
+                }
+                Ok(_) => continue,
+                Err(e) => {
+                    let err = anyhow!("GET {key}: {e}");
+                    return Err(match e.kind() {
+                        ErrorKind::ChannelClosed
+                        | ErrorKind::Disconnect
+                        | ErrorKind::TransportProtocolDisconnect => SubError::Connection(err),
+                        _ => SubError::Refused(err),
+                    });
+                }
+            }
+        }
+    }
+
+    async fn subscribe_once(
+        &self,
+        api: &mut WebApi,
+        key: &str,
+        instance: ContractInstanceId,
+    ) -> Result<(), SubError> {
         api.send(ClientRequest::ContractOp(ContractRequest::Subscribe {
             key: instance,
             summary: None,
@@ -239,7 +306,7 @@ impl Subscriber for NodeSubscriber {
         }
     }
 
-    async fn alive(&self, api: &mut WebApi) -> bool {
+    async fn alive_inner(&self, api: &mut WebApi) -> bool {
         // Drain queued notifications; a closed connection answers with an error.
         loop {
             match tokio::time::timeout(Duration::from_millis(5), api.recv()).await {
