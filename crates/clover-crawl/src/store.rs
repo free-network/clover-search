@@ -976,6 +976,24 @@ impl Store {
         Ok(())
     }
 
+    /// Every cached code search as `(contract_id, result_json)`, by contract id.
+    pub fn code_search_results(&self) -> Result<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT contract_id, result_json FROM code_search ORDER BY contract_id",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The code links recorded at a contract's last fetch.
+    pub fn code_links_of(&self, contract_id: &str) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT url FROM code_links WHERE contract_id = ?1 ORDER BY url")?;
+        let rows = stmt.query_map([contract_id], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     #[cfg(test)]
     pub fn code_search_result(&self, contract_id: &str) -> Result<Option<(i64, String)>> {
         Ok(self
