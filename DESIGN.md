@@ -387,7 +387,7 @@ Smaller choices made during implementation and accepted in bulk
   `q = round(255·ln(1+s)/ln(1+score_max))`, with `score_max` in the manifest.
 * Default weights: α = 1.0; the peep freshness half-life is 30 days.
 * Postings are sorted by score descending, then doc id, and truncated to 1000.
-* `search` skips a term whose shard is missing.
+* `candidates` skips a term whose shard is missing.
 * Snippets are truncated to 200 chars by the builder; the format doesn't
   enforce it.
 * `DocKind` lives in `clover-index`; `clover-crawl` re-exports it.
