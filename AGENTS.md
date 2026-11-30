@@ -12,3 +12,5 @@ syntax: [docs/search.md](docs/search.md).
 
 - [clover-publish](.agents/skills/clover-publish/SKILL.md): reprocess, build,
   publish the index, keep it hosted, redeploy the UI, verify.
+- [clover-update](.agents/skills/clover-update/SKILL.md): update and operate
+  production on incus `atlas:freenet-prod-mkg` (build here, copy closure, switch, verify).
