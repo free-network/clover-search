@@ -10,3 +10,4 @@
 /reprocess*.log
 /build*.json
 /publish*.log
+/seed.log
