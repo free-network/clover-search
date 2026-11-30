@@ -1,0 +1,71 @@
+# Crawl seeds (DESIGN.md §7). `clover crawl` enqueues every [[contract]] entry.
+
+[[contract]]
+id = "E4m5WbaC4cdbpDjL82WfYUnrM9iMnfaaN8Tsn7UHPMjZ"
+what = "freenet.org"
+found_in = "node home page"
+
+[[contract]]
+id = "CaK7kGohya2cLhoXQTLgBsrjDVLZKszD6ktexjRSaXCf"
+what = "Freenet blog"
+found_in = "River official room description"
+
+[[contract]]
+id = "771DvtPMwt2PumPyrFvsz7fpvU1gogcmb5qtS1yYEEH9"
+what = "Atlas (UI); its index contract is resolved through Atlas's pointer record"
+found_in = "node home page"
+
+[[contract]]
+id = "raAqMhMG7KUpXBU2SxgCQ3Vh4PYjttxdSWd9ftV7RLv"
+what = "River web container"
+found_in = "node home page, River FREENET.md"
+
+[[contract]]
+id = "122f6AR7PyF8d8mhczuNQM4xrLtBf5t8g2iB7PEVT7KC"
+what = "Freenet Mail (site only)"
+found_in = "node home page"
+
+[[contract]]
+id = "EqJ5YpEEV3XLqEvKWLQHFhGAac2qXzSUoE6k2zbdnXBr"
+what = "Delta"
+found_in = "node home page"
+
+[[contract]]
+id = "DLog47hEsrtuGT4N5XCeMBG45m4n1aWM89tBZXue2E1N"
+what = "Ghostkey Identity Vault"
+found_in = "node home page, Freebird"
+
+[[contract]]
+id = "8nXH9SDHE28yPVbudRJDnf3mJi1AFZeV9EYGsqeya1Nv"
+what = "Freebird web app"
+found_in = "Freebird common/src/attestation.rs"
+
+[[contract]]
+id = "9fGcxYMNAdMET8h9mBsBobCHqHKV2YzxCfAN68rB8JBQ"
+what = "Freebird directory (current build)"
+found_in = "Freebird ui/src/keys.rs"
+
+[[contract]]
+id = "Lci4MiN15tQ41PKqkzbj2mi9qXMuphQG8vU4tqt5CJG"
+what = "Freebird directory (live build)"
+found_in = "Freebird ui/src/keys.rs"
+
+[[contract]]
+id = "H95nuEskNdZkteREY4fVRVQyj3cjiG5iNJcQM64pFK8p"
+what = "unknown app (weather link)"
+found_in = "River official room description"
+
+# Not enqueued yet: used by the River room extractor (build step 3).
+[[river_room]]
+owner = "4uNUKFzZQCnzo4K2ecZ16cMsYEEfoaRS35z6exEsbvm4"
+what = "River Official room (name and description only)"
+found_in = "River ui/src/short_handle.rs"
+
+# Pointer records that resolve current code hashes (not indexed).
+[[pointer]]
+id = "Ai4VLoC2jGdhpcB2UU8VPo3efUoxjm1Ju9VKXqRC63Az"
+what = "River room contract"
+
+[[pointer]]
+id = "6qF2H5JRPBxbKC45UtPnzdDzyfsejYFW1UwDLGDU66mu"
+what = "River chat delegate"

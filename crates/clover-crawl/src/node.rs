@@ -1,16 +1,17 @@
-//! Fetching contract state from our own node over its WebSocket API.
+//! Talking to our own node over its WebSocket API.
 //!
 //! `WebApi::recv` is not cancellation-safe and responses carry no request id, so each
-//! connection has at most one GET in flight, and a connection whose wait was cut short
-//! (timeout) or that returned anything unexpected is closed instead of reused. Concurrency
-//! comes from a small pool of connections.
+//! connection has at most one request in flight, and a connection whose wait was cut short
+//! (timeout) or that answered with an error is closed instead of reused. Concurrency comes
+//! from a small pool of connections.
 
 use std::str::FromStr;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use freenet_stdlib::client_api::{
-    ClientRequest, ContractRequest, ContractResponse, HostResponse, WebApi,
+    ClientRequest, ContractRequest, ContractResponse, HostResponse, NodeDiagnosticsConfig,
+    NodeQuery, QueryResponse, WebApi,
 };
 use freenet_stdlib::prelude::ContractInstanceId;
 use tokio::sync::{Mutex, Semaphore};
@@ -54,43 +55,37 @@ impl Node {
         Ok(WebApi::start(ws))
     }
 
-    /// GET a contract. `Ok(None)` means the node answered that it could not find it.
-    pub async fn get(&self, id: &str, with_code: bool) -> Result<Option<Fetched>> {
-        let instance = ContractInstanceId::from_str(id)
-            .map_err(|e| anyhow!("invalid contract id {id:?}: {e}"))?;
+    /// Send one request on a pooled connection and wait for its one response.
+    async fn request(&self, what: &str, request: ClientRequest<'static>) -> Result<HostResponse> {
         let _slot = self.slots.acquire().await?;
         let pooled = self.idle.lock().await.pop();
         let mut api = match pooled {
             Some(api) => api,
             None => self.connect().await?,
         };
-        let result = Self::get_on(&mut api, instance, with_code, self.timeout).await;
-        // Only a connection that delivered exactly the answer to its request is reusable.
-        if result.is_ok() {
-            self.idle.lock().await.push(api);
-        }
-        result
+        api.send(request)
+            .await
+            .with_context(|| format!("sending {what}"))?;
+        let response = tokio::time::timeout(self.timeout, api.recv())
+            .await
+            .map_err(|_| anyhow!("{what} timed out after {:?}", self.timeout))?
+            .map_err(|e| anyhow!("{what} failed: {e}"))?;
+        // Only a connection that delivered a whole answer to its request is reused.
+        self.idle.lock().await.push(api);
+        Ok(response)
     }
 
-    async fn get_on(
-        api: &mut WebApi,
-        instance: ContractInstanceId,
-        with_code: bool,
-        timeout: Duration,
-    ) -> Result<Option<Fetched>> {
-        api.send(ClientRequest::ContractOp(ContractRequest::Get {
+    /// GET a contract. `Ok(None)` means the node answered that it could not find it.
+    pub async fn get(&self, id: &str, with_code: bool) -> Result<Option<Fetched>> {
+        let instance = ContractInstanceId::from_str(id)
+            .map_err(|e| anyhow!("invalid contract id {id:?}: {e}"))?;
+        let request = ClientRequest::ContractOp(ContractRequest::Get {
             key: instance,
             return_contract_code: with_code,
             subscribe: false,
             blocking_subscribe: false,
-        }))
-        .await
-        .context("sending GET")?;
-        let response = tokio::time::timeout(timeout, api.recv())
-            .await
-            .map_err(|_| anyhow!("GET {instance} timed out after {timeout:?}"))?
-            .map_err(|e| anyhow!("GET {instance} failed: {e}"))?;
-        match response {
+        });
+        match self.request(&format!("GET {instance}"), request).await? {
             HostResponse::ContractResponse(ContractResponse::GetResponse {
                 key,
                 contract,
@@ -112,6 +107,29 @@ impl Node {
                 Ok(None)
             }
             other => bail!("unexpected response to GET {instance}: {other}"),
+        }
+    }
+
+    /// Instance ids (base58) of every contract the node currently hosts.
+    pub async fn hosted(&self) -> Result<Vec<String>> {
+        let config = NodeDiagnosticsConfig {
+            include_node_info: false,
+            include_network_info: false,
+            include_subscriptions: false,
+            // Empty: every hosted contract.
+            contract_keys: Vec::new(),
+            include_system_metrics: false,
+            include_detailed_peer_info: false,
+            include_subscriber_peer_ids: false,
+        };
+        let request = ClientRequest::NodeQueries(NodeQuery::NodeDiagnostics { config });
+        match self.request("node diagnostics query", request).await? {
+            HostResponse::QueryResponse(QueryResponse::NodeDiagnostics(resp)) => {
+                let mut ids: Vec<String> = resp.contract_states.into_keys().collect();
+                ids.sort();
+                Ok(ids)
+            }
+            other => bail!("unexpected response to the node diagnostics query: {other}"),
         }
     }
 }

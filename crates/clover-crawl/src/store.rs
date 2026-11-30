@@ -161,6 +161,21 @@ impl Store {
         Ok(())
     }
 
+    /// Enqueue a contract our node hosts: depth 0 at normal priority (not a seed, not a
+    /// candidate). Revives a candidate or a dropped contract. Returns whether it was new.
+    pub fn add_hosted(&self, id: &str) -> Result<bool> {
+        let known = self.status(id)?.is_some();
+        self.conn.execute(
+            "INSERT INTO contracts (id, depth, found_via, status) VALUES (?1, 0, 'node-cache', 'pending')
+             ON CONFLICT (id) DO UPDATE SET
+                depth = 0,
+                status = CASE WHEN status IN ('candidate', 'dropped') THEN 'pending' ELSE status END,
+                next_fetch = CASE WHEN status = 'dropped' THEN NULL ELSE next_fetch END",
+            [id],
+        )?;
+        Ok(!known)
+    }
+
     /// Contracts due at `now`, best first: seeds, then linked before candidates, then shallow first.
     pub fn due(&self, now: i64, limit: usize) -> Result<Vec<Due>> {
         let mut stmt = self.conn.prepare_cached(
@@ -406,6 +421,17 @@ mod tests {
             id: id.into(),
             candidate,
         }
+    }
+
+    #[test]
+    fn hosted_contracts_rank_after_seeds() {
+        let s = Store::open_in_memory().unwrap();
+        assert!(s.add_hosted("H").unwrap());
+        s.add_seed("S").unwrap();
+        assert!(!s.add_hosted("H").unwrap());
+        let due: Vec<_> = s.due(0, 10).unwrap().into_iter().map(|d| d.id).collect();
+        assert_eq!(due, vec!["S", "H"]);
+        assert_eq!(s.depth("H").unwrap(), Some(0));
     }
 
     #[test]

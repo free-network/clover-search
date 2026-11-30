@@ -7,11 +7,13 @@ use anyhow::{Context, Result, bail};
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use tantivy::IndexWriter;
+use tokio::time::Instant;
 use tracing::{info, warn};
 
 use crate::classify::{Kind, classify};
 use crate::extract::{Doc, Extracted};
 use crate::node::{Fetched, Node};
+use crate::seeds::parse_id;
 use crate::store::{Due, FetchOutcome, Status, Store};
 use crate::text_index::{TextIndex, doc_kind_str};
 
@@ -23,12 +25,36 @@ const BACKOFF_MAX: i64 = 7 * DAY;
 pub trait Fetcher {
     /// `Ok(None)`: the node answered that the contract does not exist.
     fn get(&self, id: &str, with_code: bool) -> impl Future<Output = Result<Option<Fetched>>>;
+    /// Instance ids of every contract the node hosts.
+    fn hosted(&self) -> impl Future<Output = Result<Vec<String>>>;
 }
 
 impl Fetcher for Node {
     fn get(&self, id: &str, with_code: bool) -> impl Future<Output = Result<Option<Fetched>>> {
         Node::get(self, id, with_code)
     }
+
+    fn hosted(&self) -> impl Future<Output = Result<Vec<String>>> {
+        Node::hosted(self)
+    }
+}
+
+/// How often a long crawl re-reads the node's hosted contracts.
+pub const NODE_CACHE_REFRESH: Duration = Duration::from_secs(30 * 60);
+
+/// Enqueue every contract the node hosts. Returns `(listed, newly enqueued)`.
+pub async fn seed_from_node<F: Fetcher>(store: &Store, fetcher: &F) -> Result<(usize, usize)> {
+    let ids = fetcher.hosted().await?;
+    let mut new = 0;
+    for id in &ids {
+        let id = parse_id(id).with_context(|| format!("node listed {id:?}"))?;
+        new += store.add_hosted(&id)? as usize;
+    }
+    info!(
+        listed = ids.len(),
+        new, "enqueued the node's hosted contracts"
+    );
+    Ok((ids.len(), new))
 }
 
 #[derive(Debug, Clone)]
@@ -102,8 +128,13 @@ pub async fn crawl<F: Fetcher>(
     let mut in_flight = FuturesUnordered::new();
     let mut busy: HashSet<String> = HashSet::new();
     let budget_left = |started: usize| opts.max_fetches.is_none_or(|max| started < max);
+    let mut next_refresh = Instant::now();
 
     loop {
+        if Instant::now() >= next_refresh {
+            seed_from_node(store, fetcher).await?;
+            next_refresh = Instant::now() + NODE_CACHE_REFRESH;
+        }
         let free = opts.concurrency - in_flight.len();
         if free > 0 && budget_left(started) {
             for due in store.due(unix_now(), free + busy.len())? {
@@ -128,12 +159,10 @@ pub async fn crawl<F: Fetcher>(
             let Some(at) = store.next_due_at()? else {
                 bail!("the frontier is empty; add seeds first");
             };
-            let wait = (at - unix_now()).max(0) as u64;
-            info!(
-                seconds = wait,
-                "nothing due; waiting for the next scheduled fetch"
-            );
-            tokio::time::sleep(Duration::from_secs(wait)).await;
+            let due_in = Duration::from_secs((at - unix_now()).max(0) as u64);
+            let wait = due_in.min(next_refresh.saturating_duration_since(Instant::now()));
+            info!(seconds = wait.as_secs(), "nothing due; waiting");
+            tokio::time::sleep(wait).await;
             continue;
         };
         busy.remove(&due.id);
@@ -295,6 +324,7 @@ mod tests {
         /// `None`: not found. Missing entry: transport error.
         states: HashMap<String, Option<Vec<u8>>>,
         calls: RefCell<Vec<(String, bool)>>,
+        hosted: Vec<String>,
     }
 
     impl Fetcher for FakeNode {
@@ -308,6 +338,10 @@ mod tests {
                     code_hash: with_code.then(|| "CODE".to_string()),
                 })),
             }
+        }
+
+        async fn hosted(&self) -> Result<Vec<String>> {
+            Ok(self.hosted.clone())
         }
     }
 
@@ -330,10 +364,14 @@ mod tests {
             .insert(a.clone(), Some(format!("see freenet:{b}").into_bytes()));
         node.states
             .insert(b.clone(), Some(format!("and freenet:{c}").into_bytes()));
-        // c is missing: every GET of it fails.
+        // c is missing: every GET of it fails. h is only known from the node cache.
+        let h = id(4);
+        node.hosted = vec![h.clone()];
+        node.states.insert(h.clone(), Some(Vec::new()));
 
         let stats = crawl(&mut store, &index, &node, &opts()).await.unwrap();
-        assert_eq!((stats.fetched, stats.failed), (2, 1));
+        assert_eq!((stats.fetched, stats.failed), (3, 1));
+        assert_eq!(store.status(&h).unwrap(), Some(Status::Ok));
         assert_eq!(store.edges_from(&a).unwrap(), vec![b.clone()]);
         assert_eq!(store.depth(&c).unwrap(), Some(2));
         assert_eq!(store.status(&c).unwrap(), Some(Status::Failed));
@@ -344,7 +382,7 @@ mod tests {
         store.reschedule_all(0).unwrap();
         node.calls.borrow_mut().clear();
         let stats = crawl(&mut store, &index, &node, &opts()).await.unwrap();
-        assert_eq!((stats.fetched, stats.unchanged), (2, 2));
+        assert_eq!((stats.fetched, stats.unchanged), (3, 3));
         let calls = node.calls.borrow();
         assert!(calls.iter().any(|(i, with_code)| *i == a && !with_code));
     }
