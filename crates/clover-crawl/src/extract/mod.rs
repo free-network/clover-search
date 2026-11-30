@@ -5,6 +5,7 @@
 use serde::{Deserialize, Serialize};
 
 pub mod links;
+pub mod unknown;
 pub mod website;
 
 /// One searchable item inside a contract (a page, a peep, a profile, a room).
