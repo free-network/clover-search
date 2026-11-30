@@ -86,10 +86,6 @@ impl TrustList {
         std::iter::once(&self.builtin).chain(&self.extra).cloned().collect()
     }
 
-    pub fn len(&self) -> usize {
-        1 + self.extra.len()
-    }
-
     pub fn is_builtin(&self, vk: &[u8; 32]) -> bool {
         self.builtin.vk == *vk
     }
@@ -188,7 +184,7 @@ mod tests {
         assert_eq!(t.hash_value(), None);
         t.add(&b58(2), "alice").unwrap();
         t.add(&b58(3), "").unwrap();
-        assert_eq!(t.len(), 3);
+        assert_eq!(t.all().len(), 3);
         let names: Vec<String> = t.all().iter().map(Publisher::name).collect();
         let short = format!("{}…{}", &b58(3)[..4], &b58(3)[b58(3).len() - 4..]);
         assert_eq!(names, [BUILTIN_LABEL.to_owned(), "alice".into(), short]);
@@ -197,7 +193,7 @@ mod tests {
         assert!(t.add(&b58(2), "").unwrap_err().contains("alice"));
         t.remove(&vk(1));
         t.remove(&vk(2));
-        assert_eq!(t.len(), 2);
+        assert_eq!(t.all().len(), 2);
         assert!(t.is_builtin(&vk(1)));
     }
 
@@ -223,7 +219,7 @@ mod tests {
     fn bad_hash_entries_are_reported_not_dropped_silently() {
         let hash = format!("#idx={},nonsense,{}:x,{}:dup,,", b58(2), b58(1), b58(2));
         let (t, problems) = TrustList::from_hash(vk(1), &hash);
-        assert_eq!(t.len(), 2);
+        assert_eq!(t.all().len(), 2);
         assert_eq!(problems.len(), 3, "{problems:?}");
         assert!(problems[0].contains("\"nonsense\""), "{problems:?}");
         assert!(problems[1].contains("already on the list"), "{problems:?}");

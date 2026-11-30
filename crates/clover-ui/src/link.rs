@@ -85,14 +85,12 @@ pub fn query_hash(q: &str) -> String {
 /// The URL hash for a query and the trust list's `idx=` value (DESIGN §6
 /// "Several indexes"): `#q=…&idx=…`, leaving out an empty part, `#` if both are.
 pub fn state_hash(q: &str, idx: Option<&str>) -> String {
-    let mut parts = vec![];
-    if !q.is_empty() {
-        parts.push(format!("q={}", encode(q)));
-    }
+    let mut hash = if q.is_empty() { "#".to_owned() } else { query_hash(q) };
     if let Some(idx) = idx {
-        parts.push(format!("idx={idx}"));
+        hash += if q.is_empty() { "idx=" } else { "&idx=" };
+        hash += idx;
     }
-    format!("#{}", parts.join("&"))
+    hash
 }
 
 /// The query in a URL hash written by [`query_hash`] (or by hand: `+` is a
