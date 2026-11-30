@@ -390,6 +390,11 @@ pub fn App() -> Element {
     };
 
     let home = query().trim().is_empty() && !help();
+    // While a search runs, `results` still holds the previous one: show this
+    // search's progress (and partial rows) instead, on every search, not only the
+    // first. Reading the state subscribes to it.
+    let pending = matches!(*results.state().read(), UseResourceState::Pending);
+    let shown = if pending { None } else { results.read().clone() };
     let q = query();
     let names: Vec<String> = trust.read().all().iter().map(Publisher::name).collect();
     let n_indexes = names.len();
@@ -505,7 +510,9 @@ pub fn App() -> Element {
                         run_query,
                     }
                 } else if !home {
-                    match &*results.read() {
+                    // While a search runs, `results` still holds the previous one: show the
+                    // progress (and this search's partial rows), never the old results.
+                    match shown {
                         None => match partial() {
                             Some((pq, pp, s)) if pq == q && pp == page() => rsx! {
                                 Progress { bar: progress(), names: names.clone() }
