@@ -1244,3 +1244,59 @@ Smaller choices made during implementation and accepted in bulk
   decoded.
 * No opt-out of asocial's own; the Freebird `#noindex` convention is not
   applied to asocial profiles.
+
+## 12. Index v6 (planned, user decision 2026-11-30)
+
+This adapts the architecture proposed in `freenet-search-architecture.md`
+(sharded index, two network waves) to the decisions above. It follows the v5
+work (pagination, no caps on findability).
+
+**Adopted**
+* **Content-addressed, immutable chunks plus a signed snapshot manifest.**
+  * A new chunk contract in freenet-shared: params `{content_hash, kind}`,
+    and `validate_state` checks that `blake3(state) == content_hash`. Merge
+    is a no-op.
+  * The signed manifest (fixed key from `publisher_vk ‖ index_name`, highest
+    version wins) lists the hash of every chunk. A query reads one
+    consistent snapshot, so generations no longer mix and the "index
+    updating" notice goes away.
+  * Unchanged chunks keep their keys and so their hosting.
+  * The per-shard ed25519 check becomes a hash check, and only the manifest
+    is signed.
+* **The indexer subscribes to keep every live chunk hosted.** This replaces
+  the 3-day re-publish. The 500-subscriptions-per-connection cap is handled
+  with several connections. Chunks of superseded snapshots are dropped after
+  a grace period.
+* **Two waves per query**, with query-time scoring kept:
+  * Wave 1, term chunks: postings carry the query-time inputs inline (`tf`,
+    doc length, coarse log-quantised PageRank, kind, app, ts), so the
+    separate factor-shard wave is gone.
+  * Exact BM25 × PageRank × freshness is computed on the client from those
+    inputs and the manifest's `N` and `avgdl`.
+  * The first page's titles come inline (tier A).
+  * Wave 2: passage blocks for the visible rows only.
+* **Impact tiers, without caps.** Tier A holds a term's top postings by a
+  doc-local proxy, with title and a short teaser, so the first page renders
+  after wave 1. Tiers B and C hold everything else, loaded as the user pages.
+  Every doc stays reachable, and the order is exact once the tiers involved
+  have been read. The UI shows when a page's order is still approximate.
+* **A passage store:** docs are split into passages of about 100–300 words,
+  and postings point at `(doc_id, passage_id)`. The snippet is the passage
+  that matched, highlighted on the client. Passages are packed into blocks
+  of about 64–256 KB, compressed with zstd dictionaries trained on the corpus
+  and shipped in the manifest. Dictionaries are retrained only at full
+  rebuilds.
+* **Term-range boundaries in the manifest**, not a full FST. Each term chunk
+  carries its own dictionary, and prefix completion uses the ordered ranges,
+  which replace the prefix shards. Posting data stays in hashed buckets for
+  privacy.
+* **Client:** the next page is prefetched while idle, and memory is bounded
+  (an LRU passage cache).
+
+**Not adopted, or changed**
+* Precomputed impacts in postings: dropped, because they conflict with
+  query-time BM25 (they would make every rebuild rewrite every term shard).
+* Clustering docs to assign neighbouring IDs: not adopted, because it
+  conflicts with stable doc ids. It may be revisited for full rebuilds only.
+* Chunk size: the 50 MiB state cap is not a target. Freebird saw writes fail
+  well above ~1 MB, so chunks stay at 64–256 KB, and at most around 512 KB.
