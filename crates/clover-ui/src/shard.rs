@@ -4,12 +4,14 @@
 //! * instance id: Freenet's `blake3(code_hash ‖ params)`
 //! * state: `[version u64 BE][signature 64 B][payload]`, the signature covering
 //!   `params ‖ version ‖ payload`.
+//!
+//! States are parsed and checked by the `signed-shard-contract` crate itself
+//! (the same code the contract runs); addressing stays here, since the UI only
+//! knows the contract's code hash, not its wasm.
 
-use ed25519_dalek::{Signature, VerifyingKey};
+use ed25519_dalek::VerifyingKey;
 use freenet_stdlib::prelude::{CodeHash, ContractInstanceId, ContractKey, Parameters};
-
-/// Bytes before the payload: version (8) and signature (64).
-pub const HEADER_LEN: usize = 8 + 64;
+use signed_shard_contract::ShardState;
 
 /// Contract parameters of the shard called `name`.
 pub fn params(vk: &VerifyingKey, name: &str) -> Vec<u8> {
@@ -31,14 +33,15 @@ pub fn instance_id(code_hash: &[u8; 32], vk: &VerifyingKey, name: &str) -> Contr
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum StateError {
-    TooShort(usize),
+    /// Not a well-formed state (too short for the header, payload too large).
+    Malformed(String),
     BadSignature,
 }
 
 impl std::fmt::Display for StateError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::TooShort(n) => write!(f, "state is {n} bytes, shorter than the {HEADER_LEN}-byte header"),
+            Self::Malformed(reason) => f.write_str(reason),
             Self::BadSignature => f.write_str("signature does not verify against the publisher key"),
         }
     }
@@ -53,20 +56,11 @@ pub struct Verified<'a> {
 
 /// Strip the header from the state of shard `name` and verify its signature.
 pub fn verify<'a>(vk: &VerifyingKey, name: &str, state: &'a [u8]) -> Result<Verified<'a>, StateError> {
-    if state.len() < HEADER_LEN {
-        return Err(StateError::TooShort(state.len()));
-    }
-    let (version, rest) = state.split_at(8);
-    let (sig, payload) = rest.split_at(64);
-    let sig = Signature::from_slice(sig).map_err(|_| StateError::BadSignature)?;
-    let mut msg = params(vk, name);
-    msg.extend_from_slice(version);
-    msg.extend_from_slice(payload);
-    vk.verify_strict(&msg, &sig).map_err(|_| StateError::BadSignature)?;
-    Ok(Verified {
-        version: u64::from_be_bytes(version.try_into().unwrap()),
-        payload,
-    })
+    let parsed = ShardState::parse(state).map_err(|e| StateError::Malformed(e.to_string()))?;
+    parsed
+        .verify(&params(vk, name), vk)
+        .map_err(|_| StateError::BadSignature)?;
+    Ok(Verified { version: parsed.version, payload: parsed.payload })
 }
 
 /// The publisher side of [`verify`], for tests.
@@ -123,7 +117,8 @@ mod tests {
         let other = SigningKey::from_bytes(&[8; 32]).verifying_key();
         assert_eq!(verify(&other, "t/3", &state), Err(StateError::BadSignature));
 
-        assert_eq!(verify(&vk, "t/3", &state[..71]), Err(StateError::TooShort(71)));
+        let short = verify(&vk, "t/3", &state[..71]).unwrap_err();
+        assert!(matches!(&short, StateError::Malformed(r) if r.contains("71")), "{short}");
     }
 
     #[test]

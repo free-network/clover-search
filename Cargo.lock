@@ -559,6 +559,7 @@ dependencies = [
  "futures",
  "js-sys",
  "serde",
+ "signed-shard-contract",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",

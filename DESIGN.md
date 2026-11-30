@@ -213,6 +213,12 @@ current.
 The wasm is built reproducibly and committed (the same discipline as
 `website_contract.wasm`), because changing it moves every shard's address.
 
+Both sides link the crate (freenet-stdlib 0.12, pinned by `Cargo.lock`):
+`clover-search publish` uses its `publisher` feature (params, signing,
+instance ids), and the UI uses its state parsing and signature check. The UI
+still derives addresses itself, because it knows only the contract's code
+hash, not its wasm.
+
 ### Shards
 
 All payloads are CBOR, compressed with zstd. The native builder uses the C
