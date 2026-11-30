@@ -539,7 +539,10 @@ mod tests {
         let f = node.get(&id, false).await.unwrap().expect("Freefold global index not found");
         let out = extract(&id, SITE, "Freefold", &f.state);
         eprintln!("state {} bytes, {} docs, {} discovered", f.state.len(), out.docs.len(), out.discovered.len());
-        for d in out.docs.iter().take(3) {
+        let with_text = out.docs.iter().filter(|d| !d.text.is_empty()).count();
+        let titles: HashSet<&str> = out.docs.iter().map(|d| d.title.as_str()).collect();
+        eprintln!("{with_text} docs with text, {} distinct titles", titles.len());
+        for d in out.docs.iter().filter(|d| !d.text.is_empty()).take(3) {
             eprintln!("{} | {} | {:.120}", d.item_key, d.title, d.text);
         }
         assert!(!out.docs.is_empty());
