@@ -15,54 +15,17 @@ use freenet_stdlib::client_api::{
     ClientRequest, ContractRequest, ContractResponse, HostResponse, WebApi,
 };
 use freenet_stdlib::prelude::{
-    ContractCode, ContractContainer, ContractInstanceId, ContractKey, ContractWasmAPIVersion,
-    Parameters, WrappedContract, WrappedState,
+    ContractCode, ContractContainer, ContractKey, ContractWasmAPIVersion, Parameters,
+    WrappedContract, WrappedState,
 };
 use tokio_tungstenite::connect_async;
 
 use crate::build::payload_hash;
 use crate::build::state::{BuildState, Published};
 
-/// The `signed-shard-contract` wire format (params and signed state), implemented here
-/// from its spec. The crate in `freenet-shared` can't be linked yet: it depends on
-/// freenet-stdlib 0.1.x, whose exported `__frnt_*` symbols collide with the 0.12 the
-/// crawler uses. Switch to its `params` / `sign_state` / `CONTRACT_WASM` once it moves
-/// to 0.12; `matches_the_spec` pins the format meanwhile.
-pub mod shard_contract {
-    use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
-
-    pub const MAX_SHARD_NAME_LEN: usize = 64;
-
-    /// Contract parameters: `publisher_vk(32) ‖ shard_name` (1..=64 bytes).
-    pub fn params(publisher: &VerifyingKey, shard_name: &str) -> anyhow::Result<Vec<u8>> {
-        anyhow::ensure!(
-            (1..=MAX_SHARD_NAME_LEN).contains(&shard_name.len()),
-            "shard name {shard_name:?} must be 1..={MAX_SHARD_NAME_LEN} bytes"
-        );
-        let mut p = Vec::with_capacity(32 + shard_name.len());
-        p.extend_from_slice(publisher.as_bytes());
-        p.extend_from_slice(shard_name.as_bytes());
-        Ok(p)
-    }
-
-    /// State `[version u64 BE][sig 64][payload]`, signed over `params ‖ version BE ‖ payload`.
-    pub fn sign_state(
-        key: &SigningKey,
-        shard_name: &str,
-        version: u64,
-        payload: &[u8],
-    ) -> anyhow::Result<Vec<u8>> {
-        let mut msg = params(&key.verifying_key(), shard_name)?;
-        msg.extend_from_slice(&version.to_be_bytes());
-        msg.extend_from_slice(payload);
-        let sig = key.sign(&msg);
-        let mut state = Vec::with_capacity(8 + 64 + payload.len());
-        state.extend_from_slice(&version.to_be_bytes());
-        state.extend_from_slice(&sig.to_bytes());
-        state.extend_from_slice(payload);
-        Ok(state)
-    }
-}
+/// The `signed-shard-contract` crate from `freenet-shared`: contract params and signed
+/// states (DESIGN §5). `matches_the_spec` pins its wire format against the spec.
+pub use signed_shard_contract as shard_contract;
 
 /// Write a new random signing key to `path` (hex of the 32-byte secret, mode 0600 on
 /// unix). Refuses to overwrite.
@@ -246,11 +209,7 @@ pub async fn execute<P: Putter>(
 
 /// Instance id (base58) of a shard contract.
 pub fn instance_id(wasm: &[u8], params: &[u8]) -> String {
-    ContractInstanceId::from_params_and_code(
-        Parameters::from(params.to_vec()),
-        ContractCode::from(wasm.to_vec()),
-    )
-    .encode()
+    shard_contract::instance_id(wasm, params).encode()
 }
 
 /// Checks that `wasm` is a raw wasm module (not an fdev-packaged one).

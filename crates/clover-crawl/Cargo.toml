@@ -24,6 +24,8 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 rusqlite_migration = "2.9"
 scraper = "0.29"
 serde.workspace = true
+# Shard contract params / signed states (DESIGN §5); version pinned by Cargo.lock.
+signed-shard-contract = { git = "https://github.com/free-network/freenet-shared", default-features = false, features = ["publisher"] }
 serde_json = "1"
 sha2 = "0.10"
 tantivy = "0.27"

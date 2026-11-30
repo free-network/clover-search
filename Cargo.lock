@@ -505,6 +505,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "signed-shard-contract",
  "tantivy",
  "tar",
  "tempfile",
@@ -4009,6 +4010,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77549399552de45a898a580c1b41d445bf730df867cc44e6c0233bbc4b8329de"
 dependencies = [
  "rand_core 0.6.4",
+]
+
+[[package]]
+name = "signed-shard-contract"
+version = "0.1.0"
+source = "git+https://github.com/free-network/freenet-shared#28cfc92b7600d0ad865a1e54d68b37358332fa84"
+dependencies = [
+ "ed25519-dalek",
+ "freenet-stdlib",
 ]
 
 [[package]]
