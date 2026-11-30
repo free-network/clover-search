@@ -322,7 +322,8 @@ mod tests {
     use ed25519_dalek::{Signature, Verifier};
 
     use super::*;
-    use crate::build::tests::{NOW, crawl, run_build};
+    use crate::build::Counts;
+    use crate::build::tests::{NOW, change_doc, changed_in, crawl, force_counts, run_build};
 
     fn key() -> SigningKey {
         SigningKey::from_bytes(&[7; 32])
@@ -461,6 +462,46 @@ mod tests {
         manifest.built_at = NOW;
         std::fs::write(c.out().join("manifest"), clover_index::encode(&manifest)).unwrap();
         assert!(plan(&state, &c.out(), &vk, None, NOW + 10).is_err());
+    }
+
+    /// Two consecutive builds with one changed doc: the dry run of the second publishes
+    /// only the shards whose content changed, plus the manifest.
+    #[tokio::test]
+    async fn rebuild_republishes_only_changed_shards() {
+        let c = crawl();
+        let state = BuildState::open_in_memory().unwrap();
+        let counts = Counts {
+            term: 8,
+            factor: 2,
+            doc: 4,
+        };
+        force_counts(&c, &state, 1, counts);
+        run_build(&c, &state, NOW).unwrap();
+        let k = key();
+        let p = plan(&state, &c.out(), &k.verifying_key(), None, NOW).unwrap();
+        assert_eq!(p.shards.len(), 1 + 8 + 2 + 4);
+        execute(&state, &k, &p, &mut Recorder::default(), || NOW)
+            .await
+            .unwrap();
+
+        change_doc(&c, "A/cook", "recipes for stew");
+        let r = run_build(&c, &state, NOW + 1).unwrap();
+        let changed = changed_in(&r);
+        assert!(
+            !changed.is_empty() && changed.len() <= 3,
+            "two term shards and a doc shard at most: {changed:?}"
+        );
+        let p = plan(&state, &c.out(), &k.verifying_key(), None, NOW + 2).unwrap();
+        let mut names: Vec<&str> = p.shards.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names.pop(), Some(MANIFEST_SHARD), "manifest last");
+        names.sort_unstable();
+        assert_eq!(names, changed);
+        assert!(
+            p.shards
+                .iter()
+                .all(|s| s.action == Action::Changed && s.version == NOW + 1)
+        );
+        assert_eq!(p.unchanged, 8 + 2 + 4 - changed.len());
     }
 
     #[test]

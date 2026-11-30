@@ -138,7 +138,13 @@ pub(crate) fn crawl() -> Crawl {
     }
     // In tantivy, but the store has no row for it (like a noindex doc).
     index
-        .upsert(&w, 999, "A", &doc("A/hidden", "Freenet", "freenet", None), &[])
+        .upsert(
+            &w,
+            999,
+            "A",
+            &doc("A/hidden", "Freenet", "freenet", None),
+            &[],
+        )
         .unwrap();
     w.commit().unwrap();
     drop(store);
@@ -156,6 +162,58 @@ pub(crate) fn crawl() -> Crawl {
     )
     .unwrap();
     c
+}
+
+/// Re-index the doc `item_key` with `text` (same title, kind and link), then merge all
+/// segments so tantivy's corpus statistics no longer count the replaced copy.
+pub(crate) fn change_doc(c: &Crawl, item_key: &str, text: &str) {
+    let (doc_id, contract): (i64, String) = Connection::open(c.db())
+        .unwrap()
+        .query_row(
+            "SELECT doc_id, contract_id FROM docs WHERE item_key = ?1",
+            [item_key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let index = TextIndex::open(&c.index()).unwrap();
+    let mut w = index.writer().unwrap();
+    let title = if item_key == "A/cook" { "Cooking" } else { "" };
+    index
+        .upsert(
+            &w,
+            doc_id as u64,
+            &contract,
+            &doc(item_key, title, text, None),
+            &[],
+        )
+        .unwrap();
+    w.commit().unwrap();
+    drop(w);
+    let raw = tantivy::Index::open_in_dir(c.index()).unwrap();
+    let mut w: tantivy::IndexWriter = raw.writer(50_000_000).unwrap();
+    let segments = raw.searchable_segment_ids().unwrap();
+    if segments.len() > 1 {
+        w.merge(&segments).wait().unwrap();
+    }
+    w.commit().unwrap();
+    w.wait_merging_threads().unwrap();
+}
+
+/// Make the next build use at least these shard counts, as if a previous build
+/// (generation `generation`, no recorded contents) had needed them.
+pub(crate) fn force_counts(c: &Crawl, state: &BuildState, generation: u64, counts: Counts) {
+    state
+        .record_build(generation, NOW, counts, 3, &c.out(), &[])
+        .unwrap();
+}
+
+/// Shard names whose generation in `r` is `r.generation`, manifest excluded.
+pub(crate) fn changed_in(r: &Report) -> Vec<String> {
+    r.shards
+        .iter()
+        .filter(|(name, s)| *name != MANIFEST_SHARD && s.generation == r.generation)
+        .map(|(name, _)| name.clone())
+        .collect()
 }
 
 pub(crate) fn run_build(c: &Crawl, state: &BuildState, now_ms: u64) -> Result<Report> {
@@ -241,6 +299,7 @@ fn generations_advance_and_counts_never_shrink() {
             },
             3,
             &c.out(),
+            &[],
         )
         .unwrap();
     let r = run_build(&c, &state, NOW + 1).unwrap();
@@ -285,4 +344,90 @@ fn snippets() {
     assert!(s.chars().count() <= SNIPPET_CHARS && s.ends_with("word"));
     let one = "x".repeat(300);
     assert_eq!(snippet(&one).chars().count(), SNIPPET_CHARS);
+}
+
+#[test]
+fn unchanged_shards_keep_generation_and_bytes() {
+    let c = crawl();
+    let state = BuildState::open_in_memory().unwrap();
+    let counts = Counts {
+        term: 8,
+        factor: 2,
+        doc: 4,
+    };
+    force_counts(&c, &state, 1, counts);
+    let first = run_build(&c, &state, NOW).unwrap();
+    assert_eq!(first.generation, 2);
+    assert_eq!(
+        changed_in(&first).len(),
+        8 + 2 + 4,
+        "nothing recorded before"
+    );
+
+    // Same crawl: every shard keeps generation 2 and its bytes; the manifest moves on.
+    let second = run_build(&c, &state, NOW + 1).unwrap();
+    assert_eq!(second.generation, 3);
+    assert!(changed_in(&second).is_empty());
+    assert_eq!(
+        (
+            first.term_shards.changed,
+            second.term_shards.changed + second.factor_shards.changed + second.doc_shards.changed
+        ),
+        (8, 0)
+    );
+    for (name, s) in &first.shards {
+        if name != MANIFEST_SHARD {
+            assert_eq!(second.shards[name], *s, "{name}");
+        }
+    }
+    let m: Manifest =
+        clover_index::decode(&std::fs::read(c.out().join(MANIFEST_SHARD)).unwrap()).unwrap();
+    assert_eq!(m.generation, 3);
+    assert_eq!(m.shard_generations.term, [2; 8]);
+    assert_eq!(m.shard_generations.factor, [2; 2]);
+    assert_eq!(m.shard_generations.doc, [2; 4]);
+    let r = query_built(&c.out(), "freenet", 10, NOW).unwrap();
+    assert!(
+        !r.stale,
+        "older shard generations that match the manifest are current"
+    );
+
+    // One doc changes a word for another of the same length and document frequency:
+    // only the shards of those two terms and that doc's doc shard change.
+    change_doc(&c, "A/cook", "recipes for stew");
+    let third = run_build(&c, &state, NOW + 2).unwrap();
+    assert_eq!(third.score_max, second.score_max);
+    let doc_id: i64 = Connection::open(c.db())
+        .unwrap()
+        .query_row(
+            "SELECT doc_id FROM docs WHERE item_key = 'A/cook'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let mut expected: Vec<String> = ["soup", "stew"]
+        .iter()
+        .map(|w| term_shard_name(term_shard_of(&clover_index::tokenize(w)[0], 8)))
+        .chain([doc_shard_name(doc_shard_of(doc_id as u32, 4))])
+        .collect();
+    expected.sort();
+    expected.dedup();
+    assert_eq!(changed_in(&third), expected);
+    let r = query_built(&c.out(), "stew", 10, NOW).unwrap();
+    assert_eq!(r.hits[0].doc.link, "freenet:A/cook");
+    assert!(!r.stale);
+}
+
+#[test]
+fn missing_term_shard_file_is_stale() {
+    let c = crawl();
+    let state = BuildState::open_in_memory().unwrap();
+    run_build(&c, &state, NOW).unwrap();
+    std::fs::remove_file(c.out().join("t/0")).unwrap();
+    let r = query_built(&c.out(), "freenet", 10, NOW).unwrap();
+    assert!(r.stale);
+    assert!(r.hits.is_empty());
+    // The manifest and doc shards stay required.
+    std::fs::remove_file(c.out().join("manifest")).unwrap();
+    assert!(query_built(&c.out(), "freenet", 10, NOW).is_err());
 }

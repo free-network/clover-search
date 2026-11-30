@@ -221,11 +221,13 @@ pure-Rust `ruzstd`. Both use the same format.
 
 | Name | Content |
 |---|---|
-| `manifest` | Index generation, tokenizer version, `n_term_shards`, `n_doc_shards`, corpus stats (`N`, `avgdl`), ranking weights, build time |
-| `t/<i>`, i = `xxh3(term) mod n_term_shards` | `term → postings`: up to K = 1000 docs per term, sorted by descending score, each `(doc_id u32 varint-delta, score u8)` |
+| `manifest` | Index generation (the build), tokenizer version, `n_term_shards`, `n_factor_shards`, `n_doc_shards`, corpus stats (`N`, `avgdl`), `score_max`, ranking weights, build time, and the expected generation of every shard (`shard_generations`: one `Vec<u64>` per kind, indexed by shard number) |
+| `t/<i>`, i = `xxh3(term) mod n_term_shards` | `term → postings`: up to K = 1000 docs per term, sorted by descending score, each `(doc_id u32 varint-delta, score u16)` |
 | `f/<k>`, k = `doc_id mod n_factor_shards` | `doc_id → {pagerank u8 (normalized 0–1, quantized), kind, ts?}`, a few bytes per doc |
 | `d/<j>`, j = `doc_id mod n_doc_shards` | `doc_id → {link, title, snippet ≤ 200 chars, kind, ts, author?, source?, aliases}` |
 
+* **Every shard payload** carries the generation in which its content last
+  changed, not the current build's.
 * **Shard counts** are powers of two, chosen so that p95 shard size is
   ≤ 512 KB after compression. A count only grows, and only in a new
   generation.
@@ -239,17 +241,32 @@ pure-Rust `ruzstd`. Both use the same format.
 
 **Publishing.**
 
-* The builder writes every shard. The publisher hashes each payload and
-  PUT/UPDATEs only the shards that changed, with `version = build time`.
+* The builder writes every shard. A shard whose content (everything but its
+  generation field: BLAKE3 of its CBOR with the generation set to 0) matches
+  the previous build's keeps that build's generation, so its bytes are
+  identical. The build state DB keeps each shard's content hash and
+  generation from the last build. The build report counts the changed shards
+  of each kind.
+* The publisher hashes each payload and PUT/UPDATEs only the shards that
+  changed, with `version = build time`. The manifest changes on every build.
 * The manifest goes last.
 * A shard is re-published periodically even when unchanged, to keep it
   resident; the interval is tuned once real eviction behaviour is observed.
 
 **Consistency.** Shards update one by one, not atomically. Each payload
-carries its generation number. If a fetched shard is from a different
-generation than the manifest, the client uses it anyway and marks the result
-"index updating". This is deliberate: updating in place keeps the replication
-each shard has built up, which new keys per generation would throw away.
+carries its own generation, and the manifest lists the generation it expects
+for every shard. If a fetched shard's generation differs from the manifest's
+entry for it, the client uses the shard anyway and marks the result "index
+updating". An unchanged shard from an older build is current, not stale.
+This is deliberate: updating in place keeps the replication each shard has
+built up, which new keys per generation would throw away.
+
+**What changes in a rebuild.** Every posting score depends on the corpus
+statistics (`N`, `avgdl`, each term's document frequency) and on
+`score_max`. Adding, removing or re-indexing a doc usually shifts them, so
+most term shards change too. Before a segment merge, tantivy also still
+counts a replaced doc's tokens. Doc and factor shards change only where
+their docs did.
 
 **Signing key.** A dedicated ed25519 key, stored outside the repo. Its public
 key is compiled into the UI and documented in `FREENET.md`.
@@ -300,10 +317,24 @@ A typical one-to-three-term query costs 1 + ≤3 + ≤n_factor_shards + ≤20 GE
 Factor shards are tiny, so there are few of them. Fetched shards are cached
 for the session.
 
+**Failures and staleness.**
+
+* In the UI, a shard that can't be fetched or whose signature or encoding
+  doesn't check out fails the whole search with an error naming the shard.
+* A shard whose generation differs from the manifest's entry for it is used,
+  and the results show "index updating".
+* The library functions (`candidates`, `rerank`) also mark results stale
+  when a requested term or factor shard is missing from the map they get.
+  That case is for callers that read a partial set of shards:
+  `clover-search query --built` on a directory missing some term or factor
+  files. The manifest and doc shards are still required there.
+
 **Name.** The product is called **clover-search**: that is the UI wordmark, the page title and the CLI binary. Internal crates keep the `clover-*` names.
 
 **Look.** A reddish palette with clover motifs (logo, accents, result
-bullets), on a background that flows red → white → green.
+bullets), on a background that flows red → white → green. The keyboard
+focus ring is the palette's green (at least 4.9:1 against every background,
+light and dark).
 
 Tokenizer: Unicode word segmentation (`unicode-segmentation`), lowercasing,
 NFKC, and the English Snowball stemmer applied to every pure-ASCII token, with
@@ -385,11 +416,21 @@ Smaller choices made during implementation and accepted in bulk
 (2026-11-30). Veto any of them and it gets changed.
 
 **Index (`clover-index`)**
-* Score quantization: one log scale for all terms,
-  `q = round(255·ln(1+s)/ln(1+score_max))`, with `score_max` in the manifest.
+* Score quantization: one log scale for all terms, as a `u16`,
+  `q = round(65535·ln(1+s)/ln(1+score_max))`, with `score_max` in the
+  manifest. Each step is a ~0.007% change at `score_max` = 100, so close
+  scores such as 0.256 and 0.264 no longer tie, as they did with one byte
+  (user decision, 2026-11-30). On the wire, scores are a byte string of
+  big-endian `u16`s.
 * Default weights: α = 1.0; the peep freshness half-life is 30 days.
 * Postings are sorted by score descending, then doc id, and truncated to 1000.
-* `candidates` skips a term whose shard is missing.
+* `candidates` skips a term whose shard is missing and marks the result
+  stale, as `rerank` does for missing factors (user decision, 2026-11-30).
+* Per-shard generations: every shard carries the generation in which its
+  content last changed, and the manifest lists the expected generation of
+  every shard as plain `Vec<u64>`s per kind (user decision, 2026-11-30).
+  Readers reject a manifest whose lists don't match the shard counts or that
+  names a generation newer than its own.
 * Snippets are truncated to 200 chars by the builder; the format doesn't
   enforce it.
 * `DocKind` lives in `clover-index`; `clover-crawl` re-exports it.

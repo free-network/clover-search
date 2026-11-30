@@ -23,11 +23,11 @@ pub fn p95(sizes: &[usize]) -> usize {
 
 /// Smallest power of two `n >= prev` (`prev` 0 means no previous build) whose shards,
 /// as produced by `encode(n)`, have p95 size ≤ `limit`. Returns `n` and those shards.
-pub fn choose_count(
+pub fn choose_count<T: AsRef<[u8]>>(
     prev: u32,
     limit: usize,
-    mut encode: impl FnMut(u32) -> Result<Vec<Vec<u8>>>,
-) -> Result<(u32, Vec<Vec<u8>>)> {
+    mut encode: impl FnMut(u32) -> Result<Vec<T>>,
+) -> Result<(u32, Vec<T>)> {
     if prev != 0 && !prev.is_power_of_two() {
         bail!("previous shard count {prev} is not a power of two");
     }
@@ -37,7 +37,7 @@ pub fn choose_count(
         if shards.len() != n as usize {
             bail!("encoder produced {} shards for count {n}", shards.len());
         }
-        let sizes: Vec<usize> = shards.iter().map(Vec::len).collect();
+        let sizes: Vec<usize> = shards.iter().map(|s| s.as_ref().len()).collect();
         if p95(&sizes) <= limit {
             return Ok((n, shards));
         }

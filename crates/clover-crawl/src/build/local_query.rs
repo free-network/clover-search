@@ -22,57 +22,83 @@ pub struct BuiltHit {
 #[derive(Debug, Clone, PartialEq)]
 pub struct BuiltResults {
     pub hits: Vec<BuiltHit>,
-    /// A shard came from another generation than the manifest ("index updating").
+    /// A shard carries another generation than the manifest lists for it, or a term or
+    /// factor shard file is missing ("index updating").
     pub stale: bool,
     /// Shard files read, in order (manifest first).
     pub shards_read: Vec<String>,
 }
 
 /// Search the build in `dir` for `query`, returning the top `k` at time `now_ms`.
+///
+/// A missing term or factor shard file is left out and marks the result stale, as
+/// `clover_index::candidates` / `rerank` do for shards absent from their maps (a
+/// partially copied directory). The manifest and doc shards are required: any other
+/// read or decode failure is an error.
 pub fn query_built(dir: &Path, query: &str, k: usize, now_ms: u64) -> Result<BuiltResults> {
     let mut read = Vec::new();
-    let mut load = |name: String| -> Result<Vec<u8>> {
+    let mut load_opt = |name: String| -> Result<Option<Vec<u8>>> {
         let path = dir.join(&name);
-        let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-        read.push(name);
-        Ok(bytes)
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                read.push(name);
+                Ok(Some(bytes))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        }
     };
+    fn required(dir: &Path, name: &str, bytes: Option<Vec<u8>>) -> Result<Vec<u8>> {
+        bytes.with_context(|| format!("{} does not exist", dir.join(name).display()))
+    }
     fn parse<T: DeserializeOwned>(name: &str, bytes: &[u8]) -> Result<T> {
         decode(bytes).with_context(|| format!("decoding shard {name}"))
     }
 
-    let manifest: Manifest = parse(MANIFEST_SHARD, &load(MANIFEST_SHARD.into())?)?;
+    let manifest: Manifest = parse(
+        MANIFEST_SHARD,
+        &required(dir, MANIFEST_SHARD, load_opt(MANIFEST_SHARD.into())?)?,
+    )?;
     ensure!(
         manifest.tokenizer_version == TOKENIZER_VERSION,
         "index built with tokenizer v{}, this binary has v{TOKENIZER_VERSION}",
         manifest.tokenizer_version
     );
+    manifest
+        .check()
+        .map_err(|e| anyhow::anyhow!("invalid manifest: {e}"))?;
     let terms = tokenize_query(query);
 
     let mut ts: HashMap<u32, TermShard> = HashMap::new();
     for i in term_shards(&manifest, &terms) {
         let name = term_shard_name(i);
-        ts.insert(i, parse(&name, &load(name.clone())?)?);
+        if let Some(bytes) = load_opt(name.clone())? {
+            ts.insert(i, parse(&name, &bytes)?);
+        }
     }
     let c = candidates(&manifest, &terms, &ts, N_CANDIDATES);
 
     let mut fs: HashMap<u32, FactorShard> = HashMap::new();
     for i in factor_shards(&manifest, &c) {
         let name = factor_shard_name(i);
-        fs.insert(i, parse(&name, &load(name.clone())?)?);
+        if let Some(bytes) = load_opt(name.clone())? {
+            fs.insert(i, parse(&name, &bytes)?);
+        }
     }
     let ranked = rerank(&manifest, c, &fs, now_ms, k);
 
     let mut ds: HashMap<u32, DocShard> = HashMap::new();
     for j in doc_shards(&manifest, &ranked) {
         let name = doc_shard_name(j);
-        ds.insert(j, parse(&name, &load(name.clone())?)?);
+        let bytes = required(dir, &name, load_opt(name.clone())?)?;
+        ds.insert(j, parse(&name, &bytes)?);
     }
     let mut stale = ranked.stale;
     let mut hits = Vec::with_capacity(ranked.hits.len());
     for (doc_id, score) in ranked.hits {
-        let shard = &ds[&doc_shard_of(doc_id, manifest.n_doc_shards)];
-        stale |= shard.generation != manifest.generation;
+        let j = doc_shard_of(doc_id, manifest.n_doc_shards);
+        let shard = &ds[&j];
+        stale |= !manifest.doc_current(j, shard.generation);
         let doc = shard
             .docs
             .get(&doc_id)

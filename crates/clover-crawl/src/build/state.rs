@@ -1,7 +1,10 @@
 //! Build and publish state, in its own SQLite file next to the crawl store: the last
-//! generation and its shard counts (counts never shrink), and the payload hash and
-//! version of every shard as last published.
+//! generation and its shard counts (counts never shrink), the content hash and
+//! generation of every shard of the last build (so an unchanged shard keeps its
+//! generation and bytes), and the payload hash and version of every shard as last
+//! published.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -10,8 +13,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use rusqlite_migration::{M, Migrations};
 
 static MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
-    Migrations::new(vec![M::up(
-        "CREATE TABLE builds (
+    Migrations::new(vec![
+        M::up(
+            "CREATE TABLE builds (
             generation INTEGER PRIMARY KEY NOT NULL,
             built_at INTEGER NOT NULL,
             n_term_shards INTEGER NOT NULL,
@@ -29,7 +33,16 @@ static MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
             published_at INTEGER NOT NULL,
             PRIMARY KEY (publisher, shard)
         ) WITHOUT ROWID;",
-    )])
+        ),
+        // Append-only: add new migrations below, never edit the ones above.
+        M::up(
+            "CREATE TABLE shard_contents (
+            shard TEXT PRIMARY KEY NOT NULL,
+            content_hash TEXT NOT NULL,
+            generation INTEGER NOT NULL
+        ) WITHOUT ROWID;",
+        ),
+    ])
 });
 
 /// Shard counts of one build.
@@ -38,6 +51,14 @@ pub struct Counts {
     pub term: u32,
     pub factor: u32,
     pub doc: u32,
+}
+
+/// One shard of a build: the hash of its content (everything but the generation
+/// field) and the generation in which that content last changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShardContent {
+    pub content_hash: String,
+    pub generation: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,6 +123,26 @@ impl BuildState {
             .optional()?)
     }
 
+    /// Shard contents of the last recorded build, by shard name. Empty before the first
+    /// build that recorded them.
+    pub fn shard_contents(&self) -> Result<HashMap<String, ShardContent>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT shard, content_hash, generation FROM shard_contents")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                ShardContent {
+                    content_hash: r.get(1)?,
+                    generation: r.get::<_, i64>(2)? as u64,
+                },
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Record a build and replace the stored shard contents with `contents` (every
+    /// shard of this build), in one transaction.
     pub fn record_build(
         &self,
         generation: u64,
@@ -109,8 +150,10 @@ impl BuildState {
         counts: Counts,
         n_docs: u64,
         out_dir: &Path,
+        contents: &[(String, ShardContent)],
     ) -> Result<()> {
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
             "INSERT INTO builds VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 generation as i64,
@@ -122,6 +165,13 @@ impl BuildState {
                 out_dir.display().to_string()
             ],
         )?;
+        tx.execute("DELETE FROM shard_contents", [])?;
+        let mut insert = tx.prepare("INSERT INTO shard_contents VALUES (?1, ?2, ?3)")?;
+        for (shard, c) in contents {
+            insert.execute(params![shard, c.content_hash, c.generation as i64])?;
+        }
+        drop(insert);
+        tx.commit()?;
         Ok(())
     }
 
@@ -180,11 +230,41 @@ mod tests {
             factor: 1,
             doc: 2,
         };
-        s.record_build(1, 10, counts, 5, Path::new("out")).unwrap();
-        s.record_build(2, 20, Counts { term: 8, ..counts }, 5, Path::new("out"))
+        let content = |h: &str, g| ShardContent {
+            content_hash: h.into(),
+            generation: g,
+        };
+        assert!(s.shard_contents().unwrap().is_empty());
+        let first = [
+            ("t/0".to_string(), content("a", 1)),
+            ("t/1".to_string(), content("b", 1)),
+        ];
+        s.record_build(1, 10, counts, 5, Path::new("out"), &first)
             .unwrap();
+        assert_eq!(s.shard_contents().unwrap()["t/1"], content("b", 1));
+        let second = [("t/0".to_string(), content("c", 2))];
+        s.record_build(
+            2,
+            20,
+            Counts { term: 8, ..counts },
+            5,
+            Path::new("out"),
+            &second,
+        )
+        .unwrap();
         assert_eq!(s.last_build().unwrap().unwrap().generation, 2);
         assert_eq!(s.last_build().unwrap().unwrap().counts.term, 8);
+        // Replaced, not merged.
+        assert_eq!(
+            s.shard_contents().unwrap(),
+            HashMap::from([("t/0".to_string(), content("c", 2))])
+        );
+        // A failed record (duplicate generation) leaves the contents alone.
+        assert!(
+            s.record_build(2, 30, counts, 5, Path::new("out"), &first)
+                .is_err()
+        );
+        assert_eq!(s.shard_contents().unwrap().len(), 1);
 
         assert_eq!(s.published("vk", "t/0").unwrap(), None);
         let p = Published {

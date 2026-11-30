@@ -3,6 +3,17 @@
 //! manifest → term shards → top [`N_CANDIDATES`] by BM25 → factor shards →
 //! rerank → doc shards for the top [`RESULTS`]. Every shard is verified
 //! against the publisher key before it is decoded, and kept for the session.
+//!
+//! Two kinds of trouble, handled differently:
+//! * A shard that can't be fetched or verified fails the whole search
+//!   ([`SearchError`]): results built without it would be silently incomplete.
+//! * A shard whose generation differs from the manifest's entry for it (it is
+//!   mid-update) is used, and the outcome is marked stale ("index updating").
+//!
+//! `clover_index::candidates` / `rerank` also mark a result stale when a shard
+//! is absent from the map they get. That covers library callers reading a
+//! partial set of shards; here every requested shard is in the cache or the
+//! search has already failed.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -72,8 +83,9 @@ pub struct Hit {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Outcome {
     pub hits: Vec<Hit>,
-    /// Some shard was from another generation than the manifest, or a hit's
-    /// ranking factors or metadata were missing: show "index updating".
+    /// Some shard carries another generation than the manifest lists for it,
+    /// or a hit's ranking factors or metadata were missing: show "index
+    /// updating".
     pub stale: bool,
     pub manifest: Manifest,
 }
@@ -146,8 +158,9 @@ impl<F: Fetch> Engine<F> {
         let mut stale = ranked.stale;
         let mut hits = Vec::with_capacity(ranked.hits.len());
         for (doc_id, score) in ranked.hits {
-            let shard = &cache.docs[&doc_shard_of(doc_id, manifest.n_doc_shards)];
-            stale |= shard.generation != manifest.generation;
+            let j = doc_shard_of(doc_id, manifest.n_doc_shards);
+            let shard = &cache.docs[&j];
+            stale |= !manifest.doc_current(j, shard.generation);
             match shard.docs.get(&doc_id) {
                 Some(meta) => hits.push(Hit { doc_id, score, meta: meta.clone() }),
                 // Its doc shard is from another build than its postings.
@@ -200,16 +213,10 @@ fn check_manifest(m: &Manifest) -> Result<(), SearchError> {
             ui: TOKENIZER_VERSION,
         });
     }
-    if m.n_term_shards == 0 || m.n_factor_shards == 0 || m.n_doc_shards == 0 {
-        return Err(SearchError::Invalid {
-            shard: MANIFEST_SHARD.into(),
-            reason: format!(
-                "shard counts must be non-zero (terms {}, factors {}, docs {})",
-                m.n_term_shards, m.n_factor_shards, m.n_doc_shards
-            ),
-        });
-    }
-    Ok(())
+    m.check().map_err(|reason| SearchError::Invalid {
+        shard: MANIFEST_SHARD.into(),
+        reason,
+    })
 }
 
 #[cfg(test)]
@@ -217,8 +224,8 @@ mod tests {
     use std::collections::BTreeMap;
 
     use clover_index::{
-        DocKind, Factors, Postings, Weights, encode, factor_shard_of, quantize_pagerank,
-        quantize_score, term_shard_of, tokenize,
+        DocKind, Factors, Postings, ShardGenerations, Weights, encode, factor_shard_of,
+        quantize_pagerank, quantize_score, term_shard_of, tokenize,
     };
     use ed25519_dalek::SigningKey;
     use futures::executor::block_on;
@@ -279,9 +286,14 @@ mod tests {
             score_max: 1.0,
             weights: Weights::default(),
             built_at: NOW,
+            shard_generations: ShardGenerations {
+                term: vec![generation; 4],
+                factor: vec![generation; 2],
+                doc: vec![generation; 2],
+            },
         };
         let mut mem = Mem::default();
-        let mut terms: BTreeMap<String, Vec<(u32, u8)>> = BTreeMap::new();
+        let mut terms: BTreeMap<String, Vec<(u32, u16)>> = BTreeMap::new();
         let mut factors: BTreeMap<u32, FactorShard> = BTreeMap::new();
         let mut metas: BTreeMap<u32, DocShard> = BTreeMap::new();
         for (id, (text, pr)) in docs.iter().enumerate() {
@@ -365,25 +377,49 @@ mod tests {
         assert!(none.hits.is_empty());
     }
 
+    fn manifest_of(mem: &Mem) -> Manifest {
+        let vk = sk().verifying_key();
+        let state = &mem.states[&shard::instance_id(&CODE, &vk, MANIFEST_SHARD)];
+        decode(shard::verify(&vk, MANIFEST_SHARD, state).unwrap().payload).unwrap()
+    }
+
     #[test]
     fn stale_generation_is_flagged() {
+        let search = |mem: &Mem| {
+            block_on(Engine::new(mem, sk().verifying_key(), CODE).search("freenet", NOW, |_| {}))
+        };
         let mut mem = publish(&[("freenet", 0.0)], 1);
-        let mut m: Manifest = decode(
-            shard::verify(
-                &sk().verifying_key(),
-                MANIFEST_SHARD,
-                &mem.states[&shard::instance_id(&CODE, &sk().verifying_key(), MANIFEST_SHARD)],
-            )
-            .unwrap()
-            .payload,
-        )
-        .unwrap();
+
+        // A newer build that left every shard alone: not stale.
+        let mut m = manifest_of(&mem);
         m.generation = 2;
         mem.put(MANIFEST_SHARD, &m);
-        let engine = Engine::new(&mem, sk().verifying_key(), CODE);
-        let o = block_on(engine.search("freenet", NOW, |_| {})).unwrap();
+        let o = search(&mem).unwrap();
+        assert!(!o.stale);
+        assert_eq!(titles(&o), ["freenet"]);
+
+        // The manifest expects a newer term shard than the network has yet.
+        let i = term_shard_of("freenet", 4) as usize;
+        m.shard_generations.term[i] = 2;
+        mem.put(MANIFEST_SHARD, &m);
+        let o = search(&mem).unwrap();
         assert!(o.stale);
         assert_eq!(titles(&o), ["freenet"]);
+
+        // Same for the doc shard, and only the shard's own entry counts.
+        m.shard_generations.term[i] = 1;
+        m.shard_generations.term[(i + 1) % 4] = 2;
+        m.shard_generations.doc[0] = 2;
+        mem.put(MANIFEST_SHARD, &m);
+        assert!(search(&mem).unwrap().stale);
+        m.shard_generations.doc[0] = 1;
+        mem.put(MANIFEST_SHARD, &m);
+        assert!(!search(&mem).unwrap().stale);
+
+        // A manifest without a generation per shard is rejected.
+        m.shard_generations.doc.pop();
+        mem.put(MANIFEST_SHARD, &m);
+        assert!(matches!(search(&mem), Err(SearchError::Invalid { .. })));
     }
 
     #[test]

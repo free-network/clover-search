@@ -41,7 +41,8 @@ pub fn term_shards(manifest: &Manifest, terms: &[String]) -> Vec<u32> {
 pub struct Candidates {
     /// `(doc_id, bm25)`, best first; ties broken by ascending doc id.
     pub hits: Vec<(u32, f32)>,
-    /// A shard used came from a different generation than the manifest.
+    /// A term shard used carries a different generation than the manifest lists for
+    /// it, or a requested term shard was missing.
     pub stale: bool,
 }
 
@@ -50,14 +51,20 @@ pub struct Candidates {
 pub struct Hits {
     /// `(doc_id, score)`, best first; ties broken by ascending doc id.
     pub hits: Vec<(u32, f32)>,
-    /// A shard used came from a different generation than the manifest, or a
-    /// candidate's ranking factors were missing: show "index updating".
+    /// [`Candidates::stale`], or a factor shard used carries a different generation
+    /// than the manifest lists for it, or a candidate's ranking factors were
+    /// missing: show "index updating".
     pub stale: bool,
 }
 
 /// Top-`n` docs by summed BM25 for `terms` (from [`crate::tokenize_query`]), given
-/// the fetched term shards keyed by shard id. Repeated terms count once; a term
-/// whose shard is missing from `shards` contributes nothing.
+/// the fetched term shards keyed by shard id. Repeated terms count once.
+///
+/// A term whose shard is missing from `shards` contributes nothing and marks the
+/// result stale, like a missing factor shard in [`rerank`]. This is for library
+/// callers that read a partial set of shards (e.g. `clover-search query --built` on
+/// a directory missing some files). The UI never gets here with a missing shard:
+/// a shard it can't fetch or verify fails the whole search instead.
 pub fn candidates(
     manifest: &Manifest,
     terms: &[String],
@@ -71,10 +78,12 @@ pub fn candidates(
     let mut scores: HashMap<u32, f32> = HashMap::new();
     let mut stale = false;
     for term in unique {
-        let Some(shard) = shards.get(&term_shard_of(term, manifest.n_term_shards)) else {
+        let i = term_shard_of(term, manifest.n_term_shards);
+        let Some(shard) = shards.get(&i) else {
+            stale = true;
             continue;
         };
-        stale |= shard.generation != manifest.generation;
+        stale |= !manifest.term_current(i, shard.generation);
         for &(doc, q) in shard
             .terms
             .get(term)
@@ -103,7 +112,8 @@ pub fn factor_shards(manifest: &Manifest, candidates: &Candidates) -> Vec<u32> {
 
 /// Apply PageRank and freshness to the candidates and keep the top `k`.
 /// A candidate whose factor shard or entry is missing keeps its BM25 score
-/// (pagerank 0, no decay) and marks the result stale.
+/// (pagerank 0, no decay) and marks the result stale; so does a factor shard whose
+/// generation differs from the manifest's entry for it.
 pub fn rerank(
     manifest: &Manifest,
     candidates: Candidates,
@@ -117,9 +127,10 @@ pub fn rerank(
         .hits
         .into_iter()
         .map(|(doc, bm25)| {
-            let shard = shards.get(&factor_shard_of(doc, manifest.n_factor_shards));
+            let k = factor_shard_of(doc, manifest.n_factor_shards);
+            let shard = shards.get(&k);
             if let Some(shard) = shard {
-                stale |= shard.generation != manifest.generation;
+                stale |= !manifest.factor_current(k, shard.generation);
             }
             match shard.and_then(|s| s.docs.get(&doc)) {
                 Some(f) => {
@@ -167,7 +178,10 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use crate::{Factors, Postings, quantize_pagerank, quantize_score, tokenize, tokenize_query};
+    use crate::{
+        Factors, Postings, ShardGenerations, quantize_pagerank, quantize_score, tokenize,
+        tokenize_query,
+    };
 
     const NOW: u64 = 1_790_000_000_000;
     const DAY: u64 = 24 * 3600 * 1000;
@@ -221,6 +235,11 @@ mod tests {
             score_max,
             weights: Weights::default(),
             built_at: NOW,
+            shard_generations: ShardGenerations {
+                term: vec![generation; 4],
+                factor: vec![generation; 2],
+                doc: vec![generation; 2],
+            },
         };
         let mut terms: HashMap<u32, TermShard> = HashMap::new();
         for (term, list) in scored {
@@ -396,25 +415,51 @@ mod tests {
         for s in factors.values_mut() {
             s.generation = 0;
         }
-        let h = rerank(m, c, &factors, NOW, 10);
+        let h = rerank(m, c.clone(), &factors, NOW, 10);
         assert!(h.stale);
         assert_eq!(h.hits, search(&ix, "freenet", 10).hits);
+
+        // Only a mismatch against that shard's own entry counts, not the build's
+        // generation: an unchanged shard from an older build is current.
+        let mut ix = ix;
+        ix.manifest.generation = 5;
+        let h = rerank(&ix.manifest, c, &ix.factors, NOW, 10);
+        assert!(!h.stale);
     }
 
     #[test]
     fn stale_and_missing_term_shards() {
-        let mut ix = build(&[page("freenet", 0.0)], 1);
+        let mut ix = build(&[page("freenet", 0.0), page("cooking", 0.0)], 1);
         let q = tokenize_query("freenet");
+        let i = term_shard_of(&q[0], ix.manifest.n_term_shards);
+
+        // A newer build that left this shard alone: current.
         ix.manifest.generation = 2;
+        let c = candidates(&ix.manifest, &q, &ix.terms, N_CANDIDATES);
+        assert!(!c.stale);
+        assert_eq!(ids(&c.hits), [0]);
+
+        // The manifest expects a newer version of the shard than we have.
+        ix.manifest.shard_generations.term[i as usize] = 2;
         let c = candidates(&ix.manifest, &q, &ix.terms, N_CANDIDATES);
         assert!(c.stale);
         assert_eq!(ids(&c.hits), [0]);
+
+        // Another shard's generation does not matter.
+        ix.manifest.shard_generations.term[i as usize] = 1;
+        let other = (i + 1) % ix.manifest.n_term_shards;
+        ix.manifest.shard_generations.term[other as usize] = 2;
+        assert!(!candidates(&ix.manifest, &q, &ix.terms, N_CANDIDATES).stale);
+
+        // A requested shard that is missing marks stale, like missing factors.
         assert_eq!(
             candidates(&ix.manifest, &q, &HashMap::new(), N_CANDIDATES),
             Candidates {
                 hits: vec![],
-                stale: false
+                stale: true
             }
         );
+        // No terms, nothing requested: not stale.
+        assert!(!candidates(&ix.manifest, &[], &HashMap::new(), N_CANDIDATES).stale);
     }
 }

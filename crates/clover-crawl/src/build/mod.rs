@@ -7,6 +7,10 @@
 //!   over the text fields that use the clover tokenizer (what tantivy's multi-field query
 //!   does), quantized on the global log scale of `clover_index::quantize_score`.
 //! * PageRank over `edges` goes into the factor shards.
+//! * Every shard carries the generation in which its content last changed, and the
+//!   manifest lists them all: a shard whose content (everything but the generation
+//!   field) hashes the same as in the previous build keeps that build's generation, so
+//!   its bytes are identical and `publish` skips it.
 //! * Docs are excluded when their contract or author is blocklisted, or when the store
 //!   has no doc row for them (noindex docs never get one).
 
@@ -23,8 +27,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail, ensure};
 use clover_index::{
     DocKind, DocMeta, DocShard, FactorShard, Factors, MANIFEST_SHARD, Manifest, Postings,
-    TOKENIZER_VERSION, TermShard, Weights, doc_shard_name, doc_shard_of, encode, factor_shard_name,
-    factor_shard_of, quantize_pagerank, quantize_score, term_shard_name, term_shard_of,
+    ShardGenerations, TOKENIZER_VERSION, TermShard, Weights, doc_shard_name, doc_shard_of, encode,
+    factor_shard_name, factor_shard_of, quantize_pagerank, quantize_score, term_shard_name,
+    term_shard_of,
 };
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -34,7 +39,7 @@ use tantivy::schema::{Field, FieldType, IndexRecordOption, Schema, Value};
 use tantivy::{DocAddress, DocSet, Index, Searcher, TERMINATED, TantivyDocument, Term};
 
 pub use local_query::{BuiltHit, BuiltResults, query_built};
-pub use state::{BuildState, Counts};
+pub use state::{BuildState, Counts, ShardContent};
 
 /// Name of the tokenizer `text_index` registers for full-text fields; fields indexed
 /// with it are the ones turned into term shards.
@@ -87,6 +92,8 @@ pub struct KindReport {
     pub total_bytes: u64,
     pub p95_bytes: u64,
     pub max_bytes: u64,
+    /// Shards whose content changed in this build (they carry its generation).
+    pub changed: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,6 +101,9 @@ pub struct ShardReport {
     pub bytes: u64,
     /// BLAKE3 of the payload file, hex.
     pub hash: String,
+    /// Generation the payload carries: the build in which its content last changed
+    /// (the manifest's is always the current build).
+    pub generation: u64,
 }
 
 /// BLAKE3 hex of a shard payload, as recorded in the report and by the publisher.
@@ -429,13 +439,85 @@ fn read_corpus(searcher: &Searcher, schema: &Schema, store: &StoreData) -> Resul
     })
 }
 
-fn kind_report(shards: &[Vec<u8>]) -> KindReport {
-    let sizes: Vec<usize> = shards.iter().map(Vec::len).collect();
+/// A shard payload type: content plus the generation in which it last changed.
+trait Generational: Serialize {
+    fn set_generation(&mut self, generation: u64);
+}
+
+impl Generational for TermShard {
+    fn set_generation(&mut self, generation: u64) {
+        self.generation = generation;
+    }
+}
+
+impl Generational for FactorShard {
+    fn set_generation(&mut self, generation: u64) {
+        self.generation = generation;
+    }
+}
+
+impl Generational for DocShard {
+    fn set_generation(&mut self, generation: u64) {
+        self.generation = generation;
+    }
+}
+
+/// One encoded shard.
+struct Encoded {
+    payload: Vec<u8>,
+    content: ShardContent,
+}
+
+impl AsRef<[u8]> for Encoded {
+    fn as_ref(&self) -> &[u8] {
+        &self.payload
+    }
+}
+
+/// Give each of `shards` (named `name(i)`) the generation `prev` records for the same
+/// name when its content hash is unchanged, else `generation`, and encode it.
+fn encode_shards<T: Generational>(
+    shards: Vec<T>,
+    name: fn(u32) -> String,
+    prev: &HashMap<String, ShardContent>,
+    generation: u64,
+) -> Result<Vec<Encoded>> {
+    shards
+        .into_iter()
+        .enumerate()
+        .map(|(i, mut shard)| {
+            // Hash the CBOR with the generation zeroed: the content alone.
+            shard.set_generation(0);
+            let mut cbor = Vec::new();
+            ciborium::into_writer(&shard, &mut cbor).context("CBOR of a shard")?;
+            let content_hash = payload_hash(&cbor);
+            let g = match prev.get(&name(i as u32)) {
+                Some(p) if p.content_hash == content_hash => p.generation,
+                _ => generation,
+            };
+            shard.set_generation(g);
+            Ok(Encoded {
+                payload: encode(&shard),
+                content: ShardContent {
+                    content_hash,
+                    generation: g,
+                },
+            })
+        })
+        .collect()
+}
+
+fn kind_report(shards: &[Encoded], generation: u64) -> KindReport {
+    let sizes: Vec<usize> = shards.iter().map(|s| s.payload.len()).collect();
     KindReport {
         count: shards.len() as u32,
         total_bytes: sizes.iter().sum::<usize>() as u64,
         p95_bytes: sizing::p95(&sizes) as u64,
         max_bytes: sizes.iter().copied().max().unwrap_or(0) as u64,
+        changed: shards
+            .iter()
+            .filter(|s| s.content.generation == generation)
+            .count() as u32,
     }
 }
 
@@ -456,6 +538,7 @@ pub fn build(state: &BuildState, opts: &Options) -> Result<Report> {
     let last = state.last_build()?;
     let generation = last.map_or(1, |l| l.generation + 1);
     let prev = last.map(|l| l.counts).unwrap_or_default();
+    let prev_contents = state.shard_contents()?;
 
     let score_max = corpus
         .scores
@@ -487,7 +570,7 @@ pub fn build(state: &BuildState, opts: &Options) -> Result<Report> {
                 .terms
                 .insert(term.clone(), p.clone());
         }
-        Ok(shards.iter().map(encode).collect())
+        encode_shards(shards, term_shard_name, &prev_contents, generation)
     })?;
     let (n_factor, factor_shards) = sizing::choose_count(prev.factor, sizing::P95_LIMIT, |n| {
         let mut shards: Vec<FactorShard> = (0..n)
@@ -499,7 +582,7 @@ pub fn build(state: &BuildState, opts: &Options) -> Result<Report> {
         for (&id, (_, f)) in &corpus.docs {
             shards[factor_shard_of(id, n) as usize].docs.insert(id, *f);
         }
-        Ok(shards.iter().map(encode).collect())
+        encode_shards(shards, factor_shard_name, &prev_contents, generation)
     })?;
     let (n_doc, doc_shards) = sizing::choose_count(prev.doc, sizing::P95_LIMIT, |n| {
         let mut shards: Vec<DocShard> = (0..n)
@@ -513,7 +596,7 @@ pub fn build(state: &BuildState, opts: &Options) -> Result<Report> {
                 .docs
                 .insert(id, m.clone());
         }
-        Ok(shards.iter().map(encode).collect())
+        encode_shards(shards, doc_shard_name, &prev_contents, generation)
     })?;
 
     let manifest = Manifest {
@@ -527,9 +610,18 @@ pub fn build(state: &BuildState, opts: &Options) -> Result<Report> {
         score_max,
         weights: Weights::default(),
         built_at: opts.now_ms,
+        shard_generations: ShardGenerations {
+            term: term_shards.iter().map(|s| s.content.generation).collect(),
+            factor: factor_shards.iter().map(|s| s.content.generation).collect(),
+            doc: doc_shards.iter().map(|s| s.content.generation).collect(),
+        },
     };
+    manifest
+        .check()
+        .map_err(|e| anyhow::anyhow!("built an invalid manifest: {e}"))?;
 
-    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    // (name, payload, generation), manifest first.
+    let mut files: Vec<(String, Vec<u8>, u64)> = Vec::new();
     let report = Report {
         generation,
         built_at: opts.now_ms,
@@ -538,39 +630,34 @@ pub fn build(state: &BuildState, opts: &Options) -> Result<Report> {
         avgdl: manifest.avgdl,
         score_max,
         excluded: corpus.excluded,
-        term_shards: kind_report(&term_shards),
-        factor_shards: kind_report(&factor_shards),
-        doc_shards: kind_report(&doc_shards),
+        term_shards: kind_report(&term_shards, generation),
+        factor_shards: kind_report(&factor_shards, generation),
+        doc_shards: kind_report(&doc_shards, generation),
         shards: BTreeMap::new(),
     };
-    files.push((MANIFEST_SHARD.to_string(), encode(&manifest)));
-    files.extend(
-        term_shards
-            .into_iter()
-            .enumerate()
-            .map(|(i, p)| (term_shard_name(i as u32), p)),
-    );
-    files.extend(
-        factor_shards
-            .into_iter()
-            .enumerate()
-            .map(|(i, p)| (factor_shard_name(i as u32), p)),
-    );
-    files.extend(
-        doc_shards
-            .into_iter()
-            .enumerate()
-            .map(|(i, p)| (doc_shard_name(i as u32), p)),
-    );
+    files.push((MANIFEST_SHARD.to_string(), encode(&manifest), generation));
+    let mut contents: Vec<(String, ShardContent)> = Vec::new();
+    for (shards, name) in [
+        (term_shards, term_shard_name as fn(u32) -> String),
+        (factor_shards, factor_shard_name),
+        (doc_shards, doc_shard_name),
+    ] {
+        for (i, s) in shards.into_iter().enumerate() {
+            let name = name(i as u32);
+            files.push((name.clone(), s.payload, s.content.generation));
+            contents.push((name, s.content));
+        }
+    }
     let report = Report {
         shards: files
             .iter()
-            .map(|(name, p)| {
+            .map(|(name, p, g)| {
                 (
                     name.clone(),
                     ShardReport {
                         bytes: p.len() as u64,
                         hash: payload_hash(p),
+                        generation: *g,
                     },
                 )
             })
@@ -589,13 +676,14 @@ pub fn build(state: &BuildState, opts: &Options) -> Result<Report> {
         },
         manifest.n_docs,
         opts.out,
+        &contents,
     )?;
     Ok(report)
 }
 
 /// Write into `<out>.partial`, then swap it in place of `out`. An existing `out` is only
 /// replaced if it is empty or holds a previous build (has a report).
-fn write_output(out: &Path, files: &[(String, Vec<u8>)], report: &Report) -> Result<()> {
+fn write_output(out: &Path, files: &[(String, Vec<u8>, u64)], report: &Report) -> Result<()> {
     if out.exists() {
         let empty = std::fs::read_dir(out)
             .with_context(|| format!("reading {}", out.display()))?
@@ -614,7 +702,7 @@ fn write_output(out: &Path, files: &[(String, Vec<u8>)], report: &Report) -> Res
         std::fs::remove_dir_all(&partial)
             .with_context(|| format!("removing {}", partial.display()))?;
     }
-    for (name, payload) in files {
+    for (name, payload, _) in files {
         let path = partial.join(name);
         std::fs::create_dir_all(path.parent().expect("shard path has a parent"))?;
         std::fs::write(&path, payload).with_context(|| format!("writing {}", path.display()))?;
