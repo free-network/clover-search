@@ -5,4 +5,12 @@ version.workspace = true
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+ciborium.workspace = true
+rust-stemmers.workspace = true
+ruzstd.workspace = true
 serde.workspace = true
+serde_bytes.workspace = true
+thiserror.workspace = true
+unicode-normalization.workspace = true
+unicode-segmentation.workspace = true
+xxhash-rust.workspace = true

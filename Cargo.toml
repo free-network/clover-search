@@ -11,3 +11,11 @@ clover-index = { path = "crates/clover-index" }
 clover-crawl = { path = "crates/clover-crawl" }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
+ciborium = "0.2"
+rust-stemmers = "1.2"
+ruzstd = "0.9"
+serde_bytes = "0.11"
+thiserror = "2"
+unicode-normalization = "0.1"
+unicode-segmentation = "1.13"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
