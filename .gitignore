@@ -5,3 +5,4 @@
 .env
 /data-crawl.log
 /result
+/reprocess.log

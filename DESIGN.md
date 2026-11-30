@@ -769,7 +769,12 @@ contracts, but the node doesn't implement it yet.)
 4. `signed-shard-contract` in `~/freenet-shared`, plus `clover-search build` and
    `clover-search publish`.
 5. `clover-ui`, deployed with `deploy-tool`.
-6. Later: Atlas descriptor export, prefix search.
+6. Done after the first release: the Delta and asocial extractors, prefix
+   search, the multi-indexer trust list, and recurring crawl and publish
+   (NixOS module).
+7. Blocked: Atlas descriptor export. Atlas's index is root-signed and
+   curated, and its open descriptors and self-submission are still at the
+   RFC stage, so there is nothing to write to yet.
 
 ## 10. Open questions
 
