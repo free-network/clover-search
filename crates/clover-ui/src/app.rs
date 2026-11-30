@@ -1155,7 +1155,7 @@ fn Help(
 
             h2 { "Words" }
             ul {
-                li { "Type words: " {ex("freenet search")} ". Results have all or some of them." }
+                li { "Type words: " {ex("freenet search")} ". Results have all or some of them, and every doc with one of them is found: nothing is cut off, however common the word." }
                 li {
                     "They are ranked by BM25 (rare words count more, a short doc more than a long one with the same matches), "
                     "times the doc's PageRank (contracts many others link to rank higher), and for peeps their freshness (a peep's score halves every 30 days)."
@@ -1166,13 +1166,13 @@ fn Help(
 
             h2 { "Unfinished words" }
             ul {
-                li { "The last word is also matched as the start of a longer word: " {ex("freen")} " finds “freenet”, at half weight." }
+                li { "The last word is also matched as the start of a longer word: " {ex("freen")} " finds “freenet” and every other word starting with “freen”, at half weight. A very short last word has many completions: it finds a lot and takes longer." }
                 li { "A space at the end finishes the word: “freen ” looks for “freen” only. Choosing a suggestion adds the space." }
             }
 
             h2 { "Suggestions" }
             ul {
-                li { "After a short pause, completions of the last word show under the box, most common first. They are stems, e.g. “librari”." }
+                li { "After a short pause, the ten most common completions of the last word show under the box (the search uses all of them). They are stems, e.g. “librari”." }
                 li { kbd { "↓" } " / " kbd { "↑" } " move, " kbd { "Enter" } " chooses (with nothing highlighted it searches what you typed), " kbd { "Esc" } " closes." }
             }
 
@@ -1180,9 +1180,9 @@ fn Help(
             ul {
                 li { {ex("type:peep freenet")} " keeps peeps that match “freenet”; " {ex("-type:website freenet")} " leaves websites out." }
                 li { "Several " code { "type:" } " are OR-ed: " {ex("type:peep type:room freenet")} ". A " code { "-type:" } " always wins: " {ex("type:asocial -type:peep")} "." }
-                li { code { "type:" } " alone lists the best docs of that type: " {ex("type:asocial")} ", " {ex("type:room")} "." }
+                li { code { "type:" } " alone lists every doc of that type, best first: " {ex("type:asocial")} ", " {ex("type:room")} "." }
                 li { "After " code { "type:" } " the suggestions list the types. Active filters show as chips under the box; × removes one." }
-                li { "An unknown type shows a notice with the valid ones. Only the best 200 word matches are filtered: if a filter finds nothing for a very common word, add another word." }
+                li { "The filter applies to every doc the words find, however many pages match. An unknown type shows a notice with the valid ones." }
             }
             h3 { "What a doc is" }
             dl { class: "types",
@@ -1224,11 +1224,18 @@ fn Help(
                 "An app's own contracts are named after the app: lowercase letters and digits, anything else becomes “-” (“My App” → my-app)."
             }
 
+            h2 { "Pages" }
+            ul {
+                li { "Results come 20 to a page; the count above them says how many there are in all." }
+                li { "Under the results: Prev, the page numbers (“…” for pages left out) and Next. The page is in the address (" code { "&p=2" } "), so a link to a page works. A new search starts on page 1." }
+                li { "Turning a page fetches only that page's titles and snippets." }
+            }
+
             h2 { "Several indexes" }
             ul {
                 li { "Anyone can publish an index under their own key. Add one with the gear next to the search box: its key and an optional label." }
                 li { "The list is kept in the page address (" code { "idx=" } "): bookmark or share the link to keep it." }
-                li { "Every index is searched at once. Scores are scaled to each index's best, a doc found by several indexes is one result, and each result names the indexes that found it." }
+                li { "Every index is searched at once. Scores are scaled to each index's best, a doc found by several indexes is one result, and each result names the indexes that found it. Pages and the count are of this merged list; to merge, the titles of all results are fetched, so many results over several indexes take longer." }
                 li { "An index that fails shows a notice; the others' results still show. Each index filters types with its own app list." }
             }
 
