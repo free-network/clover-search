@@ -47,7 +47,7 @@ pub struct Candidate {
     /// length in place of the doc's own length and the corpus average.
     pub approx: f32,
     /// `(idf, weighted tf)` of every query term the doc's postings hold, for the exact
-    /// BM25 in [`rerank`].
+    /// BM25 in [`rerank`]; the idf is multiplied by the term's query weight.
     pub matches: Vec<(f32, u16)>,
 }
 
@@ -88,13 +88,26 @@ pub fn candidates(
     shards: &HashMap<u32, TermShard>,
     n: usize,
 ) -> Candidates {
-    let mut unique: Vec<&String> = terms.iter().collect();
-    unique.sort_unstable();
-    unique.dedup();
+    let weighted: Vec<(String, f32)> = terms.iter().map(|t| (t.clone(), 1.0)).collect();
+    candidates_weighted(manifest, &weighted, shards, n)
+}
+
+/// [`candidates`] with a weight per term (prefix expansions, [`crate::expand`]): a
+/// term's idf is multiplied by its weight, here and in [`rerank`]. A term listed more
+/// than once counts once, with its highest weight.
+pub fn candidates_weighted(
+    manifest: &Manifest,
+    terms: &[(String, f32)],
+    shards: &HashMap<u32, TermShard>,
+    n: usize,
+) -> Candidates {
+    let mut unique: Vec<(&String, f32)> = terms.iter().map(|(t, w)| (t, *w)).collect();
+    unique.sort_unstable_by(|a, b| a.0.cmp(b.0).then(b.1.total_cmp(&a.1)));
+    unique.dedup_by(|later, first| later.0 == first.0);
 
     let mut acc: HashMap<u32, Candidate> = HashMap::new();
     let mut stale = false;
-    for term in unique {
+    for (term, weight) in unique {
         let i = term_shard_of(term, manifest.n_term_shards);
         let Some(shard) = shards.get(&i) else {
             stale = true;
@@ -104,7 +117,7 @@ pub fn candidates(
         let Some(entry) = shard.terms.get(term) else {
             continue;
         };
-        let idf = idf(manifest.n_docs, entry.df);
+        let idf = weight * idf(manifest.n_docs, entry.df);
         for p in entry.postings.as_slice() {
             let c = acc.entry(p.doc).or_insert_with(|| Candidate {
                 doc: p.doc,
@@ -266,6 +279,7 @@ mod tests {
             n_term_shards: 4,
             n_doc_shards: 2,
             n_factor_shards: 2,
+            n_prefix_shards: 1,
             n_docs: docs.len() as u64,
             avgdl: dls.iter().sum::<u32>() as f32 / docs.len().max(1) as f32,
             weights: Weights::default(),
@@ -274,6 +288,7 @@ mod tests {
                 term: vec![generation; 4],
                 factor: vec![generation; 2],
                 doc: vec![generation; 2],
+                prefix: vec![generation],
             },
         };
         let mut terms: HashMap<u32, TermShard> = HashMap::new();
@@ -561,5 +576,45 @@ mod tests {
         let c = candidates(&ix.manifest, &q, &ix.terms, N_CANDIDATES);
         assert_eq!(cand_ids(&c)[0], 4);
         assert_eq!(*cand_ids(&c).last().unwrap(), 5);
+    }
+
+    /// A weighted term counts its idf times its weight; a repeated term counts once,
+    /// with its highest weight.
+    #[test]
+    fn weighted_terms() {
+        let docs = [
+            page("freenet search", 0.0),
+            page("freedom fighters", 0.0),
+            page("cooking", 0.0),
+        ];
+        let ix = build(&docs, 1);
+        let m = &ix.manifest;
+        let w = |terms: &[(&str, f32)]| -> Vec<(String, f32)> {
+            terms.iter().map(|&(t, w)| (t.to_string(), w)).collect()
+        };
+        let full = candidates_weighted(m, &w(&[("freedom", 1.0)]), &ix.terms, N_CANDIDATES);
+        let half = candidates_weighted(m, &w(&[("freedom", 0.5)]), &ix.terms, N_CANDIDATES);
+        assert_eq!(cand_ids(&half), [1]);
+        assert!((half.hits[0].approx - 0.5 * full.hits[0].approx).abs() < 1e-6);
+        assert_eq!(half.hits[0].matches[0].0, 0.5 * full.hits[0].matches[0].0);
+        let twice = w(&[("freedom", 0.5), ("freedom", 1.0)]);
+        assert_eq!(
+            candidates_weighted(m, &twice, &ix.terms, N_CANDIDATES),
+            full
+        );
+
+        // A typed term at weight 1 beats an expansion at weight 0.5 of similar idf.
+        let q = w(&[("freenet", 1.0), ("freedom", 0.5)]);
+        let c = candidates_weighted(m, &q, &ix.terms, N_CANDIDATES);
+        assert_eq!(cand_ids(&c), [0, 1]);
+        let f: HashMap<u32, FactorShard> = ix.factors.clone();
+        let h = rerank(m, c, &f, NOW, 10);
+        assert_eq!(ids(&h.hits), [0, 1]);
+        let exact = 0.5 * idf(3, 1) * bm25_tf(1.0, 2.0, m.avgdl);
+        assert!((h.hits[1].1 - exact).abs() < 1e-5);
+
+        // Unweighted `candidates` is weight 1.
+        let plain = candidates(m, &tokenize_query("freedom"), &ix.terms, N_CANDIDATES);
+        assert_eq!(plain, full);
     }
 }

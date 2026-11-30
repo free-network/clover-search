@@ -153,7 +153,7 @@ enum Command {
     /// Move a single-database data dir (<data-dir>/clover.sqlite, blobs/) to the
     /// crawl/processed layout. Keeps the original data; run `reprocess` afterwards.
     MigrateLayout,
-    /// Build the published shards (manifest, t/, f/, d/) from the processed data into the
+    /// Build the published shards (manifest, t/, f/, d/, p/) from the processed data into the
     /// build dir; a previous build there is replaced.
     Build {
         /// Build and publish state [default: <data-dir>/build.sqlite]

@@ -120,6 +120,8 @@ a:hover { color: var(--red-strong); }
 .brand:hover { color: var(--red-strong); }
 .brand .logo { width: 2.1rem; height: 2.1rem; }
 .brand .accent { color: var(--red); }
+/* --green on the flow's ends and middle: light 4.9/6.3/5.2:1, dark 10.0/11.1/9.8:1. */
+.brand .accent-green { color: var(--green); }
 
 .home .brand { flex-direction: column; font-size: 2.6rem; gap: 0.3rem; }
 .home .brand .logo { width: 5.5rem; height: 5.5rem; }
@@ -134,6 +136,14 @@ a:hover { color: var(--red-strong); }
   gap: 0.5rem;
 }
 
+/* The input and its autocomplete list. */
+.combo {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  display: flex;
+}
+
 .search input {
   flex: 1;
   min-width: 0;
@@ -146,6 +156,54 @@ a:hover { color: var(--red-strong); }
   box-shadow: var(--shadow);
 }
 .search input:focus-visible { outline-offset: 0; border-color: var(--red); }
+
+.suggestions {
+  position: absolute;
+  top: calc(100% + 0.3rem);
+  left: 0;
+  right: 0;
+  z-index: 10;
+  list-style: none;
+  margin: 0;
+  padding: 0.3rem;
+  background: var(--field);
+  border: 1.5px solid var(--card-border);
+  border-radius: 0.9rem;
+  box-shadow: var(--shadow);
+}
+.suggestions[hidden] { display: none; }
+.suggestions li {
+  padding: 0.35rem 0.8rem;
+  border-radius: 0.6rem;
+  border-left: 3px solid transparent;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.suggestions li strong { color: var(--red); font-weight: 700; }
+.suggestions li:hover { background: var(--green-soft); }
+/* The option aria-activedescendant points at: red tint, clover-green edge. */
+.suggestions li.active {
+  background: var(--red-soft);
+  color: var(--red-strong);
+  border-left-color: var(--stem);
+}
+.suggestions li.active strong { color: var(--red-strong); }
+
+.suggest-error {
+  position: absolute;
+  top: calc(100% + 0.3rem);
+  left: 0;
+  right: 0;
+  z-index: 10;
+  font-size: 0.82rem;
+  color: var(--red-strong);
+  background: var(--field);
+  border: 1px solid var(--card-border);
+  border-left: 4px solid var(--leaf);
+  border-radius: 0.6rem;
+  padding: 0.35rem 0.8rem;
+  overflow-wrap: anywhere;
+}
 
 .button {
   font: inherit;

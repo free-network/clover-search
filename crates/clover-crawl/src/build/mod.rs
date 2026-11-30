@@ -1,13 +1,15 @@
 //! `clover-search build`: turn the processed data (`processed.sqlite`, with
 //! `crawl.sqlite` attached for contracts and the blocklist, and the tantivy index) into
-//! the published shard payloads of DESIGN §5 — `manifest`, `t/<i>`, `f/<k>`, `d/<j>` —
-//! plus a JSON build report.
+//! the published shard payloads of DESIGN §5 — `manifest`, `t/<i>`, `f/<k>`, `d/<j>`,
+//! `p/<i>` — plus a JSON build report.
 //!
 //! * Term shards are read straight from tantivy's term dictionaries and postings. A
 //!   term's posting for a doc holds its weighted term frequency (the raw frequency in
 //!   each clover-tokenized field times the field's [`FIELD_WEIGHTS`] entry, summed) and
 //!   the doc-local `clover_index::proxy` that orders the postings. Nothing in a term
 //!   shard depends on corpus-wide statistics: BM25 is computed at query time.
+//! * Prefix shards hold, for every 2- to 4-char prefix of the terms, the most frequent
+//!   terms (by `df`) starting with it (`clover_index::completion_table`).
 //! * PageRank and the weighted doc length (the sum of all its weighted term
 //!   frequencies, i.e. its token counts times the field weights) go into the factor
 //!   shards; `n_docs` and `avgdl` over the indexed docs into the manifest.
@@ -30,9 +32,10 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail, ensure};
 use clover_index::{
     DocKind, DocMeta, DocShard, FORMAT_VERSION, FactorShard, Factors, MANIFEST_SHARD, Manifest,
-    Posting, Postings, ShardGenerations, TOKENIZER_VERSION, TermEntry, TermShard, Weights,
-    doc_shard_name, doc_shard_of, encode, factor_shard_name, factor_shard_of, proxy,
-    quantize_pagerank, quantize_proxy, term_shard_name, term_shard_of,
+    Posting, Postings, PrefixShard, ShardGenerations, TOKENIZER_VERSION, TermEntry, TermShard,
+    Weights, completion_table, doc_shard_name, doc_shard_of, encode, factor_shard_name,
+    factor_shard_of, prefix_shard_name, prefix_shard_of, proxy, quantize_pagerank, quantize_proxy,
+    term_shard_name, term_shard_of,
 };
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -78,11 +81,14 @@ pub struct Report {
     pub built_at: u64,
     pub n_docs: u64,
     pub n_terms: u64,
+    /// Prefix keys with completions.
+    pub n_prefixes: u64,
     pub avgdl: f32,
     pub excluded: Excluded,
     pub term_shards: KindReport,
     pub factor_shards: KindReport,
     pub doc_shards: KindReport,
+    pub prefix_shards: KindReport,
     /// Every payload file by shard name, manifest included.
     pub shards: BTreeMap<String, ShardReport>,
 }
@@ -488,6 +494,12 @@ impl Generational for DocShard {
     }
 }
 
+impl Generational for PrefixShard {
+    fn set_generation(&mut self, generation: u64) {
+        self.generation = generation;
+    }
+}
+
 /// One encoded shard.
 struct Encoded {
     payload: Vec<u8>,
@@ -633,6 +645,21 @@ pub fn build(state: &BuildState, opts: &Options) -> Result<Report> {
         }
         encode_shards(shards, doc_shard_name, &prev_contents, generation)
     })?;
+    let prefixes = completion_table(terms.iter().map(|(t, e)| (t.as_str(), e.df)));
+    let (n_prefix, prefix_shards) = sizing::choose_count(prev.prefix, sizing::P95_LIMIT, |n| {
+        let mut shards: Vec<PrefixShard> = (0..n)
+            .map(|_| PrefixShard {
+                generation,
+                prefixes: BTreeMap::new(),
+            })
+            .collect();
+        for (prefix, completions) in &prefixes {
+            shards[prefix_shard_of(prefix, n) as usize]
+                .prefixes
+                .insert(prefix.clone(), completions.clone());
+        }
+        encode_shards(shards, prefix_shard_name, &prev_contents, generation)
+    })?;
 
     let manifest = Manifest {
         format_version: FORMAT_VERSION,
@@ -641,6 +668,7 @@ pub fn build(state: &BuildState, opts: &Options) -> Result<Report> {
         n_term_shards: n_term,
         n_doc_shards: n_doc,
         n_factor_shards: n_factor,
+        n_prefix_shards: n_prefix,
         n_docs: corpus.docs.len() as u64,
         avgdl: corpus.avgdl,
         weights: Weights::default(),
@@ -649,6 +677,7 @@ pub fn build(state: &BuildState, opts: &Options) -> Result<Report> {
             term: term_shards.iter().map(|s| s.content.generation).collect(),
             factor: factor_shards.iter().map(|s| s.content.generation).collect(),
             doc: doc_shards.iter().map(|s| s.content.generation).collect(),
+            prefix: prefix_shards.iter().map(|s| s.content.generation).collect(),
         },
     };
     manifest
@@ -662,11 +691,13 @@ pub fn build(state: &BuildState, opts: &Options) -> Result<Report> {
         built_at: opts.now_ms,
         n_docs: manifest.n_docs,
         n_terms: terms.len() as u64,
+        n_prefixes: prefixes.len() as u64,
         avgdl: manifest.avgdl,
         excluded: corpus.excluded,
         term_shards: kind_report(&term_shards, generation),
         factor_shards: kind_report(&factor_shards, generation),
         doc_shards: kind_report(&doc_shards, generation),
+        prefix_shards: kind_report(&prefix_shards, generation),
         shards: BTreeMap::new(),
     };
     files.push((MANIFEST_SHARD.to_string(), encode(&manifest), generation));
@@ -675,6 +706,7 @@ pub fn build(state: &BuildState, opts: &Options) -> Result<Report> {
         (term_shards, term_shard_name as fn(u32) -> String),
         (factor_shards, factor_shard_name),
         (doc_shards, doc_shard_name),
+        (prefix_shards, prefix_shard_name),
     ] {
         for (i, s) in shards.into_iter().enumerate() {
             let name = name(i as u32);
@@ -707,6 +739,7 @@ pub fn build(state: &BuildState, opts: &Options) -> Result<Report> {
             term: n_term,
             factor: n_factor,
             doc: n_doc,
+            prefix: n_prefix,
         },
         manifest.n_docs,
         opts.out,

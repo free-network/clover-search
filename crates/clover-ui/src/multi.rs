@@ -254,6 +254,40 @@ mod tests {
     }
 
     #[test]
+    fn each_index_expands_the_last_word_with_its_own_prefixes() {
+        use futures::executor::block_on;
+
+        use crate::engine::tests::{CODE, NOW, publish, sk};
+
+        // Neither index has the term "fre"; each completes it differently and
+        // neither has the other's completion.
+        let a = publish(&[("freedom fighters", 0.0), ("cooking", 0.0)], 1);
+        let b = publish(&[("freenet node", 0.0), ("baking", 0.0)], 2);
+        let e_a = Engine::new(&a, sk().verifying_key(), CODE);
+        let e_b = Engine::new(&b, sk().verifying_key(), CODE);
+        let p = |n: u8, label: &str| Publisher { vk: [n; 32], label: Some(label.into()) };
+        let indexes = [(p(0, "a"), &e_a), (p(1, "b"), &e_b)];
+
+        let mut seen = vec![];
+        let s = block_on(search_all(&indexes, "fre", NOW, |i, st| seen.push((i, st))));
+        assert!(seen.contains(&(0, Stage::Prefix)) && seen.contains(&(1, Stage::Prefix)));
+        let titles = |i: usize| -> Vec<String> {
+            let o = s.indexes[i].result.as_ref().unwrap();
+            o.hits.iter().map(|h| h.meta.title.clone()).collect()
+        };
+        assert_eq!(titles(0), ["freedom fighters"]);
+        assert_eq!(titles(1), ["freenet node"]);
+        // Both docs link to the same page: one merged result, found by both,
+        // with index 0's metadata (equal scores, earlier in the list).
+        assert_eq!(view(&s.hits), [("freedom fighters", 1.0, vec![0, 1])]);
+
+        // A finished word (trailing space) is not expanded in either index.
+        let s = block_on(search_all(&indexes, "fre ", NOW, |_, _| {}));
+        assert!(s.all_failed().is_none());
+        assert!(s.hits.is_empty());
+    }
+
+    #[test]
     fn failed_and_degenerate_indexes() {
         let i0 = [hit(&format!("freenet:{B}"), "b", 3.0)];
         let zero = [hit("https://z", "z", 0.0)];
