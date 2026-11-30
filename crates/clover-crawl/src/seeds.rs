@@ -80,6 +80,8 @@ mod tests {
     #[test]
     fn repo_seed_file_loads() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../seeds.toml");
-        assert_eq!(load(&path).unwrap().len(), 11);
+        let seeds = load(&path).unwrap();
+        assert_eq!(seeds.len(), 12);
+        assert!(seeds.contains(&crate::extract::freenames::registry_id()));
     }
 }

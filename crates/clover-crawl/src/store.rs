@@ -7,11 +7,12 @@ use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use rusqlite_migration::{M, Migrations};
 
-use crate::extract::Discovered;
+use crate::extract::{Alias, AppCode, Discovered};
 
 static MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
-    Migrations::new(vec![M::up(
-        "CREATE TABLE contracts (
+    Migrations::new(vec![
+        M::up(
+            "CREATE TABLE contracts (
             id TEXT PRIMARY KEY NOT NULL,
             code_hash TEXT,
             kind TEXT,
@@ -50,8 +51,59 @@ static MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
         );
         CREATE UNIQUE INDEX blocklist_contract ON blocklist (contract_id);
         CREATE UNIQUE INDEX blocklist_author ON blocklist (author);",
-    )])
+        ),
+        // Raw blobs (blobs.rs), app map, aliases, code links, FreeNames zone personas.
+        M::up(
+            "ALTER TABLE contracts ADD COLUMN state_blob TEXT;
+        ALTER TABLE contracts ADD COLUMN code_blob TEXT;
+        ALTER TABLE contracts ADD COLUMN title TEXT;
+        CREATE INDEX contracts_state_blob ON contracts (state_blob);
+        CREATE INDEX contracts_code_blob ON contracts (code_blob);
+        CREATE INDEX contracts_code_hash ON contracts (code_hash);
+
+        CREATE TABLE app_code (
+            code_hash TEXT NOT NULL,
+            site_id TEXT NOT NULL REFERENCES contracts (id),
+            file TEXT NOT NULL,
+            confidence TEXT NOT NULL CHECK (confidence IN ('high', 'low')),
+            PRIMARY KEY (code_hash, site_id, file)
+        ) WITHOUT ROWID;
+        CREATE INDEX app_code_site ON app_code (site_id);
+
+        CREATE TABLE aliases (
+            target TEXT NOT NULL,
+            name TEXT NOT NULL,
+            source_contract TEXT NOT NULL REFERENCES contracts (id),
+            PRIMARY KEY (target, name, source_contract)
+        ) WITHOUT ROWID;
+        CREATE INDEX aliases_source ON aliases (source_contract);
+
+        CREATE TABLE code_links (
+            contract_id TEXT NOT NULL REFERENCES contracts (id),
+            url TEXT NOT NULL,
+            PRIMARY KEY (contract_id, url)
+        ) WITHOUT ROWID;
+
+        CREATE TABLE freenames_zones (
+            zone_id TEXT PRIMARY KEY NOT NULL,
+            persona TEXT NOT NULL
+        );",
+        ),
+    ])
 });
+
+/// Insert or revive a discovered contract: `?1` id, `?2` depth, `?3` found via, `?4` status.
+const ENQUEUE: &str = "INSERT INTO contracts (id, depth, found_via, status) VALUES (?1, ?2, ?3, ?4)
+     ON CONFLICT (id) DO UPDATE SET
+        depth = min(depth, excluded.depth),
+        status = CASE WHEN excluded.status = 'pending' AND status IN ('candidate', 'dropped')
+                      THEN 'pending' ELSE status END,
+        next_fetch = CASE WHEN excluded.status = 'pending' AND status = 'dropped'
+                          THEN NULL ELSE next_fetch END";
+
+/// How many contracts point at a blob, as state or as code.
+const BLOB_REFS: &str = "SELECT (SELECT count(*) FROM contracts WHERE state_blob = ?1)
+     + (SELECT count(*) FROM contracts WHERE code_blob = ?1)";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
@@ -94,6 +146,7 @@ pub struct Due {
     pub id: String,
     pub code_hash: Option<String>,
     pub state_hash: Option<String>,
+    pub state_blob: Option<String>,
     pub kind: Option<String>,
     pub depth: u32,
     pub status: Status,
@@ -121,6 +174,18 @@ pub struct FetchOutcome<'a> {
     /// `(item_key, kind, hash)` of every indexed doc now in the contract.
     pub docs: &'a [(String, String, String)],
     pub discovered: &'a [Discovered],
+    /// Title of the contract's main doc, used to label its app.
+    pub title: Option<&'a str>,
+    pub aliases: &'a [Alias],
+    pub code_links: &'a [String],
+    pub app_code: &'a [AppCode],
+}
+
+/// The app a code hash is attributed to (see `app_code`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct App {
+    pub site_id: String,
+    pub label: String,
 }
 
 pub struct Store {
@@ -179,7 +244,7 @@ impl Store {
     /// Contracts due at `now`, best first: seeds, then linked before candidates, then shallow first.
     pub fn due(&self, now: i64, limit: usize) -> Result<Vec<Due>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT id, code_hash, state_hash, kind, depth, status, failures FROM contracts
+            "SELECT id, code_hash, state_hash, kind, depth, status, failures, state_blob FROM contracts
              WHERE status != 'dropped'
                AND (next_fetch IS NULL OR next_fetch <= ?1)
                AND id NOT IN (SELECT contract_id FROM blocklist WHERE contract_id IS NOT NULL)
@@ -196,6 +261,7 @@ impl Store {
                     depth: r.get(4)?,
                     status: Status::Pending,
                     failures: r.get(6)?,
+                    state_blob: r.get(7)?,
                 },
                 r.get::<_, String>(5)?,
             ))
@@ -321,8 +387,10 @@ impl Store {
     }
 
     /// Store a successful fetch: contract row, doc hashes (docs not listed are deleted),
-    /// outgoing edges (replaced) and newly discovered contracts.
-    pub fn record_fetch(&mut self, f: &FetchOutcome) -> Result<()> {
+    /// outgoing edges (replaced), newly discovered contracts, and the aliases, code links
+    /// and app code the contract gives (all replaced). Returns how many `unknown` contracts
+    /// were made due for re-classification because their code now belongs to this app.
+    pub fn record_fetch(&mut self, f: &FetchOutcome) -> Result<usize> {
         let tx = self.conn.transaction()?;
         tx.execute(
             "UPDATE contracts SET code_hash = ?2, kind = ?3, state_hash = ?4, fetched_at = ?5,
@@ -360,15 +428,7 @@ impl Store {
                 r.get(0)
             })?;
         {
-            let mut enqueue = tx.prepare_cached(
-                "INSERT INTO contracts (id, depth, found_via, status) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT (id) DO UPDATE SET
-                    depth = min(depth, excluded.depth),
-                    status = CASE WHEN excluded.status = 'pending' AND status IN ('candidate', 'dropped')
-                                  THEN 'pending' ELSE status END,
-                    next_fetch = CASE WHEN excluded.status = 'pending' AND status = 'dropped'
-                                      THEN NULL ELSE next_fetch END",
-            )?;
+            let mut enqueue = tx.prepare_cached(ENQUEUE)?;
             let mut edge = tx.prepare_cached("INSERT OR IGNORE INTO edges VALUES (?1, ?2)")?;
             for d in f.discovered {
                 if d.id == f.id {
@@ -383,8 +443,207 @@ impl Store {
                 edge.execute(params![f.id, d.id])?;
             }
         }
+
+        tx.execute(
+            "UPDATE contracts SET title = ?2 WHERE id = ?1",
+            params![f.id, f.title],
+        )?;
+        tx.execute("DELETE FROM aliases WHERE source_contract = ?1", [f.id])?;
+        {
+            let mut ins = tx.prepare_cached("INSERT OR IGNORE INTO aliases VALUES (?1, ?2, ?3)")?;
+            for a in f.aliases {
+                ins.execute(params![a.target, a.name, f.id])?;
+            }
+        }
+        tx.execute("DELETE FROM code_links WHERE contract_id = ?1", [f.id])?;
+        {
+            let mut ins = tx.prepare_cached("INSERT OR IGNORE INTO code_links VALUES (?1, ?2)")?;
+            for url in f.code_links {
+                ins.execute(params![f.id, url])?;
+            }
+        }
+        tx.execute("DELETE FROM app_code WHERE site_id = ?1", [f.id])?;
+        {
+            let mut ins =
+                tx.prepare_cached("INSERT OR IGNORE INTO app_code VALUES (?1, ?2, ?3, 'high')")?;
+            for c in f.app_code {
+                ins.execute(params![c.code_hash, f.id, c.file])?;
+            }
+        }
+        // Contracts already classified `unknown` whose code now belongs to an app: forget
+        // their state hash so the next fetch re-extracts them, and make them due now.
+        let reclassified = tx.execute(
+            "UPDATE contracts SET next_fetch = ?2, state_hash = NULL
+             WHERE kind = 'unknown'
+               AND code_hash IN (SELECT code_hash FROM app_code WHERE site_id = ?1)",
+            params![f.id, f.now],
+        )?;
+        tx.commit()?;
+        Ok(reclassified)
+    }
+
+    /// Point a contract at its latest raw blobs (before extraction, so the bytes are kept
+    /// even when extraction fails). `code` is `(code_hash, code_blob)` when the code was
+    /// fetched. Returns the blobs that nothing references any more; the caller deletes them.
+    pub fn record_blobs(
+        &mut self,
+        id: &str,
+        state_blob: &str,
+        code: Option<(&str, &str)>,
+    ) -> Result<Vec<String>> {
+        let tx = self.conn.transaction()?;
+        let (old_state, old_code): (Option<String>, Option<String>) = tx.query_row(
+            "SELECT state_blob, code_blob FROM contracts WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        tx.execute(
+            "UPDATE contracts SET state_blob = ?2 WHERE id = ?1",
+            params![id, state_blob],
+        )?;
+        if let Some((code_hash, code_blob)) = code {
+            tx.execute(
+                "UPDATE contracts SET code_hash = ?2, code_blob = ?3 WHERE id = ?1",
+                params![id, code_hash, code_blob],
+            )?;
+        }
+        let mut orphans = Vec::new();
+        for old in [old_state, old_code].into_iter().flatten() {
+            if orphans.contains(&old) {
+                continue;
+            }
+            let refs: i64 = tx.query_row(BLOB_REFS, [&old], |r| r.get(0))?;
+            if refs == 0 {
+                orphans.push(old);
+            }
+        }
+        tx.commit()?;
+        Ok(orphans)
+    }
+
+    /// `(state_blob, code_blob)` of a contract.
+    pub fn blobs_of(&self, id: &str) -> Result<Option<(Option<String>, Option<String>)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT state_blob, code_blob FROM contracts WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    /// Enqueue contracts found in `src`'s code, one level below it. No edges: the code is
+    /// shared by every instance and is not a link made by this contract.
+    pub fn enqueue_from_code(&mut self, src: &str, found: &[Discovered]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        let depth: u32 = tx.query_row("SELECT depth FROM contracts WHERE id = ?1", [src], |r| {
+            r.get(0)
+        })?;
+        {
+            let mut enqueue = tx.prepare_cached(ENQUEUE)?;
+            for d in found.iter().filter(|d| d.id != src) {
+                let status = if d.candidate {
+                    Status::Candidate
+                } else {
+                    Status::Pending
+                };
+                enqueue.execute(params![d.id, depth + 1, src, status.as_str()])?;
+            }
+        }
         tx.commit()?;
         Ok(())
+    }
+
+    /// The app that ships this code hash: the first site by confidence, then id. Its label
+    /// is the site's best alias (shortest, then alphabetical), else its title, else its
+    /// short id.
+    pub fn app_for_code(&self, code_hash: &str) -> Result<Option<App>> {
+        let site: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT site_id FROM app_code WHERE code_hash = ?1
+                 ORDER BY confidence = 'high' DESC, site_id LIMIT 1",
+                [code_hash],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(site_id) = site else {
+            return Ok(None);
+        };
+        let alias: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT name FROM aliases WHERE target = ?1 ORDER BY length(name), name LIMIT 1",
+                [&site_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let title: Option<String> = self.conn.query_row(
+            "SELECT title FROM contracts WHERE id = ?1",
+            [&site_id],
+            |r| r.get(0),
+        )?;
+        let label = alias
+            .or(title.filter(|t| !t.trim().is_empty()))
+            .unwrap_or_else(|| site_id.chars().take(8).collect());
+        Ok(Some(App { site_id, label }))
+    }
+
+    /// Alias names of `target`, leaving out those given by `except_source`.
+    pub fn aliases_of(&self, target: &str, except_source: Option<&str>) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT DISTINCT name FROM aliases
+             WHERE target = ?1 AND source_contract IS NOT ?2 ORDER BY name",
+        )?;
+        let rows = stmt.query_map(params![target, except_source], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Targets of the aliases a contract gives.
+    pub fn alias_targets_of(&self, source: &str) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT DISTINCT target FROM aliases WHERE source_contract = ?1 ORDER BY target",
+        )?;
+        let rows = stmt.query_map([source], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn zone_persona(&self, zone_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT persona FROM freenames_zones WHERE zone_id = ?1",
+                [zone_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn set_zone_persona(&self, zone_id: &str, persona: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO freenames_zones VALUES (?1, ?2)
+             ON CONFLICT (zone_id) DO UPDATE SET persona = excluded.persona",
+            params![zone_id, persona],
+        )?;
+        Ok(())
+    }
+
+    /// Make every fetched contract of `kind` re-extract on a fetch due now.
+    pub fn redo_kind(&self, kind: &str, now: i64) -> Result<usize> {
+        Ok(self.conn.execute(
+            "UPDATE contracts SET next_fetch = ?2, state_hash = NULL WHERE kind = ?1",
+            params![kind, now],
+        )?)
+    }
+
+    #[cfg(test)]
+    pub fn kind(&self, id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT kind FROM contracts WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })?)
     }
 
     #[cfg(test)]
@@ -464,6 +723,10 @@ mod tests {
             next_fetch: 20,
             docs: &docs,
             discovered: &[],
+            title: None,
+            aliases: &[],
+            code_links: &[],
+            app_code: &[],
         })
         .unwrap();
         let rows = s.docs_of("A").unwrap();
@@ -487,6 +750,10 @@ mod tests {
             next_fetch: 100,
             docs: &[],
             discovered: &[discovered("Z", true), discovered("B", false)],
+            title: None,
+            aliases: &[],
+            code_links: &[],
+            app_code: &[],
         })
         .unwrap();
         let due: Vec<_> = s.due(0, 10).unwrap().into_iter().map(|d| d.id).collect();
@@ -507,6 +774,10 @@ mod tests {
             next_fetch: 100,
             docs: &[],
             discovered: &[discovered("Z", false)],
+            title: None,
+            aliases: &[],
+            code_links: &[],
+            app_code: &[],
         })
         .unwrap();
         assert_eq!(s.status("Z").unwrap(), Some(Status::Pending));

@@ -55,6 +55,11 @@ id = "H95nuEskNdZkteREY4fVRVQyj3cjiG5iNJcQM64pFK8p"
 what = "unknown app (weather link)"
 found_in = "River official room description"
 
+[[contract]]
+id = "HhGmKLAhGSpwUx46eTDnjxiAvaWtMSfMDQek8hwSUpnT"
+what = "FreeNames registry (names -> owner personas -> zones)"
+found_in = "derived: FreeNames registry code hash + admin key (extract::freenames::registry_id)"
+
 # Not enqueued yet: used by the River room extractor (build step 3).
 [[river_room]]
 owner = "4uNUKFzZQCnzo4K2ecZ16cMsYEEfoaRS35z6exEsbvm4"

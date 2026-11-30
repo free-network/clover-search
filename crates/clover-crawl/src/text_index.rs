@@ -3,9 +3,9 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use tantivy::collector::TopDocs;
+use tantivy::collector::{DocSetCollector, TopDocs};
 use tantivy::directory::MmapDirectory;
-use tantivy::query::QueryParser;
+use tantivy::query::{QueryParser, TermQuery};
 use tantivy::schema::{
     FAST, Field, INDEXED, IndexRecordOption, STORED, STRING, Schema, TextFieldIndexing,
     TextOptions, Value,
@@ -81,6 +81,8 @@ struct Fields {
     kind: Field,
     ts: Field,
     author: Field,
+    /// Names other contracts give this doc's contract (FreeNames records), one value each.
+    aliases: Field,
 }
 
 fn schema() -> (Schema, Fields) {
@@ -96,11 +98,12 @@ fn schema() -> (Schema, Fields) {
         doc_id: b.add_u64_field("doc_id", INDEXED | STORED | FAST),
         contract_id: b.add_text_field("contract_id", STRING | STORED),
         title: b.add_text_field("title", text_opts.clone()),
-        text: b.add_text_field("text", text_opts),
+        text: b.add_text_field("text", text_opts.clone()),
         link: b.add_text_field("link", STORED),
         kind: b.add_text_field("kind", STRING | STORED),
         ts: b.add_u64_field("ts", STORED | FAST),
         author: b.add_text_field("author", STRING | STORED),
+        aliases: b.add_text_field("aliases", text_opts),
     };
     (b.build(), fields)
 }
@@ -110,6 +113,7 @@ pub struct Hit {
     pub doc_id: u64,
     pub title: String,
     pub link: String,
+    pub aliases: Vec<String>,
 }
 
 pub struct TextIndex {
@@ -154,11 +158,21 @@ impl TextIndex {
         w.delete_term(Term::from_field_u64(self.fields.doc_id, doc_id));
     }
 
-    /// Replace the indexed copy of `doc`.
-    pub fn upsert(&self, w: &IndexWriter, doc_id: u64, contract_id: &str, doc: &Doc) -> Result<()> {
+    /// Replace the indexed copy of `doc`, whose contract has these aliases.
+    pub fn upsert(
+        &self,
+        w: &IndexWriter,
+        doc_id: u64,
+        contract_id: &str,
+        doc: &Doc,
+        aliases: &[String],
+    ) -> Result<()> {
         self.delete(w, doc_id);
         let f = &self.fields;
         let mut d = TantivyDocument::new();
+        for a in aliases {
+            d.add_text(f.aliases, a);
+        }
         d.add_u64(f.doc_id, doc_id);
         d.add_text(f.contract_id, contract_id);
         d.add_text(f.title, &doc.title);
@@ -175,11 +189,56 @@ impl TextIndex {
         Ok(())
     }
 
-    /// BM25 over title and text.
+    /// Re-index every committed doc of `contract_id` with a new alias set. Returns how many
+    /// docs were rewritten.
+    pub fn set_aliases(
+        &self,
+        w: &IndexWriter,
+        contract_id: &str,
+        aliases: &[String],
+    ) -> Result<usize> {
+        self.reader.reload()?;
+        let searcher = self.reader.searcher();
+        let f = &self.fields;
+        let q = TermQuery::new(
+            Term::from_field_text(f.contract_id, contract_id),
+            IndexRecordOption::Basic,
+        );
+        let addrs = searcher.search(&q, &DocSetCollector)?;
+        for addr in &addrs {
+            let old: TantivyDocument = searcher.doc(*addr)?;
+            let doc_id = old
+                .get_first(f.doc_id)
+                .and_then(|v| v.as_u64())
+                .context("indexed doc without doc_id")?;
+            let mut d = TantivyDocument::new();
+            for field in [f.doc_id, f.ts] {
+                if let Some(v) = old.get_first(field).and_then(|v| v.as_u64()) {
+                    d.add_u64(field, v);
+                }
+            }
+            for field in [f.contract_id, f.title, f.text, f.link, f.kind, f.author] {
+                if let Some(v) = old.get_first(field).and_then(|v| v.as_str()) {
+                    d.add_text(field, v);
+                }
+            }
+            for a in aliases {
+                d.add_text(f.aliases, a);
+            }
+            self.delete(w, doc_id);
+            w.add_document(d)?;
+        }
+        Ok(addrs.len())
+    }
+
+    /// BM25 over title, text and aliases.
     pub fn query(&self, query: &str, limit: usize) -> Result<Vec<Hit>> {
         self.reader.reload()?;
         let searcher = self.reader.searcher();
-        let parser = QueryParser::for_index(&self.index, vec![self.fields.title, self.fields.text]);
+        let parser = QueryParser::for_index(
+            &self.index,
+            vec![self.fields.title, self.fields.text, self.fields.aliases],
+        );
         let q = parser.parse_query(query)?;
         let top = searcher.search(&q, &TopDocs::with_limit(limit).order_by_score())?;
         top.into_iter()
@@ -199,6 +258,10 @@ impl TextIndex {
                         .context("indexed doc without doc_id")?,
                     title: text(self.fields.title),
                     link: text(self.fields.link),
+                    aliases: d
+                        .get_all(self.fields.aliases)
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect(),
                 })
             })
             .collect()

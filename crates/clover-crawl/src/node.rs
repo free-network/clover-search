@@ -21,12 +21,22 @@ use tracing::debug;
 /// Default WebSocket endpoint of a local node.
 pub const DEFAULT_URL: &str = "ws://127.0.0.1:7509/v1/contract/command?encodingProtocol=native";
 
-/// The state of a contract, plus its code hash when the code was requested.
+/// The state of a contract, plus its code when the code was requested.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fetched {
     pub state: Vec<u8>,
-    /// Base58 code hash; `Some` exactly when the GET asked for the code.
-    pub code_hash: Option<String>,
+    /// `Some` exactly when the GET asked for the code.
+    pub code: Option<Code>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Code {
+    /// Base58 code hash.
+    pub hash: String,
+    /// The contract's wasm.
+    pub bytes: Vec<u8>,
+    /// The instance's parameters.
+    pub params: Vec<u8>,
 }
 
 pub struct Node {
@@ -91,14 +101,18 @@ impl Node {
                 contract,
                 state,
             }) if *key.id() == instance => {
-                let code_hash = match (with_code, contract) {
-                    (true, Some(c)) => Some(c.key().encoded_code_hash()),
+                let code = match (with_code, contract) {
+                    (true, Some(c)) => Some(Code {
+                        hash: c.key().encoded_code_hash(),
+                        bytes: c.data().to_vec(),
+                        params: c.params().as_ref().to_vec(),
+                    }),
                     (true, None) => bail!("GET {instance} asked for code but got none"),
                     (false, _) => None,
                 };
                 Ok(Some(Fetched {
                     state: state.to_vec(),
-                    code_hash,
+                    code,
                 }))
             }
             HostResponse::ContractResponse(ContractResponse::NotFound { instance_id })

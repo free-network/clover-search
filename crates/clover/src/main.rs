@@ -2,7 +2,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use std::io::Write;
+
+use anyhow::bail;
 use clap::{Args, Parser, Subcommand};
+use clover_crawl::blobs::Blobs;
 use clover_crawl::crawl::{self, Options};
 use clover_crawl::node::{self, Node};
 use clover_crawl::seeds;
@@ -20,6 +24,9 @@ struct Cli {
     /// Local tantivy index [default: data/index]
     #[arg(long, global = true)]
     index_dir: Option<PathBuf>,
+    /// Raw state and code blobs [default: data/blobs]
+    #[arg(long, global = true)]
+    blobs_dir: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -68,6 +75,11 @@ enum Command {
         #[command(subcommand)]
         command: SeedsCommand,
     },
+    /// Inspect the raw blob store.
+    Blobs {
+        #[command(subcommand)]
+        command: BlobsCommand,
+    },
     /// Search the local index (BM25) and print the top 10.
     Query {
         #[arg(required = true)]
@@ -83,6 +95,19 @@ enum SeedsCommand {
     Node {
         #[command(flatten)]
         node: NodeArgs,
+    },
+}
+
+#[derive(Subcommand)]
+enum BlobsCommand {
+    /// Number of stored blobs and their size on disk.
+    Stats,
+    /// Write a contract's latest raw state (or its code) to stdout.
+    Get {
+        id_or_link: String,
+        /// The contract's wasm instead of its state.
+        #[arg(long)]
+        code: bool,
     },
 }
 
@@ -104,6 +129,10 @@ fn open_index(cli: &Cli) -> Result<TextIndex> {
     TextIndex::open(&data_path(&cli.index_dir, "index"))
 }
 
+fn open_blobs(cli: &Cli) -> Result<Blobs> {
+    Blobs::open(&data_path(&cli.blobs_dir, "blobs"))
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -121,6 +150,7 @@ async fn main() -> Result<()> {
         } => {
             let mut store = open_store(&cli)?;
             let index = open_index(&cli)?;
+            let blobs = open_blobs(&cli)?;
             for id in seeds::load(seeds_path)? {
                 store.add_seed(&id)?;
             }
@@ -129,7 +159,7 @@ async fn main() -> Result<()> {
                 once: *once,
                 concurrency: node.concurrency,
             };
-            let stats = crawl::crawl(&mut store, &index, &node.connect(), &opts).await?;
+            let stats = crawl::crawl(&mut store, &index, &blobs, &node.connect(), &opts).await?;
             println!("{stats:?}");
         }
         Command::Seeds {
@@ -146,6 +176,32 @@ async fn main() -> Result<()> {
             let (listed, new) = crawl::seed_from_node(&store, &node.connect()).await?;
             println!("node hosts {listed} contracts, {new} new to the frontier");
         }
+        Command::Blobs {
+            command: BlobsCommand::Stats,
+        } => {
+            let stats = open_blobs(&cli)?.stats()?;
+            println!("{} blobs, {} bytes", stats.count, stats.bytes);
+        }
+        Command::Blobs {
+            command: BlobsCommand::Get { id_or_link, code },
+        } => {
+            let id = seeds::parse_id(id_or_link)?;
+            let Some((state_blob, code_blob)) = open_store(&cli)?.blobs_of(&id)? else {
+                bail!("{id} is not a known contract");
+            };
+            let (what, blob) = if *code {
+                ("code", code_blob)
+            } else {
+                ("state", state_blob)
+            };
+            let Some(blob) = blob else {
+                bail!("no {what} stored for {id}");
+            };
+            let bytes = open_blobs(&cli)?.get(&blob)?;
+            let mut out = std::io::stdout().lock();
+            out.write_all(&bytes)?;
+            out.flush()?;
+        }
         Command::Query { terms } => {
             let hits = open_index(&cli)?.query(&terms.join(" "), 10)?;
             if hits.is_empty() {
@@ -153,6 +209,9 @@ async fn main() -> Result<()> {
             }
             for hit in hits {
                 println!("{:7.3}  {}\n         {}", hit.score, hit.title, hit.link);
+                if !hit.aliases.is_empty() {
+                    println!("         aka {}", hit.aliases.join(", "));
+                }
             }
         }
     }
