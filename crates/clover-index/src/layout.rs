@@ -111,7 +111,18 @@ pub fn layout_bucket(
             for (p, d) in postings.iter().zip(&docs) {
                 tc.docs.insert(p.doc, *d);
             }
-            let bound = Bound::of(postings.iter().zip(&docs));
+            let impacts: Vec<f32> = postings
+                .iter()
+                .zip(&docs)
+                .map(|(p, d)| impact(&term, p, d, built_at, w))
+                .collect();
+            let bound = Bound::of(
+                postings
+                    .iter()
+                    .zip(&docs)
+                    .zip(&impacts)
+                    .map(|((p, d), i)| (p, d, *i)),
+            );
             head.terms
                 .get_mut(&term)
                 .expect("tier terms come from the head")

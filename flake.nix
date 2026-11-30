@@ -147,7 +147,7 @@
             echo "  cargo test --workspace                 - run tests"
             echo "  clover-search crawl --once             - crawl via the local node (cargo run -p clover-search -- ...)"
             echo "  clover-search build && clover-search publish --key ~/.config/clover-search/publisher.key"
-            echo "  deploy-tool deploy                     - publish the UI (needs CLOVER_PUBLISHER_VK, CLOVER_SHARD_CODE_HASH)"
+            echo "  deploy-tool deploy                     - publish the UI (needs CLOVER_PUBLISHER_VK, CLOVER_SHARD_CODE_HASH, CLOVER_CHUNK_CODE_HASH)"
             echo "Rust: $(rustc --version) | $(dx --version) | wasm-bindgen $(wasm-bindgen --version)"
           '';
         };

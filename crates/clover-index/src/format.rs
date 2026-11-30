@@ -383,7 +383,7 @@ impl TryFrom<PostingsWire> for Postings {
 
 /// An upper bound on the postings of one [`Piece`], for deciding at query time
 /// whether the piece can still change a page's order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Bound {
     pub max_tf: u16,
     pub min_dl: u32,
@@ -393,19 +393,23 @@ pub struct Bound {
     /// The newest `ts` when every doc of the piece is a peep with a timestamp (its
     /// freshness bounds theirs); `None` otherwise (freshness bound 1).
     pub fresh_ts: Option<u64>,
+    /// Largest [`crate::impact`] of the piece (at the build time and default weights).
+    pub max_impact: f32,
 }
 
 impl Bound {
-    /// The bound of a set of postings with their docs' inputs.
-    pub fn of<'a>(postings: impl IntoIterator<Item = (&'a Posting, &'a DocInputs)>) -> Self {
+    /// The bound of a set of postings with their docs' inputs and impacts.
+    pub fn of<'a>(postings: impl IntoIterator<Item = (&'a Posting, &'a DocInputs, f32)>) -> Self {
         let mut b = Bound {
             max_tf: 0,
             min_dl: u32::MAX,
             max_proxy: 0,
             max_pagerank: 0,
             fresh_ts: Some(0),
+            max_impact: 0.0,
         };
-        for (p, d) in postings {
+        for (p, d, impact) in postings {
+            b.max_impact = b.max_impact.max(impact);
             b.max_tf = b.max_tf.max(p.tf);
             b.min_dl = b.min_dl.min(d.dl);
             b.max_proxy = b.max_proxy.max(quantize_proxy(proxy(p.tf, d.dl)));
@@ -435,6 +439,39 @@ impl Bound {
         by_tf.min(by_proxy)
     }
 
+    /// An upper bound on what any posting of the piece adds to a doc's score at
+    /// `now_ms`: `iw` is the term's weight times idf (unused for a type term,
+    /// `type_term`). `by_impact` says whether [`Self::max_impact`] applies: the
+    /// manifest has the default weights the impacts were computed with, and `now_ms`
+    /// is not before the build (freshness only decays).
+    pub fn score(
+        &self,
+        iw: f32,
+        type_term: bool,
+        avgdl: f32,
+        w: &Weights,
+        now_ms: u64,
+        by_impact: bool,
+    ) -> f32 {
+        let quality = self.quality(w, now_ms);
+        let generic = if type_term {
+            quality
+        } else {
+            iw * self.tf_part(avgdl, None) * quality
+        };
+        if !by_impact {
+            return generic;
+        }
+        // bm25_tf at avgdl ≤ (k1+1)·max(1, avgdl/128)·proxy (see `tf_part`); a slack
+        // of 1e-4 covers f32 rounding.
+        let impact = if type_term {
+            self.max_impact
+        } else {
+            iw * (BM25_K1 + 1.0) * (avgdl / PROXY_REF_DL).max(1.0) * self.max_impact
+        };
+        generic.min(impact * 1.0001)
+    }
+
     /// An upper bound on `(1 + α·pagerank) · freshness` of the piece's docs at `now_ms`.
     pub fn quality(&self, w: &Weights, now_ms: u64) -> f32 {
         let fresh = match self.fresh_ts {
@@ -447,7 +484,7 @@ impl Bound {
 
 /// Part of a term's postings beyond tier A, in one tier chunk of its bucket. A term's
 /// pieces come in impact order (tier B, then C).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Piece {
     /// Index into the bucket's [`BucketRef::tiers`].
     pub tier: u16,
@@ -1062,7 +1099,7 @@ pub(crate) mod tests {
                     pieces: vec![Piece {
                         tier: 1,
                         count: 2998,
-                        bound: Bound::of(postings.as_slice().iter().map(|p| (p, &inputs))),
+                        bound: Bound::of(postings.as_slice().iter().map(|p| (p, &inputs, 0.5))),
                     }],
                 },
             )]),
@@ -1183,7 +1220,12 @@ pub(crate) mod tests {
                 )
             })
             .collect();
-        let b = Bound::of(docs.iter().map(|(p, d)| (p, d)));
+        let built = 1_500_000;
+        let impacts: Vec<f32> = docs
+            .iter()
+            .map(|(p, d)| crate::impact("t", p, d, built, &w))
+            .collect();
+        let b = Bound::of(docs.iter().zip(&impacts).map(|((p, d), i)| (p, d, *i)));
         assert_eq!(b.fresh_ts, None, "pages are not decayed");
         for avgdl in [20.0f32, 128.0, 134.0, 900.0] {
             let ub = b.tf_part(avgdl, None);
@@ -1194,13 +1236,21 @@ pub(crate) mod tests {
                 let q = (1.0 + dequantize_pagerank(d.pagerank))
                     * freshness(d.kind, d.ts, 2_000_000, &w);
                 assert!(q <= b.quality(&w, 2_000_000) + 1e-6);
+                // The whole contribution, with the impact bound (now after the build).
+                let iw = 1.7;
+                assert!(iw * s * q <= b.score(iw, false, avgdl, &w, 2_000_000, true));
             }
         }
+        // The impact bound is the tighter one here.
+        assert!(
+            b.score(1.0, false, 134.0, &w, 2_000_000, true)
+                < b.score(1.0, false, 134.0, &w, 2_000_000, false)
+        );
         let peeps: Vec<&(Posting, DocInputs)> = docs
             .iter()
             .filter(|(_, d)| d.kind == DocKind::Peep)
             .collect();
-        let b = Bound::of(peeps.iter().map(|(p, d)| (p, d)));
+        let b = Bound::of(peeps.iter().map(|(p, d)| (p, d, 1.0)));
         assert_eq!(b.fresh_ts, Some(1_000_048));
     }
 

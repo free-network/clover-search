@@ -15,7 +15,7 @@ use std::ops::Range;
 
 use crate::format::{
     Bound, ChunkHash, ChunkKind, Display, DocInputs, HeadChunk, Manifest, Posting, TierChunk,
-    bm25_tf, bucket_of, dequantize_pagerank, freshness, idf,
+    Weights, bm25_tf, bucket_of, dequantize_pagerank, freshness, idf,
 };
 use crate::types::TypeFilter;
 
@@ -250,14 +250,11 @@ pub fn rank(
     let quality = |d: &DocInputs| {
         (1.0 + w.alpha * dequantize_pagerank(d.pagerank)) * freshness(d.kind, d.ts, now_ms, w)
     };
-    // The most an unloaded piece can add for any doc (and for a doc of length dl).
-    let piece_bound = |iw: f32, b: &Bound| {
-        if q.type_only {
-            b.quality(w, now_ms)
-        } else {
-            iw * b.tf_part(m.avgdl, None) * b.quality(w, now_ms)
-        }
-    };
+    // The most an unloaded piece can add for any doc. The impacts it was tiered by
+    // bound it when they were computed as at query time (default weights, freshness
+    // at the build time or later).
+    let by_impact = *w == Weights::default() && now_ms >= m.built_at;
+    let piece_bound = |iw: f32, b: &Bound| b.score(iw, q.type_only, m.avgdl, w, now_ms, by_impact);
     // A doc not seen at all.
     let unseen: f32 = if q.type_only {
         incomplete

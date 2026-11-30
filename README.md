@@ -2,8 +2,9 @@
 
 A full-text search engine for Freenet. A crawler reads contracts (websites,
 Freebird, River, FreeNames, Atlas, …) through a local Freenet node, a builder
-turns the crawl into a sharded index, and a publisher signs the shards and
-PUTs them into Freenet, where the search UI (`clover-ui`) queries them.
+turns the crawl into an index snapshot (content-addressed chunks and a signed
+manifest listing them), a publisher PUTs them into Freenet and a seeder keeps
+them hosted, and the search UI (`clover-ui`) queries them.
 See [DESIGN.md](DESIGN.md). How to search (words, prefixes, `type:` filters,
 several indexes, what is indexed): [docs/search.md](docs/search.md).
 
@@ -16,6 +17,8 @@ cargo run -p clover-search -- query freenet     # search the local index
 cargo run -p clover-search -- keygen ~/.config/clover-search/publisher.key
 cargo run -p clover-search -- build
 cargo run -p clover-search -- publish --key ~/.config/clover-search/publisher.key
+cargo run -p clover-search -- seed              # keep the published chunks hosted
+cargo run -p clover-search -- query --built data/build freenet   # the UI's ranking
 ```
 
 Data goes to `data/` (`--data-dir`): `crawl/` (original), `processed/`
@@ -44,11 +47,12 @@ services.clover-search = {
 | Unit | Does |
 |---|---|
 | `clover-search-crawl.service` | `crawl`, continuously; restarts on failure |
-| `clover-search-publish.timer` | daily: `build`, then `publish --republish-older-than 3d` |
+| `clover-search-publish.timer` | daily: `build`, then `publish` |
+| `clover-search-seed.service` | `seed`, continuously: stays subscribed to every live chunk |
 | `clover-search-sources.timer` | weekly: `sources search --limit 10` (pauses the crawler meanwhile) |
 
 Other options: `package`, `seedsFile` (default: this repo's `seeds.toml`),
-`nodeUrl`, `publishSchedule`, `republishOlderThan`, `sourcesSearch.schedule`,
+`nodeUrl`, `publishSchedule`, `seed.grace`, `seed.refresh`, `sourcesSearch.schedule`,
 `sourcesSearch.limit`. Logs: `journalctl -u clover-search-crawl`.
 The Freenet node must listen on 127.0.0.1:7509 (or set `nodeUrl`).
 

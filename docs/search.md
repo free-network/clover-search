@@ -86,8 +86,15 @@ The UI lists the exact app types of the index you search.
   around the current one; `…` stands for the pages left out) and **Next**.
 * The page is in the address as `&p=2`, so a link to a page of results works.
   A new search starts on page 1.
-* Turning a page fetches only the titles and snippets of that page; the
-  ranking is already there.
+* The first page shows as soon as the first postings of your words arrive.
+  Later pages, and a first page whose order isn't settled yet, read more of
+  your words' postings first: the order of every page is the exact one.
+* Turning a page fetches that page's passages (and more postings when its
+  order needs them). The next page is fetched in the background while you
+  read.
+* Until every posting of your words has been read, the count is "up to N
+  results": N is the number of documents in your words' lists (a document
+  with several of your words, or one a filter leaves out, is counted anyway).
 
 ## Several indexes
 
@@ -99,9 +106,10 @@ The UI lists the exact app types of the index you search.
 * Every index is searched in parallel. Each index's scores are divided by its
   best score, the same doc found by several indexes is one result, and with
   more than one index each result names the indexes that found it. The pages
-  and the count are of this merged list. To merge, the UI fetches the titles
-  of all results of every index, so a search over several indexes with many
-  results takes longer than one over a single index.
+  and the count are of this merged list. To merge, the UI reads every result
+  of every index (all their postings and their links), so a search over
+  several indexes with many results takes longer than one over a single
+  index.
 * An index that fails shows a notice; the others' results still show.
 * Each index filters `type:` with its own list of apps: an index without a
   type finds nothing for it, and "unknown type" shows only if no index knows
@@ -127,10 +135,15 @@ The UI lists the exact app types of the index you search.
   **FreeNames** names.
 * Links open on your own Freenet node, including Freenet share links
   (`https://freenet.org/open#<id>`).
-* **Index updating:** the index is published shard by shard. While a new build
-  is going out, some shards are from the previous build; the results are still
-  shown with an "index updating" notice, and a few may be missing or ranked
-  slightly off.
+* The **snippet** is the passage of the doc (a paragraph of 100–300 words)
+  that matches your words best, with your words highlighted. Until it
+  arrives, a result shows its title and the start of its text.
+* **Order approximate:** the first rows show as soon as the first postings of
+  your words arrive. While more are read the notice stays and the order of
+  the page may still change; when it goes away, the order is exact.
+* Every search reads one consistent version of the index: a new build is
+  published as new chunks and a new manifest, never by changing chunks in
+  place.
 
 ## More
 

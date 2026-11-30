@@ -3,9 +3,9 @@
 A full-text search engine for Freenet. A crawler running next to our own node
 discovers contracts by following links, pulls content out of each one with an
 extractor for its type, and builds an inverted index. The index is published
-**into Freenet** as signed, versioned shard contracts. A search UI, itself a
-Freenet web app, answers queries in the user's browser by fetching only the
-shards its query terms land in.
+**into Freenet** as content-addressed chunk contracts listed by one signed
+manifest (a snapshot). A search UI, itself a Freenet web app, answers queries
+in the user's browser by fetching only the chunks its query needs.
 
 ## 1. Constraints from the platform
 
@@ -16,11 +16,11 @@ Taken from `freenet-core`, River and Freebird source; these decide the shape.
 | Contract id = hash(wasm, params); there is no list of all contracts | `docs/design/demand-driven-hosting.md` | Discovery happens only by following links, starting from seeds |
 | `GET { return_contract_code: true }` returns the wasm | `river/cli/src/api.rs` | The code hash identifies the contract type, which picks the extractor |
 | Every website uses the same state layout `[u64 len][CBOR meta][u64 len][tar.xz]` (`fdev website`, River's and freenet-shared's web containers) | `crates/website-contract/README.md` | Websites are detected by state layout, without knowing their code hash |
-| State cap is 50 MiB, but writes start failing well before that; ~1 MB is the practical ceiling | `MAX_STATE_SIZE`, Freebird `kb/specs/architecture.md` | Index shards stay ≤ 1 MB |
+| State cap is 50 MiB, but writes start failing well before that; ~1 MB is the practical ceiling | `MAX_STATE_SIZE`, Freebird `kb/specs/architecture.md` | Index chunks aim at 64–256 KB, at most 512 KB |
 | Contracts do no I/O and cannot read other contracts; nothing in the network runs queries | Freebird architecture spec | Queries are answered by the client |
 | Web apps run in a sandboxed iframe that can only reach the local node's WS API | `server/path_handlers.rs` | An external search server is unreachable from a web app, and would see every query anyway |
-| Hosting follows demand; anything nobody reads gets dropped ("an unwatched contract rots") | hosting doc, Freebird | Popular shards replicate on their own; the publisher has to re-PUT periodically |
-| A client gets 500 subscriptions per connection, and client operations are rate-limited | `contract/executor.rs`, `client_events/user_op_rate_limit.rs` | The crawler re-crawls on a schedule instead of subscribing to everything |
+| Hosting follows demand; anything nobody reads gets dropped ("an unwatched contract rots") | hosting doc, Freebird | Popular chunks replicate on their own; the publisher's seeder stays subscribed to every live chunk (§5) |
+| A client gets 500 subscriptions per connection, and client operations are rate-limited | `contract/executor.rs`, `client_events/user_op_rate_limit.rs` | The crawler re-crawls on a schedule instead of subscribing to everything; the seeder spreads its subscriptions over several connections |
 | Addresses move whenever an app's wasm changes | River `FREENET.md`, Freebird `address-derivation.md` | Code hashes come from pointer records or vendored wasm, never hard-coded |
 
 ### Why build locally and publish into Freenet
@@ -32,8 +32,9 @@ Taken from `freenet-core`, River and Freebird source; these decide the shape.
 * **Every client crawling for itself** means every user downloads the whole
   network. Rejected.
 * **A static sharded index in Freenet** means a query costs a handful of GETs.
-  The network does the replication for us, and the index is signed, so readers
-  can verify it came from us. **Chosen.**
+  The network does the replication for us, and the index is signed (its
+  manifest, which lists every chunk by hash), so readers can verify it came
+  from us. **Chosen.**
 
 ### Prior art: Atlas
 
@@ -55,11 +56,11 @@ seeds ──► crawler ──► crawl data (frontier, raw blobs) ──reproce
       extractors (by type)                                            │
                                                                index builder
                                                    │
-                                     shards + manifest (signed)
+                          content-addressed chunks + manifest (signed)
                                                    │
-                                     publisher ──► Freenet (signed-shard-contract)
-                                                   ▲
-           search UI (Dioxus web app) ── GET shards ┘
+         publisher (PUT) + seeder (subscribe) ──► Freenet (chunk-contract,
+                                                   ▲       signed-shard-contract)
+           search UI (Dioxus web app) ── GET chunks ┘
 ```
 
 Workspace crates (Rust; River and Freebird provide Rust types):
@@ -68,9 +69,9 @@ Workspace crates (Rust; River and Freebird provide Rust types):
 |---|---|
 | `clover-index` | Index format, tokenizer, query and ranking. Used by the builder, the CLI and the UI (compiled to wasm), so all three rank identically |
 | `clover-crawl` | Frontier, fetcher, extractors, SQLite stores (crawl and processed), tantivy (doc text, BM25) |
-| `clover-search` (bin, in `crates/clover`) | `crawl`, `reprocess`, `migrate-layout`, `build`, `publish`, `query` (local), `seeds`, `sources`, `blobs`; run as services by the NixOS module in `nix/module.nix` (§5 "Operations") |
+| `clover-search` (bin, in `crates/clover`) | `crawl`, `reprocess`, `migrate-layout`, `build`, `publish`, `seed`, `query` (local), `seeds`, `sources`, `blobs`; run as services by the NixOS module in `nix/module.nix` (§5 "Operations") |
 | `clover-ui` | Dioxus search UI, deployed with `deploy-tool` from `~/freenet-shared` (`type = "dioxus"`) |
-| `signed-shard-contract` | Lives in `~/freenet-shared`; reusable by other publishers |
+| `signed-shard-contract`, `chunk-contract` | Live in `~/freenet-shared`; reusable by other publishers |
 
 ## 3. Crawler
 
@@ -159,7 +160,7 @@ How it is implemented:
   that contract stale. The crawler skips an unchanged state only when the
   processed database says it was processed at that state hash, so the next
   fetch repairs it; so does `reprocess`.
-* **Doc ids** have to stay stable for the published doc shards (§5), and
+* **Doc ids** have to stay stable for the published index (§5), and
   across `rm -rf data/processed && reprocess`. They are allocated in a
   registry in `crawl.sqlite`, `doc_ids(doc_id, contract_id, item_key)`, once
   per item key and never reused, and processing (crawl or reprocess) looks
@@ -476,7 +477,8 @@ be tuned without rebuilding, and freshness is always current.
 term's `df`). Baked into the postings, they made nearly every term shard change
 on every rebuild. Now the postings hold only what depends on the docs that
 contain the term, and the statistics come from the manifest (`N`, `avgdl`),
-the term's entry (`df`) and the doc's factor shard (its length `dl`):
+the term's entry (`df`) and the doc's inputs inline in the same chunk (its
+length `dl`; format v6):
 
 * **Weighted tf and dl.** A doc's term frequency is the sum over its fields
   (title, text, aliases, source) of the raw frequency times a fixed field
@@ -484,63 +486,97 @@ the term's entry (`df`) and the doc's factor shard (its length `dl`):
   sum over all its tokens. Both are exact integers (the builder reads raw
   frequencies from tantivy's postings and adds them up per doc, so no lossy
   fieldnorms).
-* **Proxy.** Each posting also stores a doc-local stand-in for BM25's tf part:
-  `tf / (tf + k1·(1 − b + b·dl/128))`, i.e. BM25 saturation with a fixed
-  reference length of 128 weighted tokens in place of `avgdl`, quantized
-  linearly to a `u16`. It only orders candidates whose factors are missing
-  (and type terms carry a doc's quality in it, §5).
+* **Proxy.** A doc-local stand-in for BM25's tf part, `tf / (tf + k1·(1 − b +
+  b·dl/128))`, i.e. BM25 saturation with a fixed reference length of 128
+  weighted tokens in place of `avgdl`. Times `(1 + α·pagerank) · freshness`
+  at build time it is the **impact** that orders a term's postings into tiers
+  (§5); it is not stored, only each tier piece's largest one, as a bound.
 * **Candidates** are *every* doc in the postings of a query term (format v5,
-  user decision 2026-11-30: no caps; formerly the top 200 of postings cut to
-  1000). Their factor shards give each one's `dl`, and the exact BM25
-  `Σ idf · (k1+1)·tf / (tf + k1·(1 − b + b·dl/avgdl))`, with
-  `idf = ln(1 + (N − df + 0.5)/(df + 0.5))`, times PageRank and freshness
-  ranks all of them, so the order is exact over every page of results.
+  user decision 2026-11-30: no caps). Each posting's chunk carries its doc's
+  `dl`, PageRank (log-quantized), kind, app and `ts` (format v6), so the exact
+  BM25 `Σ idf · (k1+1)·tf / (tf + k1·(1 − b + b·dl/avgdl))`, with
+  `idf = ln(1 + (N − df + 0.5)/(df + 0.5))`, times PageRank and freshness is
+  computed for every doc as soon as its posting is read. Postings are read
+  tier by tier until the requested page's order is provably exact (§6), so
+  the order is exact over every page of results.
 
 ## 5. Published index format
 
-### `signed-shard-contract` (in `~/freenet-shared`)
+### Contracts (both in `~/freenet-shared`)
 
-* **Params:** `publisher_vk: [u8;32] ‖ shard_name: bytes`. A client that
-  knows our public key can work out every shard's key, so there is no
-  directory of keys to fetch.
+**`signed-shard-contract`: the manifest.** One instance per publisher.
+
+* **Params:** `publisher_vk: [u8;32] ‖ "manifest"`. A client that knows our
+  public key can work out the manifest's key, so there is no directory to
+  fetch.
 * **State:** `[version u64 BE][signature 64B][payload]`. The signature covers
-  `params ‖ version ‖ payload`.
-* **`validate_state`:** checks the signature.
-* **`update_state` / merge:** the higher version wins.
-* **`summarize`:** the version.
-* **`get_state_delta`:** the full state if it is newer, otherwise empty.
+  `params ‖ version ‖ payload`. `validate_state` checks it; on merge the
+  higher version wins; `summarize` is the version.
 
-The wasm is built reproducibly and committed (the same discipline as
-`website_contract.wasm`), because changing it moves every shard's address.
+**`chunk-contract`: everything else** (format v6, §12). One instance per chunk.
 
-Both sides link the crate (freenet-stdlib 0.12, pinned by `Cargo.lock`):
-`clover-search publish` uses its `publisher` feature (params, signing,
-instance ids), and the UI uses its state parsing and signature check. The UI
-still derives addresses itself, because it knows only the contract's code
-hash, not its wasm.
+* **Params:** `content_hash: [u8;32] ‖ kind: u8` (33 bytes), the hash being
+  BLAKE3 of the state. The kind keeps equal content of different roles apart.
+* **State:** the chunk's bytes (1 B–4 MiB). `validate_state` checks
+  `blake3(state) == content_hash`, so an instance has exactly one valid state
+  and no chunk can be poisoned; merging is a no-op.
 
-### Shards
+Both wasm modules are built reproducibly and committed (the same discipline as
+`website_contract.wasm`): changing one moves every address of its kind. The
+publisher links both crates (`publisher` features: params, signing, instance
+ids, the bundled wasm); the UI checks manifest signatures with the shard crate
+and chunk hashes itself, and derives addresses from the two code hashes it is
+built with (`CLOVER_SHARD_CODE_HASH`, `CLOVER_CHUNK_CODE_HASH`), not the wasm.
 
-All payloads are CBOR, compressed with zstd. The native builder uses the C
-`zstd` crate at a high level for small shards. The wasm UI decodes with
-pure-Rust `ruzstd`. Both use the same format.
+### The snapshot (format v6)
 
-| Name | Content |
-|---|---|
-| `manifest` | Format version (`format_version`, now 5), index generation (the build), tokenizer version, `n_term_shards`, `n_factor_shards`, `n_doc_shards`, `n_prefix_shards`, corpus stats (`N`, `avgdl` in weighted tokens), ranking weights, build time, the expected generation of every shard (`shard_generations`: one `Vec<u64>` per kind, indexed by shard number), and the app table `apps` (see "Types" below) |
-| `t/<i>`, i = `xxh3(term) mod n_term_shards` | `term → {df, postings, chunks}`: `df` counts every indexed doc with the term; every one of them has a posting, in doc-id order, each `(doc_id u32 varint-delta, tf u16, proxy u16)` with `tf` the weighted term frequency (saturating). The entry holds the first 8192 (`CHUNK_POSTINGS`, all of them for nearly every term); `chunks` lists, per continuation chunk `k = 1, 2, …`, the generation that chunk carries. Also the synthetic type terms (see "Types") |
-| `tc/<h>/<k>`, h = `xxh3(term)` as 16 hex digits | Continuation chunk `k` of a large term's postings: `{term, k, postings}`, postings `8192·k ..` of the doc-id-ordered list (format v5). A term in `n` docs takes `⌈n/8192⌉` GETs: "freenet" (776 docs) one, `type:website` (42 014) six |
-| `f/<k>`, k = `doc_id mod n_factor_shards` | `doc_id → {pagerank u8 (normalized 0–1, quantized), kind, ts?, dl u32, app u16?}`, a few bytes per doc; `app` indexes the manifest's `apps` |
-| `d/<j>`, j = `doc_id mod n_doc_shards` | `doc_id → {link, title, snippet ≤ 200 chars, kind, ts, author?, source?, aliases}` |
-| `p/<i>`, i = `xxh3(prefix) mod n_prefix_shards` | `prefix → [term]`: for every prefix of 2 to 4 chars of an index term, every term starting with it, highest `df` first (ties: the smaller term first); format v5, formerly the top 10 |
+All payloads are CBOR compressed with zstd: the native builder uses the C
+`zstd` crate (level 19, and its dictionary trainer); the wasm UI decodes with
+pure-Rust `ruzstd`, dictionaries included. A build is one **snapshot**: the
+signed manifest and the chunks it lists. A query reads one manifest and only
+chunks it lists, so it always sees one consistent build.
 
-* **Format version.** Readers (the UI, `clover-search query --built`) read the
-  manifest's `format_version` before anything else and refuse any version but
-  their own with an error saying so; a manifest without the field is v1 (BM25
-  scores in the postings), v2 has no prefix shards, v3 no app table, apps in
-  the factors or type terms, v4 cuts postings to the best 1000 by proxy (no
-  chunks) and completions to the top 10. A change to the meaning or layout of any shard
-  bumps it.
+| Kind (byte) | Chunk | Content |
+|---|---|---|
+| manifest | `signed-shard-contract` `manifest` | `format_version` (6), `generation`, `tokenizer_version`, corpus stats (`n_docs`, `avgdl` in weighted tokens), ranking weights, `built_at`, the app table `apps`, and every chunk by role: `buckets` (per bucket: its head chunk and its tier chunks), `ranges` (first term and chunk of each term range), `passages` (first `(doc, passage)` and chunk of each passage block), `dictionary` |
+| head (1) | one per bucket, bucket = `xxh3(term) mod buckets.len()` | `term → {df, top, pieces}`: `top` is the term's **tier A**, its best 32 postings (`TIER_A`) by a doc-local impact (below), each `(doc_id delta, passage, tf)`; `pieces` the rest of its postings, one entry per tier chunk holding some of them: `{tier: index into the bucket's tier chunks, count, bound}`. Plus, for every doc in a tier-A posting, its query-time **inputs** (weighted length `dl`, PageRank log-quantized to 64 levels, kind, app, `ts`) and its **display** (title cut to 120 chars, teaser: the first 160 chars of its text) |
+| tier (2) | a bucket's tier chunks | `term → postings` (one piece per term) and the inputs of every doc in them. A bucket's terms' **tier B** (postings 32–511, `TIER_B_END`) come first, then their **tier C** (the rest), cut every 32 768 postings (`TIER_CHUNK_POSTINGS`) |
+| range (4) | ordered term ranges | `[(term, df)]`, every text term in order, cut at about 256 KB of CBOR; the manifest lists each range's first term (the first range starts at "") |
+| passages (3) | passage blocks | per doc in `(doc, passage)` order: its metadata (`link, title, kind, ts, author, source, aliases`), the number of its first passage here, and its passages; about 256 KB of CBOR per block, compressed with the dictionary |
+| dictionary (5) | the passage dictionary | a zstd dictionary (112 KiB) trained on the docs as they go into blocks |
+
+* **Postings** of a term are every indexed doc with it (no caps): `df` counts
+  them all; each holds the doc id, the weighted term frequency `tf` (§4) and
+  the doc's **passage** where the term occurs most (the first such; 0 when it
+  occurs only in the title, aliases or source). On the wire, within a chunk,
+  postings are in doc-id order as columns (doc-id deltas, passages, tfs) and
+  doc inputs and displays are columns too.
+* **Impact tiers.** A term's postings are ordered by `proxy(tf, dl) · (1 +
+  α·pagerank) · freshness(kind, ts, built_at)` (type terms: without the
+  proxy), ties by doc id; `proxy` is BM25's saturation at a fixed reference
+  length of 128 (§4). Each piece carries an upper **bound**: the largest `tf`,
+  smallest `dl`, largest proxy, largest PageRank, and the newest `ts` when all
+  its docs are peeps. From it the query bounds what any unread posting of the
+  piece could add to a score (§6).
+* **Passages.** A doc's text is split into passages: whitespace collapsed, a
+  passage ends at the first word ending in `.`, `!` or `?` once it has 100
+  words, or at 300 words. A doc without text has no passages; its metadata is
+  still in a block (at key `(doc, 0)`).
+* **Dictionary and blocks across builds.** The dictionary is trained at a
+  *full* build (`build --full`, or when `build.sqlite` has none) and kept in
+  `build.sqlite` otherwise; so are the block boundaries (each block's first
+  key). An incremental build keeps each block's range (a block that grows past
+  512 KB of CBOR is split) and fills new blocks after the last boundary, so a
+  block whose docs didn't change keeps its bytes and address, and new docs
+  (higher ids) land in the last blocks. A full build re-cuts every block.
+* **Ranges** replace the prefix shards: prefix completion reads the ranges a
+  prefix falls into (§6). Posting data stays in hashed buckets, so fetching a
+  bucket says little about which of its many terms was searched.
+* **Format version.** Readers read `format_version` before anything else and
+  refuse any version but their own with an error saying so. 1: BM25 scores in
+  postings; 2: query-time BM25; 3: prefix shards; 4: app table and type
+  terms; 5: every posting, chunked term lists, every completion; 6: the
+  snapshot of content-addressed chunks above.
 * **Types** (format v4, user decision 2026-11-30). Every doc has two types
   for `type:` search (§6): its **kind** (`page`, `peep`, `profile`, `room`,
   `app`) and its **source app**. The app comes from the `processed` kind of
@@ -553,32 +589,20 @@ pure-Rust `ruzstd`. Both use the same format.
   empty → `app-<first 8 id chars, lowercased>`). A kind the builder doesn't
   know fails the build. The manifest's `apps` lists the six built-in apps
   first, in that fixed order (so their indexes never move), then the other
-  apps that have docs, sorted; `Factors.app` is an index into it, `None` for
-  a doc of an app-owned contract whose app is gone (only its kind counts).
-  For each kind and app with docs, a **type term** `"\u{1}type:<type>"` in
-  the term shards lists the docs of that type: `df` all of them, a posting for
-  every one (chunked like any term), with `(1 + α·pagerank) · freshness` at
-  build time (scaled by `1/(1 + α)`) as the proxy and `tf` 0. U+0001 is no word character, so the
+  apps that have docs, sorted; a doc's inputs hold an index into it, `None`
+  for a doc of an app-owned contract whose app is gone (only its kind counts).
+  For each kind and app with docs, a **type term** `"\u{1}type:<type>"` lists
+  the docs of that type like any term (`tf` 0, every doc, tiered by
+  `(1 + α·pagerank) · freshness`). U+0001 is no word character, so the
   tokenizer never produces it and no text term can collide. Type terms are
-  left out of the prefix shards. A kind and an app of the same name are one
-  type.
+  left out of the ranges. A kind and an app of the same name are one type.
 * **Prefixes** are defined on index terms, i.e. on the tokenizer's output
   (NFKC, lowercase, UAX #29 words, English stems of ASCII words), counted in
-  chars (Unicode scalar values). A term of 2 to 4 chars is listed under
-  itself too; terms of one char (single CJK ideographs) get no prefixes.
-  Completions are therefore stems: `librari`, not `library`.
-* **Every shard payload** carries the generation in which its content last
-  changed, not the current build's.
-* **Shard counts** are powers of two, chosen so that p95 shard size is
-  ≤ 512 KB after compression and no shard is over 768 KB (a hard maximum
-  well under Freenet's ~1 MB, format v5). A count only grows, and only in a
-  new generation. Chunk shards hold at most 8192 postings (≈ 25 KB); the
-  build fails if one is over 768 KB, or if two terms' chunk names collide.
-* **Chunks** keep the generation scheme without a manifest entry: a chunk
-  carries its generation like any shard, and its term's entry records it,
-  so a chunk of another generation than its entry says marks the result
-  "index updating". Unchanged chunks keep their generation and bytes. New
-  docs get higher ids, so they land in a term's last chunk.
+  chars. Completions are therefore stems: `librari`, not `library`.
+* **Sizes.** Chunks aim at 64–256 KB and none may be over 512 KB
+  (`MAX_CHUNK_BYTES`, well under the ~1 MB above which Freebird saw writes
+  fail): the build fails otherwise. The bucket count is a power of two that
+  never shrinks, chosen so the p95 head chunk is ≤ 256 KB.
 * **Doc ids** are dense and stable across builds: the `doc_ids` registry in
   `crawl.sqlite` maps `(contract, item key)` to a doc id once and for all;
   ids are never reused (§3, "Crawled vs processed data").
@@ -588,47 +612,48 @@ pure-Rust `ruzstd`. Both use the same format.
     supports; otherwise the author's profile)
   * rooms: a River invite or room link
 
+The build output is `<build-dir>/manifest` (the unsigned payload),
+`<build-dir>/chunks/<blake3 hex>` and `report.json` (per kind: count, total,
+p95 and largest size, and how many chunks the previous build in the directory
+did not have).
+
 **Publishing.**
 
-* The builder writes every shard. A shard whose content (everything but its
-  generation field: BLAKE3 of its CBOR with the generation set to 0) matches
-  the previous build's keeps that build's generation, so its bytes are
-  identical. The build state DB keeps each shard's content hash and
-  generation from the last build. The build report counts the changed shards
-  of each kind.
-* The publisher hashes each payload and PUT/UPDATEs only the shards that
-  changed, with `version = build time`. The manifest changes on every build.
-  It finds the chunk shards in the term shards' entries and puts them before
-  the term shards.
-* The manifest goes last.
-* A shard is re-published periodically even when unchanged, to keep it
-  resident (`publish --republish-older-than`; the NixOS module defaults to
-  `3d`, see "Operations"); the interval is tuned once real eviction
-  behaviour is observed.
+* `clover-search publish` checks every chunk file against its hash, PUTs the
+  chunks never PUT before (content-addressed: an unchanged chunk has the same
+  address and needs no PUT), then the signed manifest (`version = built_at`),
+  last. A failure stops it; the next run PUTs what is left. Each PUT is
+  recorded in `build.sqlite` (`chunks`), and the published snapshot marks
+  every chunk it lists live and every other live chunk superseded (from then).
+* **Hosting.** A contract nobody reads or subscribes to can disappear.
+  `clover-search seed` (a long-running service) stays subscribed to every live
+  chunk, to chunks superseded less than a grace period (default 1 day) ago,
+  and to the manifests, so they stay hosted. Subscriptions last while their
+  WebSocket connection is open and the node allows 500 per connection, so they
+  are spread over connections of at most 450. Every 10 minutes the seeder
+  re-reads `build.sqlite`: it subscribes to new chunks, and since there is no
+  unsubscribe request, it closes a connection holding a chunk no longer
+  wanted and subscribes its other chunks again elsewhere.
+* `publish --republish-older-than` is kept as a fallback: it re-PUTs chunks
+  (and the manifest) last PUT longer ago than given. The NixOS module no
+  longer uses it.
 
-**Consistency.** Shards update one by one, not atomically. Each payload
-carries its own generation, and the manifest lists the generation it expects
-for every shard. If a fetched shard's generation differs from the manifest's
-entry for it, the client uses the shard anyway and marks the result "index
-updating". An unchanged shard from an older build is current, not stale.
-This is deliberate: updating in place keeps the replication each shard has
-built up, which new keys per generation would throw away.
+**Consistency.** A snapshot never changes in place: a new build is new chunks
+plus a new manifest. A client reads one manifest per session and only chunks
+it lists, so generations never mix. The superseded snapshot's chunks stay
+hosted for the grace period, so a session that started before the new
+manifest keeps working; a chunk that doesn't hash to its address is a hard
+error. Unchanged chunks keep their keys, and so the hosting they built up.
 
-**What changes in a rebuild.** A term entry depends only on the docs that
-contain the term (their weighted tf and length), so a term shard changes only
-when a doc containing one of its terms is added, removed or changed. Doc and
-factor shards change only where their docs did, except that a change in the
-contract graph moves PageRank, which can touch many factor shards. The
-manifest changes on every build (`N`, `avgdl`, generations). A prefix shard
-changes when the completion list of one of its prefixes does: a new term, a
-term dropping out, or a change in `df` that reorders them. A large term's
-chunk changes only where its docs did (the last chunk for new docs; every
-chunk after a removed doc), and its entry with it. A type term changes
-with any doc of its type, and the order of the peep-bearing ones (`peep`,
-`freebird`, `asocial`) with the build time (freshness), so those few term
-shards change on most builds. Deleted copies
-of replaced docs that tantivy has not merged away yet are skipped, so they
-don't count either.
+**What changes in a rebuild.** A head or tier chunk changes when a posting of
+one of its bucket's terms does (a doc with the term added, removed or
+changed), when a doc's inputs or display change (PageRank, title, text), or
+when the impact order moves a posting across a tier boundary; the type terms
+`peep`, `freebird` and `asocial` order by freshness at build time, so their
+buckets change on most builds. Range chunks change with any `df` in them
+(nearly every build for the common ranges). A passage block changes only when
+one of its docs does; new docs go to the last blocks. The dictionary changes
+only at a full build. The manifest changes on every build.
 
 **Signing key.** A dedicated ed25519 key, stored outside the repo. Its public
 key is compiled into the UI and documented in `FREENET.md`.
@@ -640,9 +665,10 @@ key is compiled into the UI and documented in `FREENET.md`.
 * It stores the doc text and inverts it, so we don't write our own indexer.
 * `clover-search query` runs against it for local testing (tantivy's own BM25,
   unweighted fields; `query --built` runs the published ranking instead).
-* To emit term shards, `clover-search build` walks tantivy's term dictionary and
+* To emit postings, `clover-search build` walks tantivy's term dictionary and
   postings, reading raw term frequencies (the fields index frequencies and
-  positions) and weighting them per field (§4).
+  positions) and weighting them per field (§4); the stored text gives the
+  passages.
 * `clover-index` defines the tokenizer, and the builder registers it in
   tantivy through `tantivy-tokenizer-api`. Builder and UI therefore split text
   the same way, and the UI doesn't have to link tantivy.
@@ -657,10 +683,10 @@ segments over HTTP range requests, but that doesn't carry over to Freenet:
 * **Too many round trips.** A single query walks the term dictionary (an FST)
   and then the postings blocks, which is many scattered reads. Each read would
   be a Freenet GET, which is slow; Quickwit needs a precomputed hot cache just
-  to make this work over S3. Term shards answer a term with one GET.
+  to make this work over S3. A bucket head answers a term with one GET.
 * **Expensive updates.** Segment merges rewrite most files, so nearly every
-  chunk changes on every build. Term-partitioned shards only change where
-  their terms' postings changed.
+  chunk changes on every build. Term-bucketed chunks only change where their
+  terms' postings changed.
 * **A large client.** The UI would ship the whole tantivy engine as wasm,
   where it currently needs only a small decoder and ranker.
 
@@ -673,7 +699,8 @@ The flake's NixOS module (`nixosModules.default`, `nix/module.nix`,
 | Unit | When | Runs |
 |---|---|---|
 | `clover-search-crawl.service` | always (`Restart=on-failure`, 60 s) | `crawl --seeds <seedsFile>` (no `--once`) |
-| `clover-search-publish.timer` | `publishSchedule`, default daily | `build`, then `publish --key %d/signing-key --republish-older-than 3d` |
+| `clover-search-publish.timer` | `publishSchedule`, default daily | `build`, then `publish --key %d/signing-key` |
+| `clover-search-seed.service` | always (`Restart=always`, 60 s) | `seed --grace <seed.grace> --refresh <seed.refresh>` (defaults `1d`, `10m`) |
 | `clover-search-sources.timer` | `sourcesSearch.schedule`, default weekly; only with `environmentFile` | `sources search --limit 10` |
 
 * **Secrets stay out of the store.** The signing key is passed with
@@ -687,7 +714,9 @@ The flake's NixOS module (`nixosModules.default`, `nix/module.nix`,
   (tantivy before the processed database) means a build can see a doc in
   tantivy without its doc row yet; it is counted as `not_in_store` and left
   out until the next build. `build` and `publish` run one after the other in
-  one unit, so `publish` never reads a half-written build dir.
+  one unit, so `publish` never reads a half-written build dir. `seed` only
+  reads `build.sqlite` (WAL), so it runs next to them; it picks up a new
+  snapshot at its next refresh.
 * **`sources search` needs the crawler stopped.** It opens a tantivy
   `IndexWriter`, and the crawler holds the index's single writer lock for its
   whole run. The sources unit has `Conflicts=` with the crawler (systemd
@@ -699,33 +728,51 @@ The flake's NixOS module (`nixosModules.default`, `nix/module.nix`,
   `publish` that can't reach the node fails the unit, and the next run
   catches up (`Persistent=true`).
 
-## 6. Query path (in `clover-ui`, shared with `clover-search query`)
+## 6. Query path (in `clover-ui`, shared with `clover-search query --built`)
 
-1. GET `manifest` (cached by the UI).
+1. GET the signed `manifest` (once per session: every query of the session
+   reads that one snapshot).
 2. Take the `type:` filters out of the query (see "Types" below), each
-   replaced by a space. Tokenize the rest with the same tokenizer as the builder. If the query
-   doesn't end in a space or punctuation, its last word (normalized, not
-   stemmed) is also a prefix: GET the prefix shard of its first ≤ 4 chars,
-   keep the completions that start with the whole word, and add every one
-   that isn't a typed term already, with weight 0.5 (format v5: all of them,
-   so no doc matching the unfinished word is left out). The typed terms, that
-   last word included, keep weight 1.
-3. Terms map to term shard ids; GET the distinct shards in parallel. Then GET,
-   in parallel, the chunk shards their entries list (only terms in more than
-   8192 docs have any).
-4. Every doc in the postings of a term is a candidate (no top-k: user
-   decision 2026-11-30, "no caps on anything"), with
-   `Σ w · idf · (k1+1) · proxy` (§4) kept as a fallback score, `idf` from each
-   term's `df` and the manifest's `N`, `w` the term's weight.
-5. GET the factor shards covering all candidates, compute exact BM25 from
-   each candidate's `dl` and the manifest's `avgdl`, apply PageRank and
-   freshness, and sort them all: the order is exact across every page.
-   With `type:` filters, a candidate whose factors fail them is dropped here.
-   (Factor shards are small: the whole corpus of 43 k docs fits one shard of
-   158 KB, so ranking every candidate costs at most that one GET today.)
-6. Cut the ranked list into pages of 20; GET the doc shards for the hits of
-   the page asked for and render title, snippet, link and source badge.
-   Prefix matches are shown like any other result.
+   replaced by a space. Tokenize the rest with the same tokenizer as the
+   builder. If the query doesn't end in a space or punctuation and its last
+   word (normalized, not stemmed) has at least 3 chars, GET the range chunks
+   it falls into (the range whose first term is the last one ≤ the word, and
+   every following range whose first term starts with it) and add every term
+   starting with the word that isn't a typed term already, with weight 0.5,
+   so no doc matching the unfinished word is left out. The typed terms keep
+   weight 1.
+3. **Wave 1:** GET, in parallel, the head chunks of the terms' buckets and
+   the passage dictionary (once per session). Every doc in a tier-A posting is
+   a candidate, with its inputs inline, so its exact score from the postings
+   read so far is computed at once: `Σ w · idf · bm25_tf(tf, dl, avgdl) ·
+   (1 + α·pagerank) · freshness` (§4); with `type:` filters, a candidate whose
+   kind and app fail them is dropped.
+4. **Exactness.** Sort the candidates (score, then doc id). The order of page
+   `p` (positions up to `20·p`) is exact when every candidate up to there is
+   fully scored (every term either has all its pieces read, or the doc's
+   posting for it was found), and the last of them scores more than any other
+   candidate could (its score plus, per term it wasn't seen in, the most an
+   unread piece of that term could add for its length) and more than an
+   unseen doc could (per term, the largest bound of its unread pieces,
+   summed). A piece's bound is the smaller of its `tf`/length/PageRank bound
+   and its largest impact scaled to the query's `avgdl` (§5). If the page is
+   not exact, GET (in parallel) every unread tier chunk whose bound reaches
+   the page's last score (if there are fewer candidates than the page needs:
+   every unread one), or else the next unread piece of every term, and repeat.
+   Once every piece is read, the ranking is the complete one.
+5. **Wave 2:** GET the passage blocks holding the page's hits (the block of
+   each hit's best passage: the passage most of its matched terms point at,
+   weighted by idf). They give each row its link, title, badges and the
+   passage, highlighted on the client (every word whose index term is a query
+   term, expansions included).
+
+The UI renders in stages (one index): after wave 1 the rows with the inline
+titles and teasers; after wave 2 with links and passages; if the page's order
+was not exact from tier A, with an **"Order approximate"** notice until the
+tier waves of step 4 are done and the page is re-rendered in the exact order.
+It then prefetches the next page (its tiers and blocks) after a second.
+`clover-search query --built` always ranks the page exactly and prints the
+waves it took.
 
 **Paging** (user decision 2026-11-30). The UI shows "N results" (with
 "· page p of P" when there are several pages), and under the results a
@@ -734,9 +781,12 @@ last, the current one and two either side of it, `…` for a gap of more than
 one page; the current page is `aria-current="page"`), Next. The page is in
 the URL hash as `&p=<n>` (1-based, left out for page 1), between `q=` and
 `idx=`; a new search starts on page 1, and a page past the end shows the
-last one. Turning a page reruns steps 2–5 from the session cache and GETs
-only the doc shards of the new page. `clover-search query --built --page n`
-prints that page and the total.
+last one. Until every piece of the query's terms is read the total is an
+upper bound (the sum of the terms' `df`, at most `n_docs`) and the count
+reads "up to N results"; reading every piece makes it exact. Turning a page
+re-ranks from the session cache, reads the tiers that page needs, and GETs
+its passage blocks. `clover-search query --built --page n` prints that page
+and the total.
 
 **Types.** `type:x` keeps the docs whose kind or app (§5 "Types") is `x`;
 several `type:` are OR-ed and `-type:x` excludes, winning over any
@@ -746,12 +796,11 @@ key in any case, the value lowercased; a bare `type:` (still being typed) is
 dropped. Each token becomes a space, so the trailing-space rule of step 2
 still sees whether the last word was finished.
 
-* *With words* the filter is exact, applied at step 5 to every candidate's
-  factors, so every matching doc of the type is found. A candidate without
-  factors can't be checked: it is dropped and the result marked stale.
-* *Without words*, the included types' type terms are the candidates (step
-  3 fetches their shards and chunks; the union, every doc of those types);
-  step 5 scores them `(1 + α·pagerank) · freshness` with the same filter, so
+* *With words* the filter is exact, applied to every candidate's inline
+  kind and app (step 3), so every matching doc of the type is found.
+* *Without words*, the included types' type terms are the query's terms
+  (their heads in wave 1, their tiers as needed; the union, every doc of those
+  types), scored `(1 + α·pagerank) · freshness` with the same filter, so
   excludes still apply, and the pages list every doc of the type. Only
   `-type:` filters and no words: no results.
 * A filter value the manifest doesn't know (not a kind, not in `apps`)
@@ -773,55 +822,65 @@ text is `docs/search.md`. Example queries are links that run the query. The
 list of app types comes from the built-in index's manifest once it is
 loaded, else the six built-in apps.
 
-A finished one-to-three-term query costs 1 (manifest) + ≤3 term shards +
-the chunks of its terms (one per 8192 docs past the first 8192) +
-the factor shards of the candidates (≤ n_factor_shards, 1 today) +
-≤ min(20, n_doc_shards) doc shards: on today's index (43 k docs) 11 GETs,
-2.8 MB, for `freenet `, as in v4. An unfinished last word adds its prefix
-shard and the term shards of *all* its completions: `freen` reads 26 of the
-32 term shards (8 MB), `fr` all 32 (9.8 MB), where v4 read the shards of at
-most 5 completions. Fetched shards are cached for the session, so the next
-page costs only its doc shards.
+**Cost** (today's index, 43 k docs, `query --built` on a copy of the live
+data, 2026-11-30; GETs after the manifest): `freenet ` page 1 takes wave 1
+(1 head + the dictionary), one tier wave (1 chunk) and wave 2 (6 passage
+blocks): 9 chunks, 750 KB; `privacy ` page 1 needs no tier wave (14 chunks,
+1.0 MB); `river chat ` 11 chunks, 0.9 MB; `search engine ` (23 k matches) 22
+chunks, 1.6 MB. An unfinished last word adds its range chunk and the heads
+of all its completions' buckets: `freen` reads 53 of the 128 heads (64
+chunks, 9 MB). Chunks are cached for the session (by hash, so across
+manifests too); the next page costs its tiers (if any) and passage blocks.
+Passage blocks are the largest part of wave 2: the 20 hits of a page sit in
+6–17 different blocks, since neighbouring doc ids are not related.
+
+**Progress bar** (user request 2026-11-30). While a search fetches, the UI
+shows a `<progress>` bar with a label of the current step ("Loading the
+index…", "Fetching 3 of 7 term chunks…", "Loading snippets 2/4…", prefixed by
+the index name with several indexes). Each engine announces every round trip
+with its number of GETs and reports each GET as it completes; the bar is
+`done / planned` summed over the indexes, and indeterminate while an index is
+still fetching its manifest (nothing after it can be planned). Later waves are
+planned only when they start, so the bar can step back when one is added.
+Answers from the session cache announce nothing: a fully cached search shows
+no bar, and neither does the idle prefetch of the next page. The indeterminate
+stripe does not move under `prefers-reduced-motion`.
 
 **Autocomplete.** As the user types, the UI waits 200 ms after the last
-keystroke, then fetches the manifest and the prefix shard of the unfinished
-last word (through the same session cache, so the search that follows
-reuses them) and lists its completions under the search box: the ARIA
+keystroke, then fetches the manifest and the range chunks of the unfinished
+last word (from 2 chars; through the same session cache, so the search that
+follows reuses them) and lists its ten most frequent completions under the
+search box: the ARIA
 combobox pattern, ↑/↓ to move, Enter to choose, Escape to close. Choosing
 replaces the last word with the completion and a space, and searches. The
 query keeps a trailing space when submitted, so a finished word is not also
-matched as a prefix. A prefix shard that can't be fetched shows
+matched as a prefix. A range chunk that can't be fetched shows
 "Suggestions unavailable" with the error under the box.
 
-**Failures and staleness.**
+**Failures.**
 
-* In the UI, a shard that can't be fetched or whose signature or encoding
-  doesn't check out fails that index's search with an error naming the
-  shard. With one index that is the whole search; with several, see below.
-* A shard whose generation differs from the manifest's entry for it is used,
-  and the results show "index updating".
+* A chunk that can't be fetched, that doesn't hash to its address, or that
+  doesn't decode, and a manifest whose signature or encoding doesn't check
+  out, fail that index's search with an error naming it (`head chunk
+  1a2b…`). With one index that is the whole search; with several, see below.
+  There is no "index updating" any more: a query reads one snapshot.
 * A manifest of another format version fails the search with "The index has
   format vX, this UI reads vY; a matching UI has to be published".
-* The library functions (`expand`, `candidates`, `rerank`) also mark
-  results stale when a requested prefix, term, chunk or factor shard is missing
-  from the map they get.
-  That case is for callers that read a partial set of shards:
-  `clover-search query --built` on a directory missing some prefix, term, chunk or
-  factor files. The manifest and doc shards are still required there. A candidate
-  without factors keeps its approximate score.
+* `clover-search query --built` fails the same way on a missing chunk file or
+  one whose content doesn't hash to its name.
 
 **Several indexes (trust list).** Anyone can run the crawler and publish an
-index under their own key with the same shard contract. Shard addresses
-depend only on `code_hash ‖ publisher_vk ‖ shard_name`, so the UI searches
-another publisher's index by knowing nothing but its verifying key.
+index under their own key with the same contracts. The manifest's address
+depends only on `code_hash ‖ publisher_vk ‖ "manifest"` and it lists every
+chunk by hash, so the UI searches another publisher's index by knowing
+nothing but its verifying key.
 
 * *Trust list.* The publisher compiled in (`CLOVER_PUBLISHER_VK`, label
   "clover-search") is always first and can't be removed. The user adds more
   in the settings panel (gear icon): a base58 key that must decode to a valid
   32-byte ed25519 point, and an optional label (≤ 40 chars). A key already on
   the list is refused. The panel shows each index's generation, document
-  count and build time from its manifest, whether it is updating, and its
-  last error.
+  count and build time from its manifest, and its last error.
 * *Persistence.* The app runs in the node's sandboxed iframe (opaque origin:
   `localStorage` throws, as River notes; the shell offers no storage bridge),
   so the list lives in the URL hash next to the query:
@@ -833,15 +892,14 @@ another publisher's index by knowing nothing but its verifying key.
 * *Querying.* Each index runs the whole pipeline above with its own engine
   and session cache, all in parallel over one node connection. That
   includes step 2: each index expands the unfinished last word with its own
-  prefix shards, so a completion that exists only in one index still finds
+  term ranges, so a completion that exists only in one index still finds
   that index's docs.
-* *Autocomplete* suggests from the built-in index only (its prefix shards);
+* *Autocomplete* suggests from the built-in index only (its term ranges);
   the added indexes are not asked while typing.
 * *Isolation.* Indexes are independent, so an index that fails (fetch,
   signature, format or tokenizer version) shows a notice naming it, and the
   other indexes' results still show. Only when every index fails is it
-  "Search failed", listing each error. A stale index gets its own "updating"
-  notice.
+  "Search failed", listing each error.
 * *Merge.* BM25 scores of different indexes aren't comparable (different
   `N`, `avgdl`, weights), so each index's scores are divided by that index's
   top score (its best hit scores 1). Hits are deduplicated by link, compared
@@ -853,11 +911,12 @@ another publisher's index by knowing nothing but its verifying key.
   the indexes that found it.
 * *Paging several indexes.* The merged list of every candidate of every
   index is paged; the total is the merged count. Deduplicating by link needs
-  every hit's link, so with two or more answering indexes the doc shards of
-  all their hits are fetched (once per session, cached), not only the
-  page's: for a query matching most of an index that is most of its doc
-  shards (2.4 MB for today's 43 k docs). With one index (or one answering)
-  nothing is merged and only the page's doc shards are fetched.
+  every hit's link, so with two or more indexes each reads every tier of the
+  query's terms and the passage blocks of all its hits (once per session,
+  cached), not only the page's: for a query matching most of an index that
+  is most of its passage store (11.6 MB for today's 43 k docs). With one
+  index nothing is merged: it ranks as far as the page needs, renders in
+  stages and fetches only the page's blocks.
 
 **Name.** The product is called **clover-search**: that is the UI wordmark, the page title and the CLI binary. Internal crates keep the `clover-*` names.
 
@@ -961,14 +1020,18 @@ contracts, but the node doesn't implement it yet.)
 
 * Freebird deep links: does the UI route to a single peep? If not, results
   link to the author's profile.
-* Real GET latency per shard size on the live network decides the shard
-  counts and K. Measure this in step 4.
-* The re-publish interval needed to keep unread shards resident.
+* Real GET latency per chunk size on the live network decides the chunk
+  sizes and the tier depths (`TIER_A`, `TIER_B_END`).
+* Whether the seeder's subscriptions keep every chunk hosted, and how long a
+  superseded snapshot must stay subscribed (`seed --grace`, 1 day).
 
 ## 11. Decisions log
 
 All groups below were approved by the user on 2026-11-30 ("approve all as
-built"). Veto any item and it will be changed.
+built"). Veto any item and it will be changed. Format v6 (§12) replaced the
+shard layout: items below about term, chunk, factor, doc and prefix shards,
+per-shard generations, "index updating" and re-publishing are history; the
+ranking, tokenizer, types, paging and multi-index rules still hold.
 
 Smaller choices made during implementation and accepted in bulk
 (2026-11-30). Veto any of them and it gets changed.
@@ -1226,8 +1289,8 @@ Smaller choices made during implementation and accepted in bulk
   `clover-search` is created as a system user with data in
   `/var/lib/clover-search`; set `user` and `dataDir` to reuse an existing
   data dir.
-* Publish daily; re-publish unchanged shards older than 3 days, so each
-  unchanged shard is PUT again every 3–4 days.
+* Publish daily. ~~Re-publish unchanged shards older than 3 days~~: v6 keeps
+  published chunks hosted with the `clover-search-seed` service (§12).
 * `sources search` weekly, 10 contracts per run (the CLI default), and only
   when `environmentFile` is set.
 * `sources search` stops the crawler for its run and starts it afterwards
@@ -1356,74 +1419,156 @@ Decisions needing approval (each the smallest reversible option; veto any):
 * `query --built` prints 20 per page (was the top 10) and a first line
   "N results, page p of P"; `--page` needs `--built`.
 
-## 12. Index v6 (planned, user decision 2026-11-30)
+## 12. Index v6 (as implemented, user decision 2026-11-30)
 
 This adapts the architecture proposed in `freenet-search-architecture.md`
 (sharded index, two network waves) to the decisions above. It follows the v5
-work (pagination, no caps on findability).
+work (pagination, no caps on findability). §4–§6 describe the result; this
+section records what was adopted, how, and what it measured.
 
-**Adopted**
+**Adopted, as built**
 * **Content-addressed, immutable chunks plus a signed snapshot manifest.**
-  * A new chunk contract in freenet-shared: params `{content_hash, kind}`,
-    and `validate_state` checks that `blake3(state) == content_hash`. Merge
-    is a no-op.
-  * The signed manifest (fixed key from `publisher_vk ‖ index_name`, highest
-    version wins) lists the hash of every chunk. A query reads one
-    consistent snapshot, so generations no longer mix and the "index
-    updating" notice goes away.
-  * Unchanged chunks keep their keys and so their hosting.
-  * The per-shard ed25519 check becomes a hash check, and only the manifest
-    is signed.
-* **The indexer subscribes to keep every live chunk hosted.** This replaces
-  the 3-day re-publish. The 500-subscriptions-per-connection cap is handled
-  with several connections. Chunks of superseded snapshots are dropped after
-  a grace period.
-* **Two waves per query**, with query-time scoring kept:
-  * Wave 1, term chunks: postings carry the query-time inputs inline (`tf`,
-    doc length, coarse log-quantised PageRank, kind, app, ts), so the
-    separate factor-shard wave is gone.
-  * Exact BM25 × PageRank × freshness is computed on the client from those
-    inputs and the manifest's `N` and `avgdl`.
-  * The first page's titles come inline (tier A).
-  * Wave 2: passage blocks for the visible rows only.
-* **Impact tiers, without caps.** Tier A holds a term's top postings by a
-  doc-local proxy, with title and a short teaser, so the first page renders
-  after wave 1. Tiers B and C hold everything else, loaded as the user pages.
-  Every doc stays reachable, and the order is exact once the tiers involved
-  have been read. The UI shows when a page's order is still approximate.
-* **A passage store:** docs are split into passages of about 100–300 words,
-  and postings point at `(doc_id, passage_id)`. The snippet is the passage
-  that matched, highlighted on the client. Passages are packed into blocks
-  of about 64–256 KB, compressed with zstd dictionaries trained on the corpus
-  and shipped in the manifest. Dictionaries are retrained only at full
-  rebuilds.
-* **Term-range boundaries in the manifest**, not a full FST. Each term chunk
-  carries its own dictionary, and prefix completion uses the ordered ranges,
-  which replace the prefix shards. Posting data stays in hashed buckets for
-  privacy.
-* **Client:** the next page is prefetched while idle, and memory is bounded
-  (an LRU passage cache).
+  `chunk-contract` in freenet-shared (trunk `0a03cbe`; code hash
+  `Gbex8Wq2neZHeFv5nGdiDnvKSWvyQHimqphvEtrx2A6d`): params `blake3(state) ‖
+  kind`, `validate_state` checks the hash, merge is a no-op. The manifest stays
+  a `signed-shard-contract` instance (`publisher_vk ‖ "manifest"`, highest
+  version wins) and lists every chunk by role (§5). One snapshot per query;
+  generations and "index updating" are gone, a hash mismatch is a hard error.
+* **The indexer subscribes to keep every live chunk hosted:** `clover-search
+  seed`, a long-running service in the NixOS module, replaces the 3-day
+  re-publish; 450 subscriptions per connection; superseded chunks are dropped
+  after a grace period (1 day). Bookkeeping in `build.sqlite` (`chunks`,
+  `snapshots`; append-only migration 4).
+* **Two waves per query**, query-time scoring kept: wave 1 = the bucket heads
+  (tier A with every doc's `tf`, `dl`, PageRank (log-quantized, 64 levels),
+  kind, app and `ts` inline, plus titles and teasers) and the dictionary;
+  exact BM25 × PageRank × freshness on the client; wave 2 = the passage
+  blocks of the page's rows. Factor and doc shards are gone.
+* **Impact tiers, without caps.** Tier A = a term's best 32 postings by
+  impact (in the head), tier B = the next 480, tier C = the rest, both packed
+  per bucket into tier chunks of 32 768 postings. Every piece carries a bound,
+  so the client reads tiers only until the page's order is provably exact
+  (§6 step 4); the UI shows "Order approximate" until then. Every doc stays
+  reachable: `type:website` lists all 42 014 website docs over 2 101 pages,
+  `type:freefold-freenet` all 247 over 13 pages, each doc on exactly one page.
+* **A passage store:** passages of 100–300 words; postings point at
+  `(doc, passage)`; the snippet is the best passage, highlighted on the
+  client. Blocks of ~256 KB CBOR are compressed with a zstd dictionary trained
+  on the corpus (C `zstd`'s trainer; the UI decodes with `ruzstd`, whose
+  dictionary support works in wasm: same code, tested natively).
+* **Term-range boundaries in the manifest**, not an FST; each head carries
+  its own term dictionary (its entries); completion reads the ordered ranges,
+  which replace the prefix shards; posting data stays in hashed buckets.
+* **Client:** the next page is prefetched a second after a page is shown;
+  passage blocks are kept in an LRU of 32 MB (decoded size); other chunks for
+  the session, by hash. A progress bar follows the GETs of a search (§6).
 
 **Not adopted, or changed**
 * Precomputed impacts in postings: dropped, because they conflict with
-  query-time BM25 (they would make every rebuild rewrite every term shard).
-* Clustering docs to assign neighbouring IDs: not adopted, because it
-  conflicts with stable doc ids. It may be revisited for full rebuilds only.
-* Chunk size: the 50 MiB state cap is not a target. Freebird saw writes fail
-  well above ~1 MB, so chunks stay at 64–256 KB, and at most around 512 KB.
+  query-time BM25 (only each piece's largest impact is stored, as a bound).
+* Clustering docs to assign neighbouring IDs: not adopted (stable doc ids). It
+  shows in wave 2: a page's 20 hits sit in 6–17 passage blocks.
+* Chunk size: 64–256 KB targets, 512 KB hard maximum (§5).
+* `hot_result` chunks for popular queries and per-segment delta/base
+  merging: not built (incremental builds rewrite only changed chunks anyway).
+
+**Measured** (a copy of the live data, `reprocess --force` then `build`,
+2026-11-30; 43 227 docs, 135 263 terms, 77 087 passages, 128 buckets):
+
+| Kind | Count | Total | p95 | Max |
+|---|---|---|---|---|
+| head | 128 | 19.9 MB | 170 KB | 178 KB |
+| tier | 151 | 6.1 MB | 72 KB | 82 KB |
+| passages | 173 | 11.6 MB | 116 KB | 364 KB |
+| range | 15 | 2.0 MB | 154 KB | 154 KB |
+| dictionary | 1 | 115 KB | | |
+| manifest | 1 | 17 KB | | |
+
+A full build takes 20 s (16 cores), an incremental one 9 s; rebuilding
+unchanged data writes no new chunk. Heads are the largest part (titles and
+teasers repeat in every bucket that has one of the doc's words among its
+best 32). Waves per sample query (page 1): `freenet ` heads + 1 tier wave +
+passages (9 chunks, 750 KB); `privacy ` heads + passages (14, 1.0 MB);
+`river chat ` 11 chunks, 0.9 MB; `search engine ` 2 tier waves, 22 chunks,
+1.6 MB; `freen` ranges + 53 heads + 2 tier waves + passages (64, 9 MB);
+`type:peep freenet ` 8 chunks, 0.7 MB.
+
+Snippets (`[x]` marks highlighting):
+* `river chat ` → "River: Real-Time Group Chat on Freenet": "We’ve reached an
+  important milestone: real-time group [chat] between users on different
+  machines, communicating through the Freenet network with sub-second …"
+* `search engine ` → "Difference engine": "↖ Wikipedia: Mathematics — [search]
+  Difference [engine] A difference [engine] is an automatic mechanical
+  calculator designed to tabulate polynomial functions. …"
+* `type:peep freenet ` → a peep by RedFox: "Don't know what to do on [Freenet]"
 
 **v5 follow-ups (user decisions 2026-11-30)**
 * An unfinished last word is expanded into its completions only from **3
   chars** on (`EXPAND_MIN_CHARS`). A shorter one is matched exactly.
-  Expanding `fr` read most of the index (32 term shards, ~10 MB).
   Autocomplete still suggests from 2 chars, and nothing becomes unfindable:
   the full word or a longer prefix finds it.
 * Bare-literal candidates that don't exist are retried **monthly** (was
-  weekly). This keeps the steady load from the ~50k candidates the uncapped
-  link scanner enqueues (35k from one site, 13.6k from another) down. All of
-  them are still kept and crawled at the lowest priority.
-* Other v5 choices were approved as built: 768 KB hard shard max,
-  8192-posting chunks `tc/…`, postings in doc-id order with exact ranking
-  from all candidates' factor shards, multi-index fetching all hits' doc
-  shards for the merge, link-scan-only files over 20 MB skipped, pager shape,
-  CLI 20 per page.
+  weekly). All of them are still kept and crawled at the lowest priority.
+* Other v5 choices were approved as built: 768 KB hard shard max (now 512 KB
+  per chunk), postings in doc-id order (now within each chunk), exact ranking
+  of every candidate (now by bounds, tier by tier), multi-index fetching all
+  hits' metadata for the merge, link-scan-only files over 20 MB skipped, pager
+  shape, CLI 20 per page.
+
+**Decisions needing approval** (v6; each the smallest reversible option, veto
+any):
+* **Tier depths and chunk packing:** tier A 32 postings, tier B to 512, tiers
+  B and C of a bucket's terms packed together into tier chunks of 32 768
+  postings (one piece per term and chunk). Tiers are cut by count, so a new
+  high-impact doc shifts a large term's later tier chunks (more new chunks per
+  build than a doc-id order would).
+* **Impact** = BM25 saturation at reference length 128 × `(1 + α·pagerank)` ×
+  freshness at build time (type terms without the saturation); each piece
+  stores its max impact as a bound, used only when the manifest has the
+  default weights and the query runs after the build.
+* **Exactness rule:** a page is exact only when its last score is strictly
+  above every bound; ties with unread postings force reading more (equal-score
+  lists like `type:` read their tiers).
+* **Totals before every tier is read** are an upper bound (sum of the terms'
+  `df`, capped at `n_docs`), shown as "up to N results"; the pager uses it.
+* **Inline display = title (cut to 120 chars) + teaser (first 160 chars of the
+  text), not the link:** a row from wave 1 shows "Fetching the link…" until
+  its passage block arrives (the link would add ~40 B of base58 per tier-A
+  posting).
+* **Passage blocks carry each doc's metadata** (link, title, badges) next to
+  its passages (no separate doc blocks); with several indexes every hit's
+  block is fetched to merge by link (with all tiers read: `Mode::Complete`).
+* **One dictionary** (passages only; heads, tiers and ranges use plain zstd),
+  112 KiB, trained on up to 32 MB of docs (evenly spread, each cut to 128 KiB;
+  a tiny corpus is repeated so the trainer has enough).
+* **Full rebuild = `build --full` or no dictionary in `build.sqlite`**: it
+  retrains the dictionary and re-cuts every passage block. Otherwise the
+  dictionary and the block boundaries are kept; a kept block is split only
+  when it passes 512 KB of CBOR, new blocks fill to 256 KB.
+* **Passages:** whitespace collapsed; cut at the first sentence end after 100
+  words, at 300 at the latest; a doc's best passage per term is where the term
+  occurs most (the first such), per hit the one most matched terms point at
+  (idf-weighted). The whole passage is shown as the snippet.
+* **PageRank log-quantized** to 64 levels over six decades (0 below 1e-6),
+  about ±11%.
+* **Seeder:** 450 subscriptions per connection, refresh every 10 minutes,
+  grace 1 day; a connection holding an unwanted chunk is closed (no
+  unsubscribe in freenet-stdlib 0.12) and its chunks re-subscribed; the
+  manifests are subscribed too.
+* **`publish --republish-older-than` stays** as a fallback (re-PUT chunks and
+  the manifest last PUT before the given age); the NixOS module drops it and
+  the `republishOlderThan` option (a removed-option error says why).
+* **Staged UI render (one index):** heads → rows with inline titles; passages
+  → rows with links and snippets; tiers → exact order. The next page is
+  prefetched one second after a page is shown. Several indexes render once, at
+  the end.
+* **Progress bar:** `done / planned` GETs over all indexes, as announced wave
+  by wave (it may step back when a wave is added), indeterminate only while a
+  manifest is being fetched; no bar for cached answers or the prefetch.
+* **Expansion cost:** an unfinished word reads the heads of all its
+  completions' buckets (`freen`: 53 of 128, 9 MB), as in v5.
+* **Chunk sizes:** p95 head ≤ 256 KB (bucket count from an estimate, then
+  doubled until it holds), every chunk ≤ 512 KB or the build fails; ranges cut
+  at 256 KB of CBOR.
+* **Dependency:** `chunk-contract` and `signed-shard-contract` from
+  freenet-shared trunk `0a03cbe` (`Cargo.lock`).

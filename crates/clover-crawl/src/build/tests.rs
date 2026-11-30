@@ -765,7 +765,10 @@ fn real_build_lists_everything() {
                         .map(|(t, hit)| if *hit { format!("[{t}]") } else { t.clone() })
                         .collect();
                     let s: String = s.chars().take(300).collect();
-                    println!("    {:.3} {} — {}\n      {s}", h.score, h.doc.title, h.doc.link);
+                    println!(
+                        "    {:.3} {} — {}\n      {s}",
+                        h.score, h.doc.title, h.doc.link
+                    );
                 }
             }
         }
