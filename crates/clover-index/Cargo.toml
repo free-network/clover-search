@@ -14,3 +14,10 @@ thiserror.workspace = true
 unicode-normalization.workspace = true
 unicode-segmentation.workspace = true
 xxhash-rust.workspace = true
+# Native zstd encoder for the builder; the UI (wasm) only decodes, with ruzstd.
+zstd = { version = "0.14", optional = true }
+
+[features]
+default = []
+# Enables `encode` (C zstd). Only the native builder needs it.
+build = ["dep:zstd"]

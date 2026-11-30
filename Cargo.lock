@@ -385,6 +385,7 @@ dependencies = [
  "unicode-normalization",
  "unicode-segmentation",
  "xxhash-rust",
+ "zstd",
 ]
 
 [[package]]

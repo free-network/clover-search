@@ -1,11 +1,11 @@
-//! Published shard payloads (DESIGN §5): CBOR, compressed with zstd.
+//! Published shard payloads (DESIGN §5): CBOR, compressed with zstd (C `zstd`
+//! to encode, behind feature `build`; pure-Rust `ruzstd` to decode).
 
 use std::collections::BTreeMap;
 use std::io::Read;
 
 use ruzstd::decoding::StreamingDecoder;
 use ruzstd::decoding::errors::FrameDecoderError;
-use ruzstd::encoding::{CompressionLevel, compress_to_vec};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use xxhash_rust::xxh3::xxh3_64;
@@ -26,6 +26,10 @@ pub fn doc_shard_name(j: u32) -> String {
     format!("d/{j}")
 }
 
+pub fn factor_shard_name(k: u32) -> String {
+    format!("f/{k}")
+}
+
 /// Term shard holding `term`. `n` is `Manifest::n_term_shards` (non-zero).
 pub fn term_shard_of(term: &str, n: u32) -> u32 {
     (xxh3_64(term.as_bytes()) % u64::from(n)) as u32
@@ -36,18 +40,24 @@ pub fn doc_shard_of(doc_id: u32, n: u32) -> u32 {
     doc_id % n
 }
 
+/// Factor shard holding `doc_id`. `n` is `Manifest::n_factor_shards` (non-zero).
+pub fn factor_shard_of(doc_id: u32, n: u32) -> u32 {
+    doc_id % n
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Manifest {
     pub generation: u64,
     pub tokenizer_version: u32,
     pub n_term_shards: u32,
     pub n_doc_shards: u32,
+    pub n_factor_shards: u32,
     /// Corpus stats (N, avgdl) the BM25 scores were computed with.
     pub n_docs: u64,
     pub avgdl: f32,
     /// Top of the posting-score quantization range; see [`quantize_score`].
     pub score_max: f32,
-    /// Weights the posting scores were built with; see [`crate::posting_score`].
+    /// Query-time ranking weights; see [`crate::rerank`].
     pub weights: Weights,
     /// Unix milliseconds.
     pub built_at: u64,
@@ -159,6 +169,37 @@ pub struct DocMeta {
     /// Unix milliseconds.
     pub ts: Option<u64>,
     pub author: Option<String>,
+    /// Source repository URL, shown as a badge.
+    pub source: Option<String>,
+    /// FreeNames names pointing at this doc's contract.
+    pub aliases: Vec<String>,
+}
+
+/// Per-doc ranking factors applied at query time (DESIGN §4).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FactorShard {
+    pub generation: u64,
+    pub docs: BTreeMap<u32, Factors>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Factors {
+    /// PageRank normalized to `[0, 1]` (divided by the corpus maximum), see
+    /// [`quantize_pagerank`].
+    pub pagerank: u8,
+    pub kind: DocKind,
+    /// Unix milliseconds.
+    pub ts: Option<u64>,
+}
+
+/// Map a normalized PageRank in `[0, 1]` linearly to a byte (out-of-range clamps).
+pub fn quantize_pagerank(p: f32) -> u8 {
+    (p.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+/// Inverse of [`quantize_pagerank`].
+pub fn dequantize_pagerank(q: u8) -> f32 {
+    f32::from(q) / 255.0
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,17 +237,22 @@ pub enum DecodeError {
     Cbor(#[from] ciborium::de::Error<std::io::Error>),
 }
 
-/// Serialize a shard payload ([`Manifest`], [`TermShard`] or [`DocShard`]).
-///
-/// Uses ruzstd's pure-Rust encoder (level "Fastest", ≈ zstd -1) so the crate has
-/// no C dependency; any zstd decoder reads the result.
+/// zstd level used by [`encode`]. Shards are small and written once per build,
+/// so a slow, high level is affordable.
+#[cfg(feature = "build")]
+pub const ZSTD_LEVEL: i32 = 19;
+
+/// Serialize a shard payload ([`Manifest`], [`TermShard`], [`FactorShard`] or
+/// [`DocShard`]) with the native C zstd at [`ZSTD_LEVEL`]. Builder only
+/// (feature `build`); [`decode`] reads it with pure-Rust ruzstd.
+#[cfg(feature = "build")]
 pub fn encode<T: Serialize>(payload: &T) -> Vec<u8> {
     let mut cbor = Vec::new();
     ciborium::into_writer(payload, &mut cbor).expect("CBOR into a Vec cannot fail for shard types");
-    compress_to_vec(cbor.as_slice(), CompressionLevel::Fastest)
+    zstd::bulk::compress(&cbor, ZSTD_LEVEL).expect("zstd compression of an in-memory buffer failed")
 }
 
-/// Inverse of [`encode`].
+/// Inverse of `encode` (pure Rust, builds for wasm).
 pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, DecodeError> {
     let mut cbor = Vec::new();
     StreamingDecoder::new(bytes)?
@@ -222,6 +268,7 @@ pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, DecodeError> {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "build")]
     #[test]
     fn manifest_roundtrip() {
         let m = Manifest {
@@ -229,6 +276,7 @@ mod tests {
             tokenizer_version: crate::TOKENIZER_VERSION,
             n_term_shards: 64,
             n_doc_shards: 16,
+            n_factor_shards: 4,
             n_docs: 12345,
             avgdl: 321.5,
             score_max: 42.0,
@@ -238,6 +286,7 @@ mod tests {
         assert_eq!(decode::<Manifest>(&encode(&m)).unwrap(), m);
     }
 
+    #[cfg(feature = "build")]
     #[test]
     fn term_shard_roundtrip() {
         let postings = Postings::new(vec![
@@ -268,6 +317,7 @@ mod tests {
         assert_eq!(p.as_slice()[0], (255, 255));
     }
 
+    #[cfg(feature = "build")]
     #[test]
     fn doc_shard_roundtrip() {
         let shard = DocShard {
@@ -283,6 +333,8 @@ mod tests {
                         kind: DocKind::Page,
                         ts: None,
                         author: None,
+                        source: Some("https://github.com/freenet/freenet-core".into()),
+                        aliases: vec!["freenet".into(), "home".into()],
                     },
                 ),
                 (
@@ -294,6 +346,8 @@ mod tests {
                         kind: DocKind::Peep,
                         ts: Some(1_790_000_000_000),
                         author: Some("alice".into()),
+                        source: None,
+                        aliases: vec![],
                     },
                 ),
             ]),
@@ -301,6 +355,44 @@ mod tests {
         assert_eq!(decode::<DocShard>(&encode(&shard)).unwrap(), shard);
     }
 
+    #[cfg(feature = "build")]
+    #[test]
+    fn factor_shard_roundtrip() {
+        let shard = FactorShard {
+            generation: 7,
+            docs: BTreeMap::from([
+                (
+                    0,
+                    Factors {
+                        pagerank: quantize_pagerank(1.0),
+                        kind: DocKind::Page,
+                        ts: None,
+                    },
+                ),
+                (
+                    4_000_000_000,
+                    Factors {
+                        pagerank: 0,
+                        kind: DocKind::Peep,
+                        ts: Some(1_790_000_000_000),
+                    },
+                ),
+            ]),
+        };
+        assert_eq!(decode::<FactorShard>(&encode(&shard)).unwrap(), shard);
+    }
+
+    #[test]
+    fn pagerank_quantization() {
+        assert_eq!(quantize_pagerank(0.0), 0);
+        assert_eq!(quantize_pagerank(1.0), 255);
+        assert_eq!(quantize_pagerank(-1.0), 0);
+        assert_eq!(quantize_pagerank(2.0), 255);
+        assert_eq!(dequantize_pagerank(255), 1.0);
+        assert!((dequantize_pagerank(quantize_pagerank(0.3)) - 0.3).abs() < 0.5 / 255.0);
+    }
+
+    #[cfg(feature = "build")]
     #[test]
     fn decode_rejects_garbage() {
         assert!(decode::<Manifest>(b"not zstd").is_err());
@@ -326,5 +418,7 @@ mod tests {
         assert_eq!(doc_shard_of(37, 16), 5);
         assert_eq!(term_shard_name(3), "t/3");
         assert_eq!(doc_shard_name(5), "d/5");
+        assert_eq!(factor_shard_of(37, 4), 1);
+        assert_eq!(factor_shard_name(1), "f/1");
     }
 }
