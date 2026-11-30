@@ -436,6 +436,7 @@ mod tests {
                 id: c.clone(),
                 candidate: true,
             }],
+            ..Default::default()
         };
         let applied = |state_hash| Applied {
             id: &a,
