@@ -22,17 +22,21 @@ footer (`#help` in the address).
 ## Unfinished words
 
 * While you type, the **last word** is also matched as the beginning of a
-  longer word: `freen` finds `freenet`, and every other word starting with
-  `freen`. Its completions count half as much as a word you typed in full.
-  This starts at **3 letters**: a shorter last word (`fr`) is matched as typed
-  (suggestions still show from 2 letters).
+  longer word: `freen` finds `freenet` and the other **8 most common** words
+  starting with `freen`. Its completions count half as much as a word you
+  typed in full. This starts at **3 letters**: a shorter last word (`fr`) is
+  matched as typed (suggestions still show from 2 letters).
+* When more words start with it, **Show all words starting with “freen”**
+  under the results searches every one of them (it reads more of the index,
+  so it takes longer). A rarer word is still found by typing it in full or a
+  longer start of it.
 * A **space at the end** finishes the word: `freen ` (with a space) looks for
   the word `freen` only. Choosing a suggestion adds that space for you.
 
 ## Suggestions
 
 * After a short pause the list under the box suggests the ten most common
-  completions of the last word (the search itself uses all of them). They are index terms, so they may look stemmed
+  completions of the last word (the search uses the eight most common). They are index terms, so they may look stemmed
   (`librari` for `library`).
 * **↓** / **↑** move through the list, **Enter** chooses (with nothing
   highlighted it searches what you typed), **Esc** closes it. Clicking a
@@ -135,9 +139,11 @@ The UI lists the exact app types of the index you search.
   **FreeNames** names.
 * Links open on your own Freenet node, including Freenet share links
   (`https://freenet.org/open#<id>`).
-* The **snippet** is the passage of the doc (a paragraph of 100–300 words)
-  that matches your words best, with your words highlighted. Until it
-  arrives, a result shows its title and the start of its text.
+* The **snippet** is about 300 characters around the best match in the
+  passage of the doc (a paragraph of 100–300 words) that matches your words
+  best, with your words highlighted. **Show the whole passage** under it shows
+  all of the passage. Until the passage arrives, a result shows its title,
+  link and the start of its text.
 * **Order approximate:** the first rows show as soon as the first postings of
   your words arrive. While more are read the notice stays and the order of
   the page may still change; when it goes away, the order is exact.

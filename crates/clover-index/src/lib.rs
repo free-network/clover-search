@@ -24,12 +24,12 @@ pub use layout::{TIER_A, TIER_B_END, TIER_CHUNK_POSTINGS, impact, layout_bucket}
 #[cfg(feature = "build")]
 pub use mini::{DICT_BYTES, train_dictionary};
 pub use passage::{
-    PASSAGE_MAX_WORDS, PASSAGE_MIN_WORDS, TEASER_CHARS, cut_words, highlight, split_passages,
-    teaser,
+    PASSAGE_MAX_WORDS, PASSAGE_MIN_WORDS, SNIPPET_CHARS, TEASER_CHARS, cut_words, highlight,
+    snippet_window, split_passages, teaser,
 };
 pub use prefix::{
-    EXPAND_MIN_CHARS, MAX_COMPLETIONS, PREFIX_MIN_CHARS, PREFIX_WEIGHT, completions, cut_ranges,
-    expand, range_chunks, range_indexes,
+    EXPAND_MIN_CHARS, EXPAND_TOP, Expansion, MAX_COMPLETIONS, PREFIX_MIN_CHARS, PREFIX_WEIGHT,
+    completions, cut_ranges, expand, range_chunks, range_indexes,
 };
 pub use query::{PAGE_SIZE, Query, RankError, RankedHit, Ranking, page_count, page_range, rank};
 pub use tokenize::{TOKENIZER_VERSION, expansion_prefix, query_prefix, tokenize, tokenize_query};

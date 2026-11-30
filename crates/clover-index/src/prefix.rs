@@ -74,25 +74,46 @@ pub fn completions(
     Ok(found.into_iter().map(|(_, t)| t.to_owned()).collect())
 }
 
-/// `terms` (from [`crate::tokenize_query`]) with weight 1, then every completion of
-/// `prefix` (from [`crate::expansion_prefix`]) that is not a typed term already, with
-/// [`PREFIX_WEIGHT`].
+/// An unfinished last word expands to this many of its completions, the most
+/// frequent (user decision 2026-11-30); the rest only on request ("show all words
+/// starting with …"), so a short prefix doesn't read most of the index.
+pub const EXPAND_TOP: usize = 8;
+
+/// A query's terms with weights, from [`expand`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Expansion {
+    /// The typed terms (weight 1), then the completions used ([`PREFIX_WEIGHT`]).
+    pub terms: Vec<(String, f32)>,
+    /// Completions left out by the limit.
+    pub left_out: usize,
+}
+
+/// `terms` (from [`crate::tokenize_query`]) with weight 1, then the completions of
+/// `prefix` (from [`crate::expansion_prefix`]) that are not typed terms already, with
+/// [`PREFIX_WEIGHT`]: the `limit` most frequent ([`EXPAND_TOP`] by default in the
+/// readers), or every one with `None`.
 pub fn expand(
     manifest: &Manifest,
     terms: &[String],
     prefix: Option<&str>,
     ranges: &HashMap<ChunkHash, RangeChunk>,
-) -> Result<Vec<(String, f32)>, ChunkHash> {
+    limit: Option<usize>,
+) -> Result<Expansion, ChunkHash> {
     let mut out: Vec<(String, f32)> = terms.iter().map(|t| (t.clone(), 1.0)).collect();
+    let mut left_out = 0;
     if let Some(prefix) = prefix {
-        out.extend(
-            completions(manifest, prefix, ranges)?
-                .into_iter()
-                .filter(|t| !terms.contains(t))
-                .map(|t| (t, PREFIX_WEIGHT)),
-        );
+        let all: Vec<String> = completions(manifest, prefix, ranges)?
+            .into_iter()
+            .filter(|t| !terms.contains(t))
+            .collect();
+        let keep = limit.unwrap_or(usize::MAX).min(all.len());
+        left_out = all.len() - keep;
+        out.extend(all.into_iter().take(keep).map(|t| (t, PREFIX_WEIGHT)));
     }
-    Ok(out)
+    Ok(Expansion {
+        terms: out,
+        left_out,
+    })
 }
 
 /// Cut `terms` (ascending, with df) into ranges of about `target` bytes of CBOR each;
@@ -191,12 +212,26 @@ mod tests {
     fn expansion() {
         let (m, c) = index(TERMS, 30);
         let typed = crate::tokenize_query("search fr");
-        let e = expand(&m, &typed, Some("fr"), &c).unwrap();
+        let all = expand(&m, &typed, Some("fr"), &c, None).unwrap();
+        assert_eq!(all.left_out, 0);
+        let e = all.terms;
         assert_eq!(e[0], ("search".to_string(), 1.0));
         assert_eq!(e[1], ("fr".to_string(), 1.0));
         assert_eq!(e[2], ("from".to_string(), PREFIX_WEIGHT));
         assert_eq!(e.len(), 2 + 7);
-        let e = expand(&m, &crate::tokenize_query("free"), Some("free"), &c).unwrap();
+        // The most frequent completions only: from (100), free (80), freenet (50).
+        let top = expand(&m, &typed, Some("fr"), &c, Some(3)).unwrap();
+        assert_eq!(top.terms[..], e[..5]);
+        assert_eq!(top.left_out, 4);
+        let e = expand(
+            &m,
+            &crate::tokenize_query("free"),
+            Some("free"),
+            &c,
+            Some(EXPAND_TOP),
+        )
+        .unwrap()
+        .terms;
         assert_eq!(
             e,
             [
@@ -205,8 +240,16 @@ mod tests {
                 ("freedom".into(), PREFIX_WEIGHT)
             ]
         );
-        let e = expand(&m, &crate::tokenize_query("free "), None, &c).unwrap();
-        assert_eq!(e, [("free".to_string(), 1.0)]);
+        let e = expand(
+            &m,
+            &crate::tokenize_query("free "),
+            None,
+            &c,
+            Some(EXPAND_TOP),
+        )
+        .unwrap();
+        assert_eq!(e.terms, [("free".to_string(), 1.0)]);
+        assert_eq!(e.left_out, 0);
     }
 
     #[test]

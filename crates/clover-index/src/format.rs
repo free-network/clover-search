@@ -503,9 +503,11 @@ pub struct TermEntry {
     pub pieces: Vec<Piece>,
 }
 
-/// Title and teaser of a doc, inline in head chunks for the first page.
+/// Link, title and teaser of a doc, inline in head chunks so the first page renders
+/// (clickable) after wave 1.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Display {
+    pub link: String,
     pub title: String,
     pub teaser: String,
 }
@@ -633,7 +635,7 @@ mod doc_table {
     }
 }
 
-/// Display tables on the wire: doc ids, titles, teasers as columns.
+/// Display tables on the wire: doc ids, links, titles, teasers as columns.
 mod display_table {
     use std::collections::BTreeMap;
 
@@ -644,6 +646,7 @@ mod display_table {
     #[derive(Serialize, Deserialize)]
     struct Wire {
         docs: Vec<u32>,
+        links: Vec<String>,
         titles: Vec<String>,
         teasers: Vec<String>,
     }
@@ -651,6 +654,7 @@ mod display_table {
     pub fn serialize<S: Serializer>(t: &BTreeMap<u32, Display>, s: S) -> Result<S::Ok, S::Error> {
         Wire {
             docs: t.keys().copied().collect(),
+            links: t.values().map(|d| d.link.clone()).collect(),
             titles: t.values().map(|d| d.title.clone()).collect(),
             teasers: t.values().map(|d| d.teaser.clone()).collect(),
         }
@@ -661,15 +665,26 @@ mod display_table {
         d: D,
     ) -> Result<BTreeMap<u32, Display>, D::Error> {
         let w = Wire::deserialize(d)?;
-        if w.titles.len() != w.docs.len() || w.teasers.len() != w.docs.len() {
+        let n = w.docs.len();
+        if w.links.len() != n || w.titles.len() != n || w.teasers.len() != n {
             return Err(serde::de::Error::custom(
                 "display table columns differ in length",
             ));
         }
         Ok(w.docs
             .into_iter()
+            .zip(w.links)
             .zip(w.titles.into_iter().zip(w.teasers))
-            .map(|(d, (title, teaser))| (d, Display { title, teaser }))
+            .map(|((d, link), (title, teaser))| {
+                (
+                    d,
+                    Display {
+                        link,
+                        title,
+                        teaser,
+                    },
+                )
+            })
             .collect())
     }
 }
@@ -1107,6 +1122,7 @@ pub(crate) mod tests {
             display: BTreeMap::from([(
                 4,
                 Display {
+                    link: "freenet:x/".into(),
                     title: "T".into(),
                     teaser: "自由".into(),
                 },

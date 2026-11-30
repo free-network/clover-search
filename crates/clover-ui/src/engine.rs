@@ -19,11 +19,11 @@ use std::future::Future;
 use std::rc::Rc;
 
 use clover_index::{
-    ChunkHash, ChunkKind, DocMeta, FORMAT_VERSION, HeadChunk, MANIFEST_SHARD, MAX_COMPLETIONS,
-    Manifest, ManifestError, PAGE_SIZE, PassageBlock, Query, RangeChunk, RankedHit,
-    TOKENIZER_VERSION, TierChunk, completions, decode, decode_manifest, decode_with_dict, expand,
-    expansion_prefix, known_types, parse_query, query_prefix, range_chunks, rank, tokenize_query,
-    verify_chunk,
+    ChunkHash, ChunkKind, DocMeta, EXPAND_TOP, FORMAT_VERSION, HeadChunk, MANIFEST_SHARD,
+    MAX_COMPLETIONS, Manifest, ManifestError, PAGE_SIZE, PassageBlock, Query, RangeChunk,
+    RankedHit, TOKENIZER_VERSION, TierChunk, completions, decode, decode_manifest,
+    decode_with_dict, expand, expansion_prefix, known_types, parse_query, query_prefix,
+    range_chunks, rank, tokenize_query, verify_chunk,
 };
 use ed25519_dalek::VerifyingKey;
 use freenet_stdlib::prelude::ContractInstanceId;
@@ -127,6 +127,15 @@ impl Hit {
             (None, None) => "",
         }
     }
+
+    /// The link: the block's, else the inline one (tier A carries it).
+    pub fn link(&self) -> Option<&str> {
+        match (&self.meta, &self.ranked.display) {
+            (Some(m), _) => Some(&m.link),
+            (None, Some(d)) => Some(&d.link),
+            (None, None) => None,
+        }
+    }
 }
 
 /// Every doc of a query found so far, ranked, before any passage block is fetched.
@@ -144,6 +153,10 @@ pub struct Ranked {
     pub unknown_types: Vec<String>,
     /// The words to highlight in passages.
     pub words: Vec<String>,
+    /// The unfinished last word, when it was expanded, and how many of its
+    /// completions were left out (only the most frequent are searched).
+    pub prefix: Option<String>,
+    pub more_completions: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -157,6 +170,8 @@ pub struct Outcome {
     pub manifest: Manifest,
     pub unknown_types: Vec<String>,
     pub words: Vec<String>,
+    pub prefix: Option<String>,
+    pub more_completions: usize,
 }
 
 /// Decoded passage blocks, least recently used dropped first past the byte budget.
@@ -267,7 +282,9 @@ impl<F: Fetch> Engine<F> {
         mode: Mode,
         mut progress: impl FnMut(Stage),
     ) -> Result<Outcome, SearchError> {
-        let r = self.rank(query, now_ms, page, mode, &mut progress).await?;
+        let r = self
+            .rank(query, now_ms, page, mode, false, &mut progress)
+            .await?;
         let (range, _) = clover_index::page_range(r.total, page);
         let shown = &r.hits[range.start.min(r.hits.len())..range.end.min(r.hits.len())];
         let hits = self.docs(&r.manifest, shown, true, &mut progress).await?;
@@ -279,16 +296,21 @@ impl<F: Fetch> Engine<F> {
             manifest: r.manifest,
             unknown_types: r.unknown_types,
             words: r.words,
+            prefix: r.prefix,
+            more_completions: r.more_completions,
         })
     }
 
-    /// Rank every doc matching `query` that `mode` reads, for page `page`.
+    /// Rank every doc matching `query` that `mode` reads, for page `page`. An
+    /// unfinished last word is expanded into its [`EXPAND_TOP`] most frequent
+    /// completions, or every one with `all_words`.
     pub async fn rank(
         &self,
         query: &str,
         now_ms: u64,
         page: usize,
         mode: Mode,
+        all_words: bool,
         progress: impl FnMut(Stage),
     ) -> Result<Ranked, SearchError> {
         // Shared by the GETs of a wave, each reporting its completion.
@@ -307,10 +329,12 @@ impl<F: Fetch> Engine<F> {
                 &tokenize_query(&parsed.text),
                 prefix.as_deref(),
                 &cache.ranges,
+                (!all_words).then_some(EXPAND_TOP),
             )
             .map_err(|h| missing(ChunkKind::Range, h))?
         };
-        let q = Query::new(terms, parsed.filter());
+        let more_completions = terms.left_out;
+        let q = Query::new(terms.terms, parsed.filter());
 
         // Wave 1: the heads, and the dictionary wave 2 needs.
         let heads: Vec<ChunkHash> = {
@@ -378,6 +402,8 @@ impl<F: Fetch> Engine<F> {
                     unknown_types: parsed.unknown_types(&manifest),
                     manifest,
                     words: q.highlight_terms(),
+                    prefix,
+                    more_completions,
                 });
             }
             report(Stage::Tiers(want.len()));

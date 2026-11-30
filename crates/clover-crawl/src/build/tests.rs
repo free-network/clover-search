@@ -739,6 +739,14 @@ fn real_build_lists_everything() {
         );
         assert_eq!(seen.len(), last.total);
     }
+    let all = query_built_with(&dir, "freen", 1, now, true).unwrap();
+    println!(
+        "\"freen\" with every completion: total {} · waves: manifest, {} · {} chunks, {} bytes",
+        all.total,
+        all.waves.join(", "),
+        all.chunks_read,
+        all.bytes_read
+    );
     for q in [
         "freenet ",
         "river chat ",
@@ -760,11 +768,10 @@ fn real_build_lists_everything() {
             if p == 1 {
                 for h in r.hits.iter().take(3) {
                     let s: String = h
-                        .highlighted
+                        .snippet
                         .iter()
                         .map(|(t, hit)| if *hit { format!("[{t}]") } else { t.clone() })
                         .collect();
-                    let s: String = s.chars().take(300).collect();
                     println!(
                         "    {:.3} {} — {}\n      {s}",
                         h.score, h.doc.title, h.doc.link
@@ -773,4 +780,35 @@ fn real_build_lists_everything() {
             }
         }
     }
+}
+
+/// An unfinished word expands to its 8 most frequent completions; every one on
+/// request. Nothing is unfindable: the full word finds its doc either way.
+#[test]
+fn unfinished_word_expands_to_top_completions() {
+    let c = crawl();
+    // zeta00..zeta11, zeta{i} in 12 - i docs: the most frequent are the first.
+    let mut docs = vec![];
+    for i in 0..12 {
+        for k in 0..(12 - i) {
+            docs.push(doc(
+                &format!("Z/{i}/{k}"),
+                "",
+                &format!("zeta{i:02} filler"),
+                None,
+            ));
+        }
+    }
+    add_contract(&c, "Z", "website", &docs);
+    let state = BuildState::open_in_memory().unwrap();
+    run_build(&c, &state, NOW).unwrap();
+    let top = query_built(&c.out(), "zet", 1, NOW).unwrap();
+    assert_eq!(top.more_completions, 4);
+    assert_eq!(top.prefix.as_deref(), Some("zet"));
+    // zeta00..zeta07: 12 + 11 + … + 5 docs.
+    assert_eq!(top.total, (5..=12).sum::<usize>());
+    let all = query_built_with(&c.out(), "zet", 1, NOW, true).unwrap();
+    assert_eq!(all.more_completions, 0);
+    assert_eq!(all.total, (1..=12).sum::<usize>());
+    assert_eq!(links(&c, "zeta11 "), ["freenet:Z/11/0"]);
 }

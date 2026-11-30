@@ -539,7 +539,7 @@ chunks it lists, so it always sees one consistent build.
 | Kind (byte) | Chunk | Content |
 |---|---|---|
 | manifest | `signed-shard-contract` `manifest` | `format_version` (6), `generation`, `tokenizer_version`, corpus stats (`n_docs`, `avgdl` in weighted tokens), ranking weights, `built_at`, the app table `apps`, and every chunk by role: `buckets` (per bucket: its head chunk and its tier chunks), `ranges` (first term and chunk of each term range), `passages` (first `(doc, passage)` and chunk of each passage block), `dictionary` |
-| head (1) | one per bucket, bucket = `xxh3(term) mod buckets.len()` | `term → {df, top, pieces}`: `top` is the term's **tier A**, its best 32 postings (`TIER_A`) by a doc-local impact (below), each `(doc_id delta, passage, tf)`; `pieces` the rest of its postings, one entry per tier chunk holding some of them: `{tier: index into the bucket's tier chunks, count, bound}`. Plus, for every doc in a tier-A posting, its query-time **inputs** (weighted length `dl`, PageRank log-quantized to 64 levels, kind, app, `ts`) and its **display** (title cut to 120 chars, teaser: the first 160 chars of its text) |
+| head (1) | one per bucket, bucket = `xxh3(term) mod buckets.len()` | `term → {df, top, pieces}`: `top` is the term's **tier A**, its best 32 postings (`TIER_A`) by a doc-local impact (below), each `(doc_id delta, passage, tf)`; `pieces` the rest of its postings, one entry per tier chunk holding some of them: `{tier: index into the bucket's tier chunks, count, bound}`. Plus, for every doc in a tier-A posting, its query-time **inputs** (weighted length `dl`, PageRank log-quantized to 64 levels, kind, app, `ts`) and its **display** (link, title cut to 120 chars, teaser: the first 160 chars of its text) |
 | tier (2) | a bucket's tier chunks | `term → postings` (one piece per term) and the inputs of every doc in them. A bucket's terms' **tier B** (postings 32–511, `TIER_B_END`) come first, then their **tier C** (the rest), cut every 32 768 postings (`TIER_CHUNK_POSTINGS`) |
 | range (4) | ordered term ranges | `[(term, df)]`, every text term in order, cut at about 256 KB of CBOR; the manifest lists each range's first term (the first range starts at "") |
 | passages (3) | passage blocks | per doc in `(doc, passage)` order: its metadata (`link, title, kind, ts, author, source, aliases`), the number of its first passage here, and its passages; about 256 KB of CBOR per block, compressed with the dictionary |
@@ -737,9 +737,14 @@ The flake's NixOS module (`nixosModules.default`, `nix/module.nix`,
    builder. If the query doesn't end in a space or punctuation and its last
    word (normalized, not stemmed) has at least 3 chars, GET the range chunks
    it falls into (the range whose first term is the last one ≤ the word, and
-   every following range whose first term starts with it) and add every term
-   starting with the word that isn't a typed term already, with weight 0.5,
-   so no doc matching the unfinished word is left out. The typed terms keep
+   every following range whose first term starts with it) and add the **8
+   most frequent** terms starting with the word (by `df`; `EXPAND_TOP`) that
+   aren't typed terms already, with weight 0.5 (user decision 2026-11-30: a
+   short prefix no longer reads most of the index). When more terms start
+   with it, the UI offers **"Show all words starting with “freen”"** under the
+   results, which runs the search with every completion
+   (`query --built --all-completions`). Nothing becomes unfindable: the full
+   word, a longer prefix or that action finds the rest. The typed terms keep
    weight 1.
 3. **Wave 1:** GET, in parallel, the head chunks of the terms' buckets and
    the passage dictionary (once per session). Every doc in a tier-A posting is
@@ -762,12 +767,18 @@ The flake's NixOS module (`nixosModules.default`, `nix/module.nix`,
    Once every piece is read, the ranking is the complete one.
 5. **Wave 2:** GET the passage blocks holding the page's hits (the block of
    each hit's best passage: the passage most of its matched terms point at,
-   weighted by idf). They give each row its link, title, badges and the
-   passage, highlighted on the client (every word whose index term is a query
-   term, expansions included).
+   weighted by idf). They give each row its title, badges and the passage,
+   highlighted on the client (every word whose index term is a query term,
+   expansions included). The **snippet** is a window of about 300 chars
+   (`SNIPPET_CHARS`) of the passage: of the windows starting a third of their
+   length before a highlighted word, the one holding the most highlighted
+   words, cut at word boundaries with `…` (user decision 2026-11-30). A
+   **"Show the whole passage"** button (`aria-expanded`, `aria-controls` the
+   snippet) shows all of it; `query --built` prints the window.
 
 The UI renders in stages (one index): after wave 1 the rows with the inline
-titles and teasers; after wave 2 with links and passages; if the page's order
+links, titles and teasers (clickable at once); after wave 2 with badges and
+passages; if the page's order
 was not exact from tier A, with an **"Order approximate"** notice until the
 tier waves of step 4 are done and the page is re-rendered in the exact order.
 It then prefetches the next page (its tiers and blocks) after a second.
@@ -828,8 +839,10 @@ data, 2026-11-30; GETs after the manifest): `freenet ` page 1 takes wave 1
 blocks): 9 chunks, 750 KB; `privacy ` page 1 needs no tier wave (14 chunks,
 1.0 MB); `river chat ` 11 chunks, 0.9 MB; `search engine ` (23 k matches) 22
 chunks, 1.6 MB. An unfinished last word adds its range chunk and the heads
-of all its completions' buckets: `freen` reads 53 of the 128 heads (64
-chunks, 9 MB). Chunks are cached for the session (by hash, so across
+of its 8 most frequent completions' buckets: `freen` reads 9 heads (22
+chunks, 2.5 MB; 792 of the 793 docs that every completion finds); with
+every completion ("Show all words …") 53 of the 128 heads (64 chunks,
+10.5 MB). Chunks are cached for the session (by hash, so across
 manifests too); the next page costs its tiers (if any) and passage blocks.
 Passage blocks are the largest part of wave 2: the 20 hits of a page sit in
 6–17 different blocks, since neighbouring doc ids are not related.
@@ -1072,7 +1085,7 @@ Smaller choices made during implementation and accepted in bulk
     stored completions filtered by the whole of it. ~~Only the top 10 are
     stored~~: format v5 stores every completion (see "No caps" below).
   * Expansion weight 0.5 multiplies the completion's idf; ~~at most 5
-    completions per query~~ every completion (format v5); a completion equal
+    completions per query~~ every completion (format v5); the 8 most frequent, or every one on request (format v6, §6); a completion equal
     to a typed term is skipped.
   * A query is a prefix query unless it ends in whitespace or punctuation;
     the UI therefore keeps a trailing space when submitting (it used to trim
@@ -1477,7 +1490,7 @@ section records what was adopted, how, and what it measured.
 
 | Kind | Count | Total | p95 | Max |
 |---|---|---|---|---|
-| head | 128 | 19.9 MB | 170 KB | 178 KB |
+| head | 128 | 23.5 MB | 201 KB | 211 KB |
 | tier | 151 | 6.1 MB | 72 KB | 82 KB |
 | passages | 173 | 11.6 MB | 116 KB | 364 KB |
 | range | 15 | 2.0 MB | 154 KB | 154 KB |
@@ -1485,21 +1498,26 @@ section records what was adopted, how, and what it measured.
 | manifest | 1 | 17 KB | | |
 
 A full build takes 20 s (16 cores), an incremental one 9 s; rebuilding
-unchanged data writes no new chunk. Heads are the largest part (titles and
-teasers repeat in every bucket that has one of the doc's words among its
-best 32). Waves per sample query (page 1): `freenet ` heads + 1 tier wave +
+unchanged data writes no new chunk. Heads are the largest part (links,
+titles and teasers repeat in every bucket that has one of the doc's words
+among its best 32); the inline links grew them from 19.9 MB (p95 170 KB, max
+178 KB) by 18%. Waves per sample query (page 1): `freenet ` heads + 1 tier wave +
 passages (9 chunks, 750 KB); `privacy ` heads + passages (14, 1.0 MB);
-`river chat ` 11 chunks, 0.9 MB; `search engine ` 2 tier waves, 22 chunks,
-1.6 MB; `freen` ranges + 53 heads + 2 tier waves + passages (64, 9 MB);
-`type:peep freenet ` 8 chunks, 0.7 MB.
+`river chat ` 11 chunks, 1.0 MB; `search engine ` 2 tier waves, 22 chunks,
+1.6 MB; `freen` ranges + 9 heads + 2 tier waves + passages (22, 2.5 MB; was
+53 heads, 64 chunks, 9 MB with every completion); `type:peep freenet ` 8
+chunks, 0.7 MB.
 
 Snippets (`[x]` marks highlighting):
 * `river chat ` → "River: Real-Time Group Chat on Freenet": "We’ve reached an
   important milestone: real-time group [chat] between users on different
   machines, communicating through the Freenet network with sub-second …"
-* `search engine ` → "Difference engine": "↖ Wikipedia: Mathematics — [search]
-  Difference [engine] A difference [engine] is an automatic mechanical
-  calculator designed to tabulate polynomial functions. …"
+* `search engine ` → "Engineering mathematics" (the window around the best
+  match): "…methods and techniques that are typically used in [engineering]
+  and industry. Along with fields like [engineering] physics and
+  [engineering] geology, both of which may belong in the wider category
+  [engineering] science, [engineering] mathematics is an interdisciplinary
+  subject motivated by [engineers]' needs…"
 * `type:peep freenet ` → a peep by RedFox: "Don't know what to do on [Freenet]"
 
 **v5 follow-ups (user decisions 2026-11-30)**
@@ -1515,8 +1533,19 @@ Snippets (`[x]` marks highlighting):
   hits' metadata for the merge, link-scan-only files over 20 MB skipped, pager
   shape, CLI 20 per page.
 
-**Decisions needing approval** (v6; each the smallest reversible option, veto
-any):
+**Changed by the user's review (2026-11-30)**; everything else below was
+approved as built:
+* **Inline links in tier A:** a head's display carries each doc's link next
+  to its title and teaser, so wave-1 rows are clickable at once (heads +18%,
+  19.9 → 23.5 MB).
+* **Snippet = a window of about 300 chars around the best match**, with an
+  accessible "Show the whole passage" toggle; `query --built` prints the
+  window.
+* **An unfinished word expands to its 8 most frequent completions**, with
+  "Show all words starting with …" for every one (`freen`: 9 heads, 2.5 MB,
+  instead of 53 heads, 10.5 MB).
+
+**Decisions approved as built** (2026-11-30):
 * **Tier depths and chunk packing:** tier A 32 postings, tier B to 512, tiers
   B and C of a bucket's terms packed together into tier chunks of 32 768
   postings (one piece per term and chunk). Tiers are cut by count, so a new
@@ -1531,10 +1560,6 @@ any):
   lists like `type:` read their tiers).
 * **Totals before every tier is read** are an upper bound (sum of the terms'
   `df`, capped at `n_docs`), shown as "up to N results"; the pager uses it.
-* **Inline display = title (cut to 120 chars) + teaser (first 160 chars of the
-  text), not the link:** a row from wave 1 shows "Fetching the link…" until
-  its passage block arrives (the link would add ~40 B of base58 per tier-A
-  posting).
 * **Passage blocks carry each doc's metadata** (link, title, badges) next to
   its passages (no separate doc blocks); with several indexes every hit's
   block is fetched to merge by link (with all tiers read: `Mode::Complete`).
@@ -1548,7 +1573,7 @@ any):
 * **Passages:** whitespace collapsed; cut at the first sentence end after 100
   words, at 300 at the latest; a doc's best passage per term is where the term
   occurs most (the first such), per hit the one most matched terms point at
-  (idf-weighted). The whole passage is shown as the snippet.
+  (idf-weighted).
 * **PageRank log-quantized** to 64 levels over six decades (0 below 1e-6),
   about ±11%.
 * **Seeder:** 450 subscriptions per connection, refresh every 10 minutes,
@@ -1565,8 +1590,6 @@ any):
 * **Progress bar:** `done / planned` GETs over all indexes, as announced wave
   by wave (it may step back when a wave is added), indeterminate only while a
   manifest is being fetched; no bar for cached answers or the prefetch.
-* **Expansion cost:** an unfinished word reads the heads of all its
-  completions' buckets (`freen`: 53 of 128, 9 MB), as in v5.
 * **Chunk sizes:** p95 head ≤ 256 KB (bucket count from an estimate, then
   doubled until it holds), every chunk ≤ 512 KB or the build fails; ranges cut
   at 256 KB of CBOR.

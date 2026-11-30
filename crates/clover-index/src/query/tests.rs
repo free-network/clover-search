@@ -43,7 +43,15 @@ impl<'a> Reader<'a> {
             .into_iter()
             .map(|h| (h, decode(self.state(&h)).unwrap()))
             .collect();
-        let terms = expand(m, &tokenize_query(&parsed.text), prefix.as_deref(), &ranges).unwrap();
+        let terms = expand(
+            m,
+            &tokenize_query(&parsed.text),
+            prefix.as_deref(),
+            &ranges,
+            None,
+        )
+        .unwrap()
+        .terms;
         Query::new(terms, parsed.filter())
     }
 

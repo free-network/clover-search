@@ -202,6 +202,7 @@ pub fn mini_build(docs: &[MiniDoc], n_buckets: u32, block_docs: usize, built_at:
     }
     let input = |d: u32| inputs[d as usize];
     let display = |d: u32| Display {
+        link: docs[d as usize].link.clone(),
         title: docs[d as usize].title.clone(),
         teaser: teaser(&docs[d as usize].text),
     };

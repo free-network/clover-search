@@ -131,7 +131,7 @@ fn two_waves_and_a_session_cache() {
     assert_eq!(mem.gets.borrow().len(), before);
 
     // Before wave 2 the rows carry the inline titles and teasers.
-    let r = block_on(e.rank("freenet ", NOW, 1, Mode::TierA, |_| {})).unwrap();
+    let r = block_on(e.rank("freenet ", NOW, 1, Mode::TierA, false, |_| {})).unwrap();
     let rows = block_on(e.docs(&r.manifest, &r.hits, false, |_| {})).unwrap();
     assert_eq!(rows[0].title(), "freenet node");
     assert_eq!(
@@ -322,5 +322,43 @@ fn passage_cache_is_bounded() {
         mem.gets.borrow().len(),
         before + 1,
         "evicted: fetched again"
+    );
+}
+
+/// An unfinished word reads only the heads of its 8 most frequent completions;
+/// every completion on request.
+#[test]
+fn expands_to_the_top_completions_unless_asked_for_all() {
+    let texts: Vec<String> = (0..10)
+        .flat_map(|i| (0..(10 - i)).map(move |k| format!("zeta{i} doc{k}")))
+        .collect();
+    let docs: Vec<(&str, f32)> = texts.iter().map(|t| (t.as_str(), 0.0)).collect();
+    let mem = publish(&docs);
+    let e = engine(&mem);
+    let top = block_on(e.rank("zet", NOW, 1, Mode::Complete, false, |_| {})).unwrap();
+    assert_eq!(
+        (top.prefix.as_deref(), top.more_completions),
+        (Some("zet"), 2)
+    );
+    assert_eq!(top.total, (3..=10).sum::<usize>(), "zeta0..zeta7");
+    let all = block_on(e.rank("zet", NOW, 1, Mode::Complete, true, |_| {})).unwrap();
+    assert_eq!(all.more_completions, 0);
+    assert_eq!(all.total, (1..=10).sum::<usize>());
+    // The full word finds a left-out completion's docs.
+    let one = block_on(e.rank("zeta9 ", NOW, 1, Mode::Complete, false, |_| {})).unwrap();
+    assert_eq!(one.total, 1);
+}
+
+/// Wave-1 rows carry their link inline (clickable before wave 2).
+#[test]
+fn wave_one_rows_have_links() {
+    let mem = publish(&[("freenet search", 0.0)]);
+    let e = engine(&mem);
+    let r = block_on(e.rank("freenet ", NOW, 1, Mode::TierA, false, |_| {})).unwrap();
+    let rows = block_on(e.docs(&r.manifest, &r.hits, false, |_| {})).unwrap();
+    assert!(rows[0].meta.is_none());
+    assert_eq!(
+        rows[0].link(),
+        Some("freenet:E4m5WbaC4cdbpDjL82WfYUnrM9iMnfaaN8Tsn7UHPMjZ/")
     );
 }

@@ -144,6 +144,10 @@ enum Command {
         /// With `--built`: the page to print (1-based).
         #[arg(long, default_value_t = 1, requires = "built")]
         page: usize,
+        /// With `--built`: expand an unfinished last word into every word starting
+        /// with it, not only the 8 most frequent.
+        #[arg(long, requires = "built")]
+        all_completions: bool,
     },
     /// Bring the processed dir up to date from the crawl dir, offline (no node needed):
     /// re-classify and re-extract the contracts processed by an older classifier or
@@ -571,8 +575,15 @@ async fn main() -> Result<()> {
             terms,
             built: Some(dir),
             page,
+            all_completions,
         } => {
-            let r = clover_crawl::build::query_built(dir, &terms.join(" "), *page, unix_ms())?;
+            let r = clover_crawl::build::query_built_with(
+                dir,
+                &terms.join(" "),
+                *page,
+                unix_ms(),
+                *all_completions,
+            )?;
             if !r.unknown_types.is_empty() {
                 println!(
                     "unknown type{} {}; valid types: {}",
@@ -596,10 +607,16 @@ async fn main() -> Result<()> {
                 r.chunks_read,
                 r.bytes_read
             );
+            if let (Some(prefix), n @ 1..) = (&r.prefix, r.more_completions) {
+                println!(
+                    "{n} more word{} start with {prefix:?}: --all-completions searches them too",
+                    if n == 1 { "" } else { "s" }
+                );
+            }
             for h in r.hits {
-                // Query words in the passage are marked [like this].
+                // The snippet around the best match; query words are marked [like this].
                 let passage: String = h
-                    .highlighted
+                    .snippet
                     .iter()
                     .map(|(s, hit)| if *hit { format!("[{s}]") } else { s.clone() })
                     .collect();

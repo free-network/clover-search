@@ -154,6 +154,7 @@ mod tests {
             ts: None,
         };
         let display = |doc: u32| Display {
+            link: format!("freenet:x/{doc}"),
             title: format!("t{doc}"),
             teaser: String::new(),
         };

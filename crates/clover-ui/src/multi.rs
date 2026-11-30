@@ -69,6 +69,10 @@ pub struct Search {
     pub approximate: bool,
     /// The words to highlight in passages.
     pub words: Vec<String>,
+    /// The unfinished last word and the most completions of it any index left out
+    /// (for "Show all words starting with …").
+    pub prefix: Option<String>,
+    pub more_completions: usize,
     /// The page shown (the requested one, clamped to the last), 1-based.
     pub page: usize,
     /// Number of pages (at least 1).
@@ -117,6 +121,7 @@ impl Search {
 /// fetches the page's passage blocks when `blocks` is set; with several every
 /// index ranks completely and every hit's block is fetched. `progress(i, stage)`
 /// reports index `i`'s round trips.
+#[allow(clippy::too_many_arguments)]
 pub async fn search_all<F: Fetch>(
     indexes: &[(Publisher, &Engine<F>)],
     query: &str,
@@ -124,6 +129,7 @@ pub async fn search_all<F: Fetch>(
     page: usize,
     mode: Mode,
     blocks: bool,
+    all_words: bool,
     progress: impl FnMut(usize, Stage),
 ) -> Search {
     let (mode, blocks) = if indexes.len() > 1 {
@@ -136,7 +142,9 @@ pub async fn search_all<F: Fetch>(
     let ranked: Vec<Result<Ranked, SearchError>> = join_all(indexes.iter().enumerate().map(
         |(i, (_, engine))| async move {
             engine
-                .rank(query, now_ms, page, mode, |s| (progress.borrow_mut())(i, s))
+                .rank(query, now_ms, page, mode, all_words, |s| {
+                    (progress.borrow_mut())(i, s)
+                })
                 .await
         },
     ))
@@ -169,6 +177,8 @@ pub async fn search_all<F: Fetch>(
                     manifest: r.manifest.clone(),
                     unknown_types: r.unknown_types.clone(),
                     words: r.words.clone(),
+                    prefix: r.prefix.clone(),
+                    more_completions: r.more_completions,
                 })
             }),
     )
@@ -185,6 +195,12 @@ pub async fn search_all<F: Fetch>(
     let merged = merge(&per_index);
     let answered: Vec<&Outcome> = results.iter().flatten().collect();
     let approximate = answered.iter().any(|o| o.approximate);
+    let prefix = answered.iter().find_map(|o| o.prefix.clone());
+    let more_completions = answered
+        .iter()
+        .map(|o| o.more_completions)
+        .max()
+        .unwrap_or(0);
     let total_exact = answered.iter().all(|o| o.total_exact);
     let mut words: Vec<String> = vec![];
     for o in &answered {
@@ -211,6 +227,8 @@ pub async fn search_all<F: Fetch>(
         })
         .collect();
     Search {
+        prefix,
+        more_completions,
         hits,
         total,
         total_exact,
@@ -408,6 +426,7 @@ mod tests {
                 n,
                 Mode::Exact,
                 true,
+                false,
                 |_, _| {},
             ))
         };
@@ -443,6 +462,7 @@ mod tests {
             2,
             Mode::Exact,
             true,
+            false,
             |_, _| {},
         ));
         assert_eq!((s.total, s.page, s.pages, s.hits.len()), (30, 2, 2, 10));
@@ -454,6 +474,7 @@ mod tests {
             NOW,
             1,
             Mode::TierA,
+            false,
             false,
             |_, _| {},
         ));
@@ -548,6 +569,7 @@ mod tests {
             1,
             Mode::Exact,
             true,
+            false,
             |i, st| seen.push((i, st)),
         ));
         assert!(seen.contains(&(0, Stage::Manifest)) && seen.contains(&(1, Stage::Manifest)));
@@ -570,6 +592,7 @@ mod tests {
             1,
             Mode::Exact,
             true,
+            false,
             |_, _| {},
         ));
         let errors = s.all_failed().unwrap();
@@ -591,6 +614,7 @@ mod tests {
             1,
             Mode::Exact,
             true,
+            false,
             |_, _| {},
         ));
         let titles = |i: usize| -> Vec<String> {
@@ -606,6 +630,7 @@ mod tests {
             1,
             Mode::Exact,
             true,
+            false,
             |_, _| {},
         ));
         assert!(s.all_failed().is_none());
@@ -639,6 +664,7 @@ mod tests {
             1,
             Mode::Exact,
             true,
+            false,
             |_, _| {},
         ));
         let (unknown, known) = s.unknown_types();

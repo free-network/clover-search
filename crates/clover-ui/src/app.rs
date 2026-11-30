@@ -9,8 +9,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use clover_index::{
-    BUILTIN_APPS, DocKind, Manifest, highlight, known_types, page_range, parse_query, query_prefix,
-    remove_type, tokenize_query, type_prefix,
+    BUILTIN_APPS, DocKind, EXPAND_TOP, Manifest, SNIPPET_CHARS, highlight, known_types, page_range,
+    parse_query, query_prefix, remove_type, snippet_window, tokenize_query, type_prefix,
 };
 use dioxus::prelude::*;
 use ed25519_dalek::VerifyingKey;
@@ -109,6 +109,9 @@ pub fn App() -> Element {
     // with their passages, while the page's order is made exact. Keyed by query and
     // page, so a new search never shows the last one's rows.
     let mut partial = use_signal(|| None::<(String, usize, Search)>);
+    // The unfinished last word expands to all its completions, not only the most
+    // frequent ("Show all words starting with …"); a new search resets it.
+    let mut all_words = use_signal(|| false);
     // Bumped on every keystroke and search: a completion fetch started for an
     // older value is dropped.
     let mut typed = use_signal(|| 0u64);
@@ -153,6 +156,7 @@ pub fn App() -> Element {
         let engines = engines.clone();
         let q = query();
         let p = page();
+        let all = all_words();
         let publishers = trust.read().all();
         async move {
             partial.set(None);
@@ -170,22 +174,23 @@ pub fn App() -> Element {
             let search = if refs.len() == 1 {
                 // Wave 1 renders the page from the heads' titles and teasers; wave 2
                 // adds the passages; then, if the order isn't proven, more postings.
-                let first = multi::search_all(&refs, &q, now, p, Mode::TierA, false, report).await;
+                let first =
+                    multi::search_all(&refs, &q, now, p, Mode::TierA, false, all, report).await;
                 if first.all_failed().is_some() {
                     first
                 } else {
                     partial.set(Some((q.clone(), p, first)));
                     let shown =
-                        multi::search_all(&refs, &q, now, p, Mode::TierA, true, report).await;
+                        multi::search_all(&refs, &q, now, p, Mode::TierA, true, all, report).await;
                     if shown.approximate && shown.all_failed().is_none() {
                         partial.set(Some((q.clone(), p, shown)));
-                        multi::search_all(&refs, &q, now, p, Mode::Exact, true, report).await
+                        multi::search_all(&refs, &q, now, p, Mode::Exact, true, all, report).await
                     } else {
                         shown
                     }
                 }
             } else {
-                multi::search_all(&refs, &q, now, p, Mode::Complete, true, report).await
+                multi::search_all(&refs, &q, now, p, Mode::Complete, true, all, report).await
             };
             status.with_mut(|st| {
                 for (r, (_, engine)) in search.indexes.iter().zip(&indexes) {
@@ -211,7 +216,7 @@ pub fn App() -> Element {
                 let (q, next) = (q.clone(), search.page + 1);
                 spawn(async move {
                     sleep(PREFETCH_DELAY_MS).await;
-                    if let Ok(r) = engine.rank(&q, now, next, Mode::Exact, |_| {}).await {
+                    if let Ok(r) = engine.rank(&q, now, next, Mode::Exact, all, |_| {}).await {
                         let (range, _) = page_range(r.total, next);
                         let range = range.start.min(r.hits.len())..range.end.min(r.hits.len());
                         let _ = engine.docs(&r.manifest, &r.hits[range], true, |_| {}).await;
@@ -236,6 +241,7 @@ pub fn App() -> Element {
     // A trailing space is kept: it marks the last word as finished, so it is
     // not also matched as a prefix. A search starts on page 1.
     let mut run = move |q: String| {
+        all_words.set(false);
         let q = q.trim_start().to_owned();
         typed += 1;
         suggestions.write().close();
@@ -502,6 +508,7 @@ pub fn App() -> Element {
                                     names: names.clone(),
                                     idx: trust.read().hash_value(),
                                     on_page: go_page,
+                                    on_all_words: move |_| all_words.set(true),
                                 }
                             },
                             _ => rsx! { Progress { bar: progress(), names: names.clone() } },
@@ -520,6 +527,7 @@ pub fn App() -> Element {
                                     names: names.clone(),
                                     idx: trust.read().hash_value(),
                                     on_page: go_page,
+                                    on_all_words: move |_| all_words.set(true),
                                 }
                             },
                         },
@@ -678,6 +686,7 @@ fn Results(
     names: Vec<String>,
     idx: Option<String>,
     on_page: EventHandler<usize>,
+    on_all_words: EventHandler<MouseEvent>,
 ) -> Element {
     let now = js_sys::Date::now() as u64;
     let parsed = parse_query(&query);
@@ -748,6 +757,17 @@ fn Results(
                         words: words.clone(),
                         now,
                     }
+                }
+            }
+            if let (Some(prefix), 1..) = (&search.prefix, search.more_completions) {
+                p { class: "all-words",
+                    button {
+                        class: "link-button",
+                        r#type: "button",
+                        onclick: move |e| on_all_words.call(e),
+                        "Show all words starting with “{prefix}”"
+                    }
+                    " — only the {EXPAND_TOP} most frequent of them were searched; {search.more_completions} more are left out."
                 }
             }
             Pager { page: search.page, pages: search.pages, query, idx, on_page }
@@ -837,11 +857,26 @@ fn ResultItem(hit: MergedHit, found_by: Vec<String>, words: Vec<String>, now: u6
         (DocKind::Peep, Some(ts)) => Some(link::relative_time(ts, now)),
         _ => None,
     };
-    // The best passage once its block is read, else the teaser from wave 1.
-    let snippet: Vec<(String, bool)> = match (&h.passage, &h.ranked.display) {
-        (Some(p), _) => highlight(p, &words),
-        (None, Some(d)) if h.meta.is_none() => vec![(d.teaser.clone(), false)],
-        _ => vec![],
+    // Once its block is read, about 300 chars of the best passage around its best
+    // match (the whole passage on "expand"); before, the teaser from wave 1.
+    let mut expanded = use_signal(|| false);
+    let (snippet, cut): (Vec<(String, bool)>, bool) = match (&h.passage, &h.ranked.display) {
+        (Some(p), _) => {
+            let runs = highlight(p, &words);
+            if expanded() {
+                (runs, true)
+            } else {
+                snippet_window(&runs, SNIPPET_CHARS)
+            }
+        }
+        (None, Some(d)) if h.meta.is_none() => (vec![(d.teaser.clone(), false)], false),
+        _ => (vec![], false),
+    };
+    let snippet_id = {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        hit.key.hash(&mut hasher);
+        format!("snippet-{:x}", hasher.finish())
     };
     let source = h
         .meta
@@ -857,8 +892,8 @@ fn ResultItem(hit: MergedHit, found_by: Vec<String>, words: Vec<String>, now: u6
         li { class: "result",
             Clover { class: "bullet", stem: false }
             div { class: "result-body",
-                match &h.meta {
-                    Some(m) => match link::resolve(&m.link) {
+                match h.link() {
+                    Some(l) => match link::resolve(l) {
                         Ok(t) => rsx! {
                             h2 {
                                 a {
@@ -868,7 +903,7 @@ fn ResultItem(hit: MergedHit, found_by: Vec<String>, words: Vec<String>, now: u6
                                     "{title}"
                                 }
                             }
-                            div { class: "url", "{m.link}" }
+                            div { class: "url", "{l}" }
                         },
                         Err(e) => rsx! {
                             h2 { "{title}" }
@@ -877,17 +912,26 @@ fn ResultItem(hit: MergedHit, found_by: Vec<String>, words: Vec<String>, now: u6
                     },
                     None => rsx! {
                         h2 { "{title}" }
-                        div { class: "pending-link", "Fetching the link…" }
                     },
                 }
                 if !snippet.is_empty() {
-                    p { class: "snippet",
+                    p { class: "snippet", id: "{snippet_id}",
                         for (i, (text, hit)) in snippet.into_iter().enumerate() {
                             if hit {
                                 mark { key: "{i}", "{text}" }
                             } else {
                                 span { key: "{i}", "{text}" }
                             }
+                        }
+                    }
+                    if cut {
+                        button {
+                            class: "link-button expand",
+                            r#type: "button",
+                            aria_expanded: "{expanded}",
+                            aria_controls: "{snippet_id}",
+                            onclick: move |_| expanded.toggle(),
+                            if expanded() { "Show less" } else { "Show the whole passage" }
                         }
                     }
                 }
@@ -1242,13 +1286,14 @@ fn Help(
 
             h2 { "Unfinished words" }
             ul {
-                li { "The last word is also matched as the start of a longer word: " {ex("freen")} " finds “freenet” and every other word starting with “freen”, at half weight. This starts at 3 letters; a shorter last word is matched as typed (suggestions still show from 2)." }
+                li { "The last word is also matched as the start of a longer word: " {ex("freen")} " finds “freenet” and the other 8 most common words starting with “freen”, at half weight. This starts at 3 letters; a shorter last word is matched as typed (suggestions still show from 2)." }
+                li { "When more words start with it, “Show all words starting with …” under the results searches every one of them (slower: it reads more of the index). A rarer word is still found by typing it in full." }
                 li { "A space at the end finishes the word: “freen ” looks for “freen” only. Choosing a suggestion adds the space." }
             }
 
             h2 { "Suggestions" }
             ul {
-                li { "After a short pause, the ten most common completions of the last word show under the box (the search uses all of them). They are stems, e.g. “librari”." }
+                li { "After a short pause, the ten most common completions of the last word show under the box (the search uses the eight most common). They are stems, e.g. “librari”." }
                 li { kbd { "↓" } " / " kbd { "↑" } " move, " kbd { "Enter" } " chooses (with nothing highlighted it searches what you typed), " kbd { "Esc" } " closes." }
             }
 
@@ -1330,7 +1375,7 @@ fn Help(
             ul {
                 li { "Badges show the kind, the source repository when known, and FreeNames names pointing at the contract." }
                 li { "Links open on your own Freenet node, Freenet share links (" code { "freenet.org/open#…" } ") too." }
-                li { "The snippet is the passage of the doc that matches your words best, with the words highlighted. Until it arrives a result shows its title and the start of its text." }
+                li { "The snippet is about 300 characters around the best match in the passage of the doc that matches your words best, with the words highlighted; “Show the whole passage” shows all of it. Until the passage arrives a result shows its title, link and the start of its text." }
                 li { "“Order approximate”: the first rows show as soon as the first postings of your words arrive. While more are read the notice stays, and the order of the page may still change; then it is exact." }
                 li { "“Up to N results”: the count is the number of documents in your words' lists until all of them have been read (some documents have several of your words, and filters leave some out)." }
             }

@@ -11,10 +11,10 @@ use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, ensure};
 use clover_index::{
-    ChunkHash, DocMeta, HeadChunk, MANIFEST_SHARD, Manifest, PassageBlock, Query, RangeChunk,
-    TOKENIZER_VERSION, TierChunk, decode, decode_manifest, decode_with_dict, expand,
-    expansion_prefix, highlight, known_types, page_count, page_range, parse_query, range_chunks,
-    rank, tokenize_query, verify_chunk,
+    ChunkHash, DocMeta, EXPAND_TOP, HeadChunk, MANIFEST_SHARD, Manifest, PassageBlock, Query,
+    RangeChunk, SNIPPET_CHARS, TOKENIZER_VERSION, TierChunk, decode, decode_manifest,
+    decode_with_dict, expand, expansion_prefix, highlight, known_types, page_count, page_range,
+    parse_query, range_chunks, rank, tokenize_query, verify_chunk,
 };
 use serde::de::DeserializeOwned;
 
@@ -29,6 +29,8 @@ pub struct BuiltHit {
     pub passage: String,
     /// The passage cut into runs, `true` for a query word.
     pub highlighted: Vec<(String, bool)>,
+    /// The snippet: about [`SNIPPET_CHARS`] of the passage around its best match.
+    pub snippet: Vec<(String, bool)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -49,6 +51,11 @@ pub struct BuiltResults {
     /// `type:` values the index doesn't know; [`Self::known_types`] lists the valid ones.
     pub unknown_types: Vec<String>,
     pub known_types: Vec<String>,
+    /// Completions of the unfinished last word left out of the search (only the
+    /// [`EXPAND_TOP`] most frequent are used unless every one was asked for).
+    pub more_completions: usize,
+    /// That unfinished last word, when it was expanded.
+    pub prefix: Option<String>,
 }
 
 struct Dir<'a> {
@@ -78,6 +85,18 @@ impl Dir<'_> {
 /// Search the build in `dir` for `query` at time `now_ms`, returning page `page`
 /// (1-based, clamped to the last).
 pub fn query_built(dir: &Path, query: &str, page: usize, now_ms: u64) -> Result<BuiltResults> {
+    query_built_with(dir, query, page, now_ms, false)
+}
+
+/// [`query_built`], expanding an unfinished last word into every completion
+/// (`all_completions`) instead of the [`EXPAND_TOP`] most frequent.
+pub fn query_built_with(
+    dir: &Path,
+    query: &str,
+    page: usize,
+    now_ms: u64,
+    all_completions: bool,
+) -> Result<BuiltResults> {
     let mut d = Dir {
         dir,
         read: 0,
@@ -114,9 +133,11 @@ pub fn query_built(dir: &Path, query: &str, page: usize, now_ms: u64) -> Result<
         &tokenize_query(&parsed.text),
         prefix.as_deref(),
         &ranges,
+        (!all_completions).then_some(EXPAND_TOP),
     )
     .map_err(|h| anyhow!("range chunk {h} was not read"))?;
-    let q = Query::new(terms, parsed.filter());
+    let more_completions = terms.left_out;
+    let q = Query::new(terms.terms, parsed.filter());
 
     // Wave 1: the heads, and the dictionary the passage blocks need.
     let mut heads: HashMap<ChunkHash, HeadChunk> = HashMap::new();
@@ -183,6 +204,7 @@ pub fn query_built(dir: &Path, query: &str, page: usize, now_ms: u64) -> Result<
             doc_id: h.doc,
             score: h.score,
             doc: meta.clone(),
+            snippet: clover_index::snippet_window(&highlight(&passage, &words), SNIPPET_CHARS).0,
             highlighted: highlight(&passage, &words),
             passage,
         });
@@ -198,5 +220,7 @@ pub fn query_built(dir: &Path, query: &str, page: usize, now_ms: u64) -> Result<
         bytes_read: d.bytes,
         unknown_types: parsed.unknown_types(&manifest),
         known_types: known_types(&manifest),
+        more_completions,
+        prefix,
     })
 }

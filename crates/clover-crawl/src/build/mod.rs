@@ -47,7 +47,7 @@ use tantivy::postings::Postings as _;
 use tantivy::schema::{Field, FieldType, IndexRecordOption, Schema, Value};
 use tantivy::{DocAddress, DocSet, Index, Searcher, TERMINATED, TantivyDocument};
 
-pub use local_query::{BuiltHit, BuiltResults, query_built};
+pub use local_query::{BuiltHit, BuiltResults, query_built, query_built_with};
 pub use sizing::{MAX_CHUNK_BYTES, P95_LIMIT};
 pub use state::BuildState;
 
@@ -733,6 +733,7 @@ fn buckets(corpus: &Corpus, prev: u32, built_at: u64) -> Result<(u32, Vec<Bucket
     let display = |d: u32| {
         let doc = &corpus.docs[&d];
         Display {
+            link: doc.meta.link.clone(),
             title: cut_words(&doc.meta.title, TITLE_CHARS),
             teaser: doc.teaser.clone(),
         }
