@@ -6,12 +6,14 @@ license = "AGPL-3.0-or-later"
 
 [dependencies]
 anyhow.workspace = true
+# Atlas wire types (LGPL-3.0-only), pinned: the index re-keys on any change to them.
+atlas-common = { package = "fn-atlas-common", git = "https://github.com/freenet/atlas", rev = "df78fa3607fe9025d54fa5bd66d26c1f743878f6" }
 blake3 = "1.8.8"
 bs58 = "0.5"
 ciborium = "0.2.2"
 clover-index.workspace = true
-ed25519-dalek = { version = "2.1.1", default-features = false }
-freenet-migrate = { version = "0.8.0", default-features = false }
+ed25519-dalek = { version = "2.1.1", default-features = false, features = ["alloc"] }
+freenet-migrate = "0.8"
 freenet-stdlib = { version = "0.12.2", features = ["net"] }
 futures = "0.3.34"
 hex = "0.4"
