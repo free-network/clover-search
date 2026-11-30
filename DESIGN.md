@@ -387,16 +387,22 @@ pure-Rust `ruzstd`. Both use the same format.
 
 | Name | Content |
 |---|---|
-| `manifest` | Format version (`format_version`, now 2), index generation (the build), tokenizer version, `n_term_shards`, `n_factor_shards`, `n_doc_shards`, corpus stats (`N`, `avgdl` in weighted tokens), ranking weights, build time, and the expected generation of every shard (`shard_generations`: one `Vec<u64>` per kind, indexed by shard number) |
+| `manifest` | Format version (`format_version`, now 3), index generation (the build), tokenizer version, `n_term_shards`, `n_factor_shards`, `n_doc_shards`, `n_prefix_shards`, corpus stats (`N`, `avgdl` in weighted tokens), ranking weights, build time, and the expected generation of every shard (`shard_generations`: one `Vec<u64>` per kind, indexed by shard number) |
 | `t/<i>`, i = `xxh3(term) mod n_term_shards` | `term → {df, postings}`: `df` counts every indexed doc with the term; the postings hold up to K = 1000 of them, sorted by descending proxy (§4), then doc id, each `(doc_id u32 varint-delta, tf u16, proxy u16)` with `tf` the weighted term frequency (saturating) |
 | `f/<k>`, k = `doc_id mod n_factor_shards` | `doc_id → {pagerank u8 (normalized 0–1, quantized), kind, ts?, dl u32}`, a few bytes per doc |
 | `d/<j>`, j = `doc_id mod n_doc_shards` | `doc_id → {link, title, snippet ≤ 200 chars, kind, ts, author?, source?, aliases}` |
+| `p/<i>`, i = `xxh3(prefix) mod n_prefix_shards` | `prefix → [term]`: for every prefix of 2 to 4 chars of an index term, the 10 terms starting with it that have the highest `df` (ties: the smaller term first) |
 
 * **Format version.** Readers (the UI, `clover-search query --built`) read the
   manifest's `format_version` before anything else and refuse any version but
   their own with an error saying so; a manifest without the field is v1 (BM25
-  scores in the postings). A change to the meaning or layout of any shard
-  bumps it.
+  scores in the postings), v2 has no prefix shards. A change to the meaning or
+  layout of any shard bumps it.
+* **Prefixes** are defined on index terms, i.e. on the tokenizer's output
+  (NFKC, lowercase, UAX #29 words, English stems of ASCII words), counted in
+  chars (Unicode scalar values). A term of 2 to 4 chars is listed under
+  itself too; terms of one char (single CJK ideographs) get no prefixes.
+  Completions are therefore stems: `librari`, not `library`.
 * **Every shard payload** carries the generation in which its content last
   changed, not the current build's.
 * **Shard counts** are powers of two, chosen so that p95 shard size is
@@ -438,7 +444,9 @@ contain the term (their weighted tf and length), so a term shard changes only
 when a doc containing one of its terms is added, removed or changed. Doc and
 factor shards change only where their docs did, except that a change in the
 contract graph moves PageRank, which can touch many factor shards. The
-manifest changes on every build (`N`, `avgdl`, generations). Deleted copies
+manifest changes on every build (`N`, `avgdl`, generations). A prefix shard
+changes when the top 10 of one of its prefixes does: a new term, a term
+dropping out, or a change in `df` that reorders them. Deleted copies
 of replaced docs that tantivy has not merged away yet are skipped, so they
 don't count either.
 
@@ -479,18 +487,35 @@ segments over HTTP range requests, but that doesn't carry over to Freenet:
 ## 6. Query path (in `clover-ui`, shared with `clover-search query`)
 
 1. GET `manifest` (cached by the UI).
-2. Tokenize the query with the same tokenizer as the builder. Terms map to
-   term shard ids; GET the distinct shards in parallel.
-3. Merge postings with a top-k accumulator (WAND isn't worth it at K = 1000)
-   and keep the top 200 candidates by `Σ idf · proxy` (§4), `idf` from each
-   term's `df` and the manifest's `N`.
-4. GET the factor shards covering those candidates, compute exact BM25 from
+2. Tokenize the query with the same tokenizer as the builder. If the query
+   doesn't end in a space or punctuation, its last word (normalized, not
+   stemmed) is also a prefix: GET the prefix shard of its first ≤ 4 chars,
+   keep the completions that start with the whole word, and add the first 5
+   that aren't typed terms already, with weight 0.5. The typed terms, that
+   last word included, keep weight 1.
+3. Terms map to term shard ids; GET the distinct shards in parallel.
+4. Merge postings with a top-k accumulator (WAND isn't worth it at K = 1000)
+   and keep the top 200 candidates by `Σ w · idf · proxy` (§4), `idf` from
+   each term's `df` and the manifest's `N`, `w` the term's weight.
+5. GET the factor shards covering those candidates, compute exact BM25 from
    each candidate's `dl` and the manifest's `avgdl`, apply PageRank and
    freshness, and re-rank.
-5. GET the doc shards for the top 20 results and render title, snippet, link
-   and source badge.
+6. GET the doc shards for the top 20 results and render title, snippet, link
+   and source badge. Prefix matches are shown like any other result.
 
-A typical one-to-three-term query costs 1 + ≤3 + ≤n_factor_shards + ≤20 GETs.
+A typical one-to-three-term query costs 1 + ≤1 + ≤8 + ≤n_factor_shards + ≤20
+GETs (the prefix shard and up to 5 completions' term shards only for an
+unfinished last word).
+
+**Autocomplete.** As the user types, the UI waits 200 ms after the last
+keystroke, then fetches the manifest and the prefix shard of the unfinished
+last word (through the same session cache, so the search that follows
+reuses them) and lists its completions under the search box: the ARIA
+combobox pattern, ↑/↓ to move, Enter to choose, Escape to close. Choosing
+replaces the last word with the completion and a space, and searches. The
+query keeps a trailing space when submitted, so a finished word is not also
+matched as a prefix. A prefix shard that can't be fetched shows
+"Suggestions unavailable" with the error under the box.
 Factor shards are tiny, so there are few of them. Fetched shards are cached
 for the session.
 
@@ -502,11 +527,12 @@ for the session.
   and the results show "index updating".
 * A manifest of another format version fails the search with "The index has
   format vX, this UI reads vY; a matching UI has to be published".
-* The library functions (`candidates`, `rerank`) also mark results stale
-  when a requested term or factor shard is missing from the map they get.
+* The library functions (`expand`, `candidates`, `rerank`) also mark
+  results stale when a requested prefix, term or factor shard is missing
+  from the map they get.
   That case is for callers that read a partial set of shards:
-  `clover-search query --built` on a directory missing some term or factor
-  files. The manifest and doc shards are still required there. A candidate
+  `clover-search query --built` on a directory missing some prefix, term or
+  factor files. The manifest and doc shards are still required there. A candidate
   without factors keeps its approximate score.
 
 **Name.** The product is called **clover-search**: that is the UI wordmark, the page title and the CLI binary. Internal crates keep the `clover-*` names.
@@ -519,7 +545,7 @@ light and dark).
 Tokenizer: Unicode word segmentation (`unicode-segmentation`), lowercasing,
 NFKC, and the English Snowball stemmer applied to every pure-ASCII token, with
 no language detection. This keeps docs and queries in agreement. Prefix
-search and fuzzy matching come later.
+search works on these terms (§5, §6); fuzzy matching comes later.
 
 ## 7. Seeds
 
@@ -634,6 +660,25 @@ Smaller choices made during implementation and accepted in bulk
   names a generation newer than its own.
 * Snippets are truncated to 200 chars by the builder; the format doesn't
   enforce it.
+* Prefix search (user decision, 2026-11-30: prefix shards, autocomplete,
+  expansion of the last word, format v3). Details awaiting approval:
+  * Prefixes and completions are index terms (stems), so the list shows
+    `librari` and `run`, and an inflected partial word like `runni` finds
+    nothing (its stem `run` doesn't start with it); surface forms would need
+    a word → stem table at build time.
+  * A typed prefix longer than 4 chars is looked up by its first 4 and the
+    stored top 10 filtered by the whole of it, so a rarer completion outside
+    that top 10 is not found.
+  * Expansion weight 0.5 multiplies the completion's idf; at most 5
+    completions per query; a completion equal to a typed term is skipped.
+  * A query is a prefix query unless it ends in whitespace or punctuation;
+    the UI therefore keeps a trailing space when submitting (it used to trim
+    both ends), and choosing a completion appends one.
+  * Autocomplete errors (e.g. the prefix shard can't be fetched) show a
+    one-line "Suggestions unavailable" under the box instead of failing the
+    page; the search itself still fails loudly.
+  * The build state gains `builds.n_prefix_shards` (0 for older builds, so
+    the first v3 build sizes the prefix shards from 1).
 * `DocKind` lives in `clover-index`; `clover-crawl` re-exports it.
 
 **Website and link extraction**
