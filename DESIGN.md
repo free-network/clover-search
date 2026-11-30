@@ -76,7 +76,10 @@ Workspace crates (Rust; River and Freebird provide Rust types):
 **Store.** SQLite (`rusqlite`), with schema changes as migrations
 (`rusqlite_migration`). Next to it is a content-addressed blob store,
 `data/blobs/<first 2 hex>/<blake3 hex>.zst`, holding zstd-compressed raw
-bytes. Each contract points at its latest state blob and its code blob. A
+bytes. Each contract points at its latest state blob and its code blob. This applies to
+**every** fetched contract, whatever its kind, including unknown, noindex and
+encrypted ones (those are stored but never decoded). The bytes are stored
+before extraction, so a failed extraction still leaves them on disk. A
 wasm shared by many contracts is stored once. A state blob is deleted when it
 is replaced and no other contract references it.
 
