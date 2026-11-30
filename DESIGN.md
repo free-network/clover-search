@@ -457,17 +457,39 @@ pure-Rust `ruzstd`. Both use the same format.
 
 | Name | Content |
 |---|---|
-| `manifest` | Format version (`format_version`, now 3), index generation (the build), tokenizer version, `n_term_shards`, `n_factor_shards`, `n_doc_shards`, `n_prefix_shards`, corpus stats (`N`, `avgdl` in weighted tokens), ranking weights, build time, and the expected generation of every shard (`shard_generations`: one `Vec<u64>` per kind, indexed by shard number) |
-| `t/<i>`, i = `xxh3(term) mod n_term_shards` | `term → {df, postings}`: `df` counts every indexed doc with the term; the postings hold up to K = 1000 of them, sorted by descending proxy (§4), then doc id, each `(doc_id u32 varint-delta, tf u16, proxy u16)` with `tf` the weighted term frequency (saturating) |
-| `f/<k>`, k = `doc_id mod n_factor_shards` | `doc_id → {pagerank u8 (normalized 0–1, quantized), kind, ts?, dl u32}`, a few bytes per doc |
+| `manifest` | Format version (`format_version`, now 4), index generation (the build), tokenizer version, `n_term_shards`, `n_factor_shards`, `n_doc_shards`, `n_prefix_shards`, corpus stats (`N`, `avgdl` in weighted tokens), ranking weights, build time, the expected generation of every shard (`shard_generations`: one `Vec<u64>` per kind, indexed by shard number), and the app table `apps` (see "Types" below) |
+| `t/<i>`, i = `xxh3(term) mod n_term_shards` | `term → {df, postings}`: `df` counts every indexed doc with the term; the postings hold up to K = 1000 of them, sorted by descending proxy (§4), then doc id, each `(doc_id u32 varint-delta, tf u16, proxy u16)` with `tf` the weighted term frequency (saturating). Also the synthetic type terms (see "Types") |
+| `f/<k>`, k = `doc_id mod n_factor_shards` | `doc_id → {pagerank u8 (normalized 0–1, quantized), kind, ts?, dl u32, app u16?}`, a few bytes per doc; `app` indexes the manifest's `apps` |
 | `d/<j>`, j = `doc_id mod n_doc_shards` | `doc_id → {link, title, snippet ≤ 200 chars, kind, ts, author?, source?, aliases}` |
 | `p/<i>`, i = `xxh3(prefix) mod n_prefix_shards` | `prefix → [term]`: for every prefix of 2 to 4 chars of an index term, the 10 terms starting with it that have the highest `df` (ties: the smaller term first) |
 
 * **Format version.** Readers (the UI, `clover-search query --built`) read the
   manifest's `format_version` before anything else and refuse any version but
   their own with an error saying so; a manifest without the field is v1 (BM25
-  scores in the postings), v2 has no prefix shards. A change to the meaning or
-  layout of any shard bumps it.
+  scores in the postings), v2 has no prefix shards, v3 no app table, apps in
+  the factors or type terms. A change to the meaning or layout of any shard
+  bumps it.
+* **Types** (format v4, user decision 2026-11-30). Every doc has two types
+  for `type:` search (§6): its **kind** (`page`, `peep`, `profile`, `room`,
+  `app`) and its **source app**. The app comes from the `processed` kind of
+  the doc's contract: `website`; `freebird` (directory, feed, inbox); `river`
+  (room); `asocial`; `delta`; `freenames` (registry, zone); for an
+  `app-owned` contract the label of its app (found as the crawler finds it:
+  the site shipping its code hash, labelled by its shortest alias, else its
+  title, else its short id) as a slug: ASCII letters and digits lowercased,
+  every run of anything else one `-`, none at the ends (`My App` → `my-app`;
+  empty → `app-<first 8 id chars, lowercased>`). A kind the builder doesn't
+  know fails the build. The manifest's `apps` lists the six built-in apps
+  first, in that fixed order (so their indexes never move), then the other
+  apps that have docs, sorted; `Factors.app` is an index into it, `None` for
+  a doc of an app-owned contract whose app is gone (only its kind counts).
+  For each kind and app with docs, a **type term** `"\u{1}type:<type>"` in
+  the term shards lists the docs of that type: `df` all of them, postings
+  the best 1000 by `(1 + α·pagerank) · freshness` at build time (scaled by
+  `1/(1 + α)` into the proxy), `tf` 0. U+0001 is no word character, so the
+  tokenizer never produces it and no text term can collide. Type terms are
+  left out of the prefix shards. A kind and an app of the same name are one
+  type.
 * **Prefixes** are defined on index terms, i.e. on the tokenizer's output
   (NFKC, lowercase, UAX #29 words, English stems of ASCII words), counted in
   chars (Unicode scalar values). A term of 2 to 4 chars is listed under
@@ -518,7 +540,10 @@ factor shards change only where their docs did, except that a change in the
 contract graph moves PageRank, which can touch many factor shards. The
 manifest changes on every build (`N`, `avgdl`, generations). A prefix shard
 changes when the top 10 of one of its prefixes does: a new term, a term
-dropping out, or a change in `df` that reorders them. Deleted copies
+dropping out, or a change in `df` that reorders them. A type term changes
+with any doc of its type, and the order of the peep-bearing ones (`peep`,
+`freebird`, `asocial`) with the build time (freshness), so those few term
+shards change on most builds. Deleted copies
 of replaced docs that tantivy has not merged away yet are skipped, so they
 don't count either.
 
@@ -594,7 +619,8 @@ The flake's NixOS module (`nixosModules.default`, `nix/module.nix`,
 ## 6. Query path (in `clover-ui`, shared with `clover-search query`)
 
 1. GET `manifest` (cached by the UI).
-2. Tokenize the query with the same tokenizer as the builder. If the query
+2. Take the `type:` filters out of the query (see "Types" below), each
+   replaced by a space. Tokenize the rest with the same tokenizer as the builder. If the query
    doesn't end in a space or punctuation, its last word (normalized, not
    stemmed) is also a prefix: GET the prefix shard of its first ≤ 4 chars,
    keep the completions that start with the whole word, and add the first 5
@@ -607,8 +633,45 @@ The flake's NixOS module (`nixosModules.default`, `nix/module.nix`,
 5. GET the factor shards covering those candidates, compute exact BM25 from
    each candidate's `dl` and the manifest's `avgdl`, apply PageRank and
    freshness, and re-rank.
+   With `type:` filters, a candidate whose factors fail them is dropped here.
 6. GET the doc shards for the top 20 results and render title, snippet, link
    and source badge. Prefix matches are shown like any other result.
+
+**Types.** `type:x` keeps the docs whose kind or app (§5 "Types") is `x`;
+several `type:` are OR-ed and `-type:x` excludes, winning over any
+`type:`. Parsing (`clover_index::parse_query`, shared by the UI and
+`query --built`): whitespace-separated tokens `type:<v>` / `-type:<v>`, the
+key in any case, the value lowercased; a bare `type:` (still being typed) is
+dropped. Each token becomes a space, so the trailing-space rule of step 2
+still sees whether the last word was finished.
+
+* *With words* the filter is exact, applied at step 5 to each candidate's
+  factors. Only the 200 candidates are filtered, so a filter can find
+  nothing for a very common word even though matching docs exist further
+  down. A candidate without factors can't be checked: it is dropped and the
+  result marked stale.
+* *Without words*, the included types' type terms are the candidates (step
+  3 fetches their shards; the union, best 200 by stored quality); step 5
+  scores them `(1 + α·pagerank) · freshness` with the same filter, so
+  excludes still apply. Only `-type:` filters and no words: no results.
+* A filter value the manifest doesn't know (not a kind, not in `apps`)
+  matches nothing and is reported; the UI shows "Unknown type “x”. Valid
+  types: …" (kinds, then the apps). With several indexes each filters with
+  its own app table; an index without the type finds nothing for it, and the
+  notice shows only for a type no index that answered knows (the valid list
+  is their union).
+* The UI shows the active filters as chips under the box (× removes the
+  token and searches again), and after an unfinished `type:` / `-type:` the
+  autocomplete lists the known types starting with the typed value (the
+  built-in manifest's, plus those of other indexes' manifests from earlier
+  searches); choosing completes the filter and adds a space. Word
+  completions skip the filters.
+
+**Search tips page.** `#help` (with `&idx=…` kept) shows the search tips,
+linked as "Search tips" under the search box and in the footer; the same
+text is `docs/search.md`. Example queries are links that run the query. The
+list of app types comes from the built-in index's manifest once it is
+loaded, else the six built-in apps.
 
 A typical one-to-three-term query costs 1 + ≤1 + ≤8 + ≤n_factor_shards + ≤20
 GETs (the prefix shard and up to 5 completions' term shards only for an
@@ -840,6 +903,31 @@ Smaller choices made during implementation and accepted in bulk
   * The build state gains `builds.n_prefix_shards` (0 for older builds, so
     the first v3 build sizes the prefix shards from 1).
 * `DocKind` lives in `clover-index`; `clover-crawl` re-exports it.
+* `type:` search (user decisions 2026-11-30: kinds plus source apps,
+  OR-ed includes, `-type:` excludes, an unknown-type notice, type terms for
+  `type:` alone, format v4; §5 "Types", §6 "Types"). Details awaiting
+  approval:
+  * `Factors.app` is an `Option<u16>` index into `Manifest.apps` (not a
+    string): 1–3 bytes per doc before compression. `None` for app-owned docs
+    whose app is gone (the crawler does not reclassify those contracts); the
+    build report counts them (`docs_without_app`) instead of failing.
+  * `apps` always lists the six built-in apps, even without docs, so
+    `type:freenames` is a known type (it finds nothing: FreeNames has no
+    docs); other apps only when they have docs. A new app sorts into the
+    others and shifts the indexes after it, which changes those apps' factor
+    shards.
+  * Slug collisions are not resolved: an app named like a kind or a built-in
+    app, or two apps with the same slug, are one type.
+  * Type-term order uses `(1 + α·pagerank) · freshness` (not `pagerank ·
+    freshness`), so docs with PageRank 0 are still ordered by freshness;
+    weights are the default ones (the manifest's at build time).
+  * Type-only queries take the best 200 candidates (like words), all
+    included types together.
+  * `-type:` alone (no words, no `type:`) gives no results and says so.
+  * The `type:` key matches in any case (`TYPE:peep`); values are
+    lowercased.
+  * Chips read "type: x" / "not x"; type autocomplete also uses the other
+    indexes' manifests already fetched.
 
 **Website and link extraction**
 * Decompression uses `xz2` with caps of 200 MB per archive and 20 MB per

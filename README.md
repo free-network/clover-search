@@ -4,7 +4,8 @@ A full-text search engine for Freenet. A crawler reads contracts (websites,
 Freebird, River, FreeNames, Atlas, …) through a local Freenet node, a builder
 turns the crawl into a sharded index, and a publisher signs the shards and
 PUTs them into Freenet, where the search UI (`clover-ui`) queries them.
-See [DESIGN.md](DESIGN.md).
+See [DESIGN.md](DESIGN.md). How to search (words, prefixes, `type:` filters,
+several indexes, what is indexed): [docs/search.md](docs/search.md).
 
 ## Quick start
 
