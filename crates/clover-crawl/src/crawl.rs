@@ -932,7 +932,11 @@ impl<'a> Crawler<'a> {
             params: s.params.as_deref(),
             now,
         };
-        self.process(&input, |_, _| Ok(()))
+        // The kind may differ from the one the contract was scheduled under when it was
+        // fetched (a new extractor, the app map): follow the new kind's re-crawl interval.
+        self.process(&input, |store, kind| {
+            store.tighten_schedule(&s.id, recrawl_interval(kind.name())?)
+        })
     }
 
     fn fail(&mut self, due: &Due, now: i64, why: &dyn std::fmt::Display) -> Result<()> {

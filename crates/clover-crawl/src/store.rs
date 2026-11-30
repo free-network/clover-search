@@ -693,6 +693,18 @@ impl Store {
         self.record_ok(id, now, next_fetch)
     }
 
+    /// Bring the next fetch forward to `fetched_at + interval` if that is sooner, e.g. when
+    /// reprocessing gives a contract a kind with a shorter re-crawl interval. Contracts never
+    /// fetched, or backing off after a failure, are left alone.
+    pub fn tighten_schedule(&self, id: &str, interval: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE contracts SET next_fetch = min(next_fetch, fetched_at + ?2)
+             WHERE id = ?1 AND status = 'ok' AND fetched_at IS NOT NULL AND next_fetch IS NOT NULL",
+            params![id, interval],
+        )?;
+        Ok(())
+    }
+
     /// A successful fetch (its blobs are already recorded): reschedule, reset back-off.
     pub fn record_ok(&self, id: &str, now: i64, next_fetch: i64) -> Result<()> {
         let n = self.conn.execute(
@@ -1606,6 +1618,13 @@ mod tests {
         let due: Vec<_> = s.due(60, 10).unwrap().into_iter().map(|d| d.id).collect();
         assert_eq!(due, vec!["B", "Z"]);
         assert_eq!(s.next_due_at().unwrap(), Some(50));
+
+        // A kind with a shorter interval pulls the next fetch forward, never back.
+        s.record_ok("B", 1000, 1000 + 86_400).unwrap();
+        s.tighten_schedule("B", 3_600).unwrap();
+        assert_eq!(next_fetch(&s, "B"), Some(4_600));
+        s.tighten_schedule("B", 86_400).unwrap();
+        assert_eq!(next_fetch(&s, "B"), Some(4_600));
         // A real link revives a dropped candidate.
         s.enqueue_unlinked("A", &[discovered("Z", false)], Revive::OnLinks)
             .unwrap();
@@ -1649,6 +1668,12 @@ mod tests {
                 revived: 0
             }
         );
+    }
+
+    fn next_fetch(s: &Store, id: &str) -> Option<i64> {
+        s.conn
+            .query_row("SELECT next_fetch FROM contracts WHERE id = ?1", [id], |r| r.get(0))
+            .unwrap()
     }
 
     #[test]
