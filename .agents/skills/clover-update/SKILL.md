@@ -25,7 +25,9 @@ Secrets (root-only, never in the Nix store): `/var/lib/clover-search-secrets/pub
 (the index signing key, same as `~/.config/clover-search/publisher.key`) and
 `/var/lib/clover-search-secrets/env` (`GITHUB_TOKEN=…`).
 
-The container needs `security.nesting=true` (set).
+The container has `security.nesting=true` and `networking.nftables.enable = true`.
+OS-level changes (firewall backend etc.): use `switch-to-configuration boot`
+and `incus restart atlas:freenet-prod-mkg` instead of `switch`.
 
 ## Update procedure
 
@@ -54,8 +56,12 @@ Build happens **locally** (user decision): the container has 4 GB RAM.
    ```sh
    incus exec atlas:freenet-prod-mkg -- sh -c "nix-env -p /nix/var/nix/profiles/system --set $P && $P/bin/switch-to-configuration switch"
    ```
-5. Copy the flake files to the container's `/etc/nixos` (`incus file push …
-   --mode 0644`) and commit `deploy/freenet-prod-mkg/` (incl. `flake.lock`).
+5. Copy the changed flake files to the container's `/etc/nixos`
+   (`incus file push … --uid 0 --gid 0 --mode 0644`), commit them in the
+   container's git repo (`/etc/nixos` is a git repo on `main`; flakes only see
+   tracked files):
+   `incus exec atlas:freenet-prod-mkg -- sh -c 'cd /etc/nixos && git add -A && git commit -m "<what changed>"'`
+   and commit `deploy/freenet-prod-mkg/` (incl. `flake.lock`) here.
 6. Verify (below).
 
 A new clover-search **index format** also needs the UI redeployed and a
@@ -83,6 +89,9 @@ Frontier status (read-only):
   copying data in: `chown -R clover-search:clover-search /var/lib/clover-search`).
 - Never name the node unit `freenet` on NixOS: `freenet update` rewrites a unit
   of that name and the store symlink is read-only.
+- At boot the seeder may start before the node's API listens and fail once
+  ("Connection refused"); systemd restarts it after 1 min. A fresh node
+  refuses SUBSCRIBE for contracts it never held; the seeder GETs them first.
 - A publish PUT can time out on the live network; the timer's next run (or a
   manual start) resumes where it stopped.
 - The publisher key exists both locally and on prod. Don't publish from both
