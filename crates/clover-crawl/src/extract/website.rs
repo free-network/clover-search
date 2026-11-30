@@ -3,7 +3,8 @@
 //!
 //! One doc per HTML page, plus `.md` and `.txt` files. Every file is scanned for
 //! links. Opt-out: `<meta name="robots" content="noindex">` per page, or a root
-//! `robots.txt` with `Disallow: /` for the whole site.
+//! `robots.txt` with `Disallow: /` for the whole site. A root `package.json`
+//! `repository` field adds a code link.
 
 use std::io::{self, Read};
 use std::path::Path;
@@ -12,7 +13,7 @@ use anyhow::Context;
 use scraper::{ElementRef, Html, Node};
 use xz2::read::XzDecoder;
 
-use super::links::LinkSet;
+use super::links::{self, LinkSet};
 use super::{Doc, DocKind, Extracted};
 
 const MAX_METADATA_LEN: u64 = 1024;
@@ -69,6 +70,10 @@ pub fn extract(contract_id: &str, state: &[u8]) -> anyhow::Result<Extracted> {
             .unwrap_or_default();
         if path == "robots.txt" {
             disallow_all = disallows_all(&bytes);
+        } else if path == "package.json" {
+            if let Some(url) = package_repository(&bytes) {
+                links.add_code_link(url);
+            }
         } else if ext == "html" || ext == "htm" {
             docs.push(page(contract_id, &path, &bytes, &mut links));
         } else if ext == "md" || ext == "txt" {
@@ -79,7 +84,15 @@ pub fn extract(contract_id: &str, state: &[u8]) -> anyhow::Result<Extracted> {
     if disallow_all {
         docs.iter_mut().for_each(|d| d.noindex = true);
     }
-    Ok(Extracted { docs, discovered: links.into_vec() })
+    Ok(Extracted { docs, ..links.into_extracted() })
+}
+
+/// `repository` of a package.json, as a string or `{ "url": ... }`.
+fn package_repository(bytes: &[u8]) -> Option<String> {
+    let json: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let repo = json.get("repository")?;
+    let url = repo.as_str().or_else(|| repo.get("url")?.as_str())?;
+    links::normalize_code_url(url)
 }
 
 fn page(contract_id: &str, path: &str, bytes: &[u8], links: &mut LinkSet) -> Doc {
@@ -232,6 +245,7 @@ mod tests {
             ("about.html", about),
             ("app.js", js),
             ("docs/notes.md", "# Notes\nplain text".to_owned()),
+            ("package.json", r#"{"repository": {"type": "git", "url": "github:Scobru/FreeNames"}}"#.to_owned()),
         ];
         let state = container(&files);
         assert!(is_webapp(&state));
@@ -252,6 +266,12 @@ mod tests {
         assert_eq!(
             out.discovered,
             vec![link(FREENET_ORG), link(BLOG), Discovered { id: bare, candidate: true }, link(ATLAS)]
+        );
+        assert_eq!(out.code_links, ["https://github.com/scobru/freenames"]);
+        assert!(out.aliases.is_empty());
+        assert_eq!(
+            package_repository(br#"{"repository": "git+https://github.com/a/b.git"}"#).as_deref(),
+            Some("https://github.com/a/b")
         );
 
         // robots.txt opts the whole site out; links are still followed.
