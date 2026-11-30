@@ -574,14 +574,15 @@ impl Store {
         Ok(!known)
     }
 
-    /// Contracts due at `now`, best first: seeds, then linked before candidates, then shallow first.
+    /// Contracts due at `now`, best first: seeds, then linked before candidates, dropped
+    /// candidates (weekly retries) last, then shallow first.
     pub fn due(&self, now: i64, limit: usize) -> Result<Vec<Due>> {
         let mut stmt = self.conn.prepare_cached(&format!(
             "{DUE_SELECT}
-             WHERE c.status != 'dropped'
-               AND (c.next_fetch IS NULL OR c.next_fetch <= ?1)
+             WHERE (c.next_fetch IS NULL OR c.next_fetch <= ?1)
                AND c.id NOT IN (SELECT contract_id FROM blocklist WHERE contract_id IS NOT NULL)
-             ORDER BY c.seed DESC, c.status = 'candidate', c.depth, c.next_fetch NULLS FIRST
+             ORDER BY c.seed DESC, c.status IN ('candidate', 'dropped'), c.status = 'dropped',
+                      c.depth, c.next_fetch NULLS FIRST
              LIMIT ?2"
         ))?;
         let rows = stmt.query_map(params![now, limit as i64], due_row)?;
@@ -600,8 +601,7 @@ impl Store {
     pub fn next_due_at(&self) -> Result<Option<i64>> {
         Ok(self.conn.query_row(
             "SELECT min(next_fetch) FROM contracts
-             WHERE status != 'dropped'
-               AND id NOT IN (SELECT contract_id FROM blocklist WHERE contract_id IS NOT NULL)",
+             WHERE id NOT IN (SELECT contract_id FROM blocklist WHERE contract_id IS NOT NULL)",
             [],
             |r| r.get(0),
         )?)
@@ -646,10 +646,13 @@ impl Store {
         Ok(())
     }
 
-    pub fn drop_candidate(&self, id: &str) -> Result<()> {
+    /// A candidate the node could not find: kept, and retried at `retry_at` (user decision:
+    /// dropped candidates stay in the database indefinitely and are retried weekly).
+    pub fn drop_candidate(&self, id: &str, retry_at: i64) -> Result<()> {
         let n = self.conn.execute(
-            "UPDATE contracts SET status = 'dropped' WHERE id = ?1 AND status = 'candidate'",
-            [id],
+            "UPDATE contracts SET status = 'dropped', next_fetch = ?2
+             WHERE id = ?1 AND status IN ('candidate', 'dropped')",
+            params![id, retry_at],
         )?;
         if n != 1 {
             bail!("{id} is not a candidate");
@@ -1423,8 +1426,12 @@ mod tests {
         assert_eq!(s.depth("B").unwrap(), Some(1));
         assert_eq!(s.status("Z").unwrap(), Some(Status::Candidate));
 
-        s.drop_candidate("Z").unwrap();
+        s.drop_candidate("Z", 50).unwrap();
         assert_eq!(s.due(0, 10).unwrap().len(), 1);
+        // Retried once its week is up, after everything else.
+        let due: Vec<_> = s.due(60, 10).unwrap().into_iter().map(|d| d.id).collect();
+        assert_eq!(due, vec!["B", "Z"]);
+        assert_eq!(s.next_due_at().unwrap(), Some(50));
         // A real link revives a dropped candidate.
         s.enqueue_unlinked("A", &[discovered("Z", false)]).unwrap();
         assert_eq!(s.status("Z").unwrap(), Some(Status::Pending));

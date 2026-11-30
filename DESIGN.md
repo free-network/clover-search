@@ -822,8 +822,10 @@ Smaller choices made during implementation and accepted in bulk
 
 **Crawler**
 * Contract statuses: `pending | candidate | ok | failed | dropped`. A
-  candidate that isn't found is marked `dropped`; a real link or
-  `seeds add` revives it.
+  candidate that isn't found is marked `dropped`. It **stays in the database
+  indefinitely and is retried weekly**, at the lowest priority, since "not
+  found" can be a transient routing miss (user decision, 2026-11-30). A real
+  link, `seeds add`, or the node hosting it revives it immediately.
 * Only candidates are dropped on not-found. Other contracts back off,
   starting at 10 minutes, doubling, and capped at 7 days.
 * Websites and unknown contracts are re-crawled daily.
