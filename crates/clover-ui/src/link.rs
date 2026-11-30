@@ -25,7 +25,9 @@ impl Target {
 ///
 /// * `freenet:<id>[/path]` and `freenet://<id>[/path]` → `/v1/contract/web/<id>/path`
 /// * `/v1/contract/web/<id>/…` stays as it is
-/// * `https://…` stays as it is
+/// * `https://freenet.org/open#<id>[/path]` (Freenet's share links, e.g. River rooms)
+///   → `/v1/contract/web/<id>/path`, opened on the local node
+/// * any other `https://…` stays as it is
 ///
 /// `<id>` must be a base58 contract id (32 bytes). Anything else is an error,
 /// shown with the result rather than guessed at.
@@ -42,6 +44,12 @@ pub fn resolve(link: &str) -> Result<Target, String> {
         let id = &rest[..rest.find('/').unwrap_or(rest.len())];
         check_id(id).map_err(|e| format!("{link}: {e}"))?;
         return Ok(Target::Node(link.to_owned()));
+    }
+    if let Some(rest) = ["https://freenet.org/open#", "https://freenet.org/open/#"]
+        .iter()
+        .find_map(|p| link.strip_prefix(p))
+    {
+        return resolve(&format!("freenet:{rest}"));
     }
     if link.starts_with("https://") && !link.contains(char::is_whitespace) {
         return Ok(Target::External(link.to_owned()));
@@ -187,9 +195,19 @@ mod tests {
         );
         let path = format!("/v1/contract/web/{ID}/?room=abc");
         assert_eq!(resolve(&path), node(&path));
+        // Freenet share links open on the local node (River room links look like this).
         assert_eq!(
-            resolve("https://freenet.org/open#x"),
-            Ok(Target::External("https://freenet.org/open#x".into()))
+            resolve(&format!("https://freenet.org/open#{ID}/?room=abc")),
+            node(&format!("/v1/contract/web/{ID}/?room=abc"))
+        );
+        assert_eq!(
+            resolve(&format!("https://freenet.org/open/#{ID}")),
+            node(&format!("/v1/contract/web/{ID}/"))
+        );
+        assert!(resolve("https://freenet.org/open#x").is_err(), "not a contract id");
+        assert_eq!(
+            resolve("https://freenet.org/faq"),
+            Ok(Target::External("https://freenet.org/faq".into()))
         );
     }
 
