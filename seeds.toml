@@ -60,6 +60,16 @@ id = "HhGmKLAhGSpwUx46eTDnjxiAvaWtMSfMDQek8hwSUpnT"
 what = "FreeNames registry (names -> owner personas -> zones)"
 found_in = "derived: FreeNames registry code hash + admin key (extract::freenames::registry_id)"
 
+[[contract]]
+id = "BhhLhAiMAcZaSEJ31Zwri59D3F3E112DY6w3J51iLJT9"
+what = "asocial portal (site; shows the catalog `asocial`)"
+found_in = "asocial README.md"
+
+[[contract]]
+id = "6bbcj4xCtDmKztYJrWrrrkvXMQXTrhyP75BzxjBRiUdv"
+what = "asocial catalog directory `asocial` (publishers -> works, profiles, discussions)"
+found_in = "derived: asocial records contract code hash + directory_parameters(\"asocial\") (extract::asocial::directory_ids)"
+
 # River rooms by owner verifying key: the room id is derived from the owner and the room
 # code hash the River pointer currently names; the room is enqueued as a seed.
 [[river_room]]
@@ -111,3 +121,8 @@ what = "Atlas UI"
 contract = "E4m5WbaC4cdbpDjL82WfYUnrM9iMnfaaN8Tsn7UHPMjZ"
 repo = "https://github.com/freenet/web"
 what = "freenet.org (freenet-core open_link.rs and operations.rs name freenet/web as its site repo)"
+
+[[source]]
+contract = "BhhLhAiMAcZaSEJ31Zwri59D3F3E112DY6w3J51iLJT9"
+repo = "https://gitlab.com/porky11/asocial"
+what = "asocial portal"

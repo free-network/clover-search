@@ -19,7 +19,8 @@ use crate::blobs::{self, Blobs};
 use crate::classify::{self, Kind, Resolved, classify};
 use crate::extract::freebird::{self, FreebirdKind};
 use crate::extract::{
-    Alias, Discovered, Doc, Extracted, atlas, delta, freenames, generic, links, river, unknown, website,
+    Alias, Discovered, Doc, Extracted, asocial, atlas, delta, freenames, generic, links, river,
+    unknown, website,
 };
 use crate::node::{Fetched, Node, is_unavailable};
 use crate::seeds::{Seeds, parse_id};
@@ -159,6 +160,7 @@ fn recrawl_interval(kind: &str) -> Result<i64> {
         // Also re-resolved at the start of every run.
         RIVER_POINTER | ATLAS_POINTER | DELTA_POINTER => DAY,
         FREENAMES_REGISTRY | FREENAMES_ZONE | FREEBIRD_FEED | FREEBIRD_DIRECTORY => HOUR,
+        ASOCIAL_STORE => HOUR,
         other => bail!("unknown contract kind {other:?}"),
     })
 }
@@ -862,6 +864,7 @@ impl<'a> Crawler<'a> {
                 self.learn_freebird_authors(&authors)?;
                 ex
             }
+            Kind::Asocial => asocial::extract(id, state, params)?,
             Kind::RiverRoom => {
                 let owner = self.river_owner(id, params)?;
                 river::extract_room(&owner, id, state)?

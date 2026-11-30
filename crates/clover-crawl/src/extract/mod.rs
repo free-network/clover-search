@@ -2,6 +2,7 @@
 //! Each kind lives in its own module and exposes
 //! `pub fn extract(state: &[u8], params: &[u8]) -> anyhow::Result<Extracted>`.
 
+pub mod asocial;
 pub mod atlas;
 pub mod delta;
 pub mod freebird;

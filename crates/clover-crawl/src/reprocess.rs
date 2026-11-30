@@ -10,7 +10,8 @@
 //! 4. Freebird directories and inboxes, then feeds (a feed's author, when its parameters
 //!    were not kept, comes from a directory);
 //! 5. Atlas indexes (sources, River owners);
-//! 6. app-owned, unknown and Delta site contracts;
+//! 6. app-owned, unknown, Delta site and asocial contracts (an asocial store needs only
+//!    its own stored parameters);
 //! 7. River rooms last: an owner, when the parameters were not kept, comes from invites
 //!    anywhere in the content above.
 //!
@@ -49,6 +50,8 @@ fn step(kind: &Kind) -> u8 {
         Kind::Freebird(FreebirdKind::Feed(_)) => 5,
         Kind::AtlasIndex => 6,
         Kind::AppOwned { .. } | Kind::Unknown | Kind::DeltaSite => 7,
+        // Needs only its own stored parameters.
+        Kind::Asocial => 7,
         Kind::RiverRoom => 8,
     }
 }
