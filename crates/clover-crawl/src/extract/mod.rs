@@ -3,6 +3,7 @@
 //! `pub fn extract(state: &[u8], params: &[u8]) -> anyhow::Result<Extracted>`.
 
 pub mod atlas;
+pub mod freebird;
 pub mod freenames;
 
 use serde::{Deserialize, Serialize};

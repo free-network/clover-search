@@ -10,9 +10,9 @@ anyhow.workspace = true
 atlas-common = { package = "fn-atlas-common", git = "https://github.com/freenet/atlas", rev = "df78fa3607fe9025d54fa5bd66d26c1f743878f6" }
 blake3 = "1.8.8"
 bs58 = "0.5"
-ciborium = "0.2.2"
+ciborium.workspace = true
 clover-index.workspace = true
-ed25519-dalek = { version = "2.1.1", default-features = false, features = ["alloc"] }
+ed25519-dalek = { version = "2.2", default-features = false, features = ["std", "serde"] }
 freenet-migrate = "0.8"
 freenet-stdlib = { version = "0.12.2", features = ["net"] }
 futures = "0.3.34"
