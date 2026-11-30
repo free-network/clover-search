@@ -252,7 +252,7 @@ fn invite_room(code: &str) -> Option<[u8; 32]> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use ed25519_dalek::SigningKey;
     use freenet_migrate::pointer::pointer_contract_id;
@@ -273,7 +273,7 @@ mod tests {
     const SECRET_MESSAGE: &str = "zebra-message-text-never-indexed";
     const SECRET_NICK: &str = "quokka-nickname-never-indexed";
 
-    fn room_state(
+    pub(crate) fn room_state(
         owner: &SigningKey,
         privacy: PrivacyMode,
         display: RoomDisplayMetadata,

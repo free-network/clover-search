@@ -80,11 +80,62 @@ enum Command {
         #[command(subcommand)]
         command: BlobsCommand,
     },
+    /// Source repos of sites: GitHub code search and listing.
+    Sources {
+        #[command(subcommand)]
+        command: SourcesCommand,
+    },
     /// Search the local index (BM25) and print the top 10.
     Query {
         #[arg(required = true)]
         terms: Vec<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum SourcesCommand {
+    /// Search GitHub code for website contract ids not searched in 30 days (needs GITHUB_TOKEN).
+    Search {
+        /// Contracts to search in this run (GitHub allows ~10 code searches a minute).
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+    },
+    /// Print source repos, best first per contract (marked `*`).
+    List { id_or_link: Option<String> },
+}
+
+async fn sources_command(cli: &Cli, command: &SourcesCommand) -> Result<()> {
+    match command {
+        SourcesCommand::Search { limit } => {
+            let api = clover_crawl::sources::GitHub::from_env()?;
+            let mut store = open_store(cli)?;
+            let index = open_index(cli)?;
+            let stats = clover_crawl::sources::search(&mut store, &index, &api, *limit).await?;
+            println!(
+                "searched {} contracts, {} with hits; rate limit remaining: {}",
+                stats.searched,
+                stats.found,
+                stats.remaining.map_or("unknown".into(), |r| r.to_string())
+            );
+        }
+        SourcesCommand::List { id_or_link } => {
+            let id = id_or_link.as_deref().map(seeds::parse_id).transpose()?;
+            let mut last = None;
+            for s in open_store(cli)?.sources(id.as_deref())? {
+                let best = last.as_ref() != Some(&s.contract_id);
+                println!(
+                    "{} {}  {:<11} {:<6} {}",
+                    if best { '*' } else { ' ' },
+                    s.contract_id,
+                    s.method.as_str(),
+                    s.confidence.as_str(),
+                    s.repo_url
+                );
+                last = Some(s.contract_id);
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Subcommand)]
@@ -140,8 +191,15 @@ async fn main() -> Result<()> {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
+    // `.env` (gitignored) may hold GITHUB_TOKEN; real environment variables win.
+    if let Err(e) = dotenvy::dotenv()
+        && !e.not_found()
+    {
+        return Err(anyhow::Error::new(e).context("reading .env"));
+    }
     let cli = Cli::parse();
     match &cli.command {
+        Command::Sources { command } => sources_command(&cli, command).await?,
         Command::Crawl {
             node,
             seeds: seeds_path,
@@ -151,13 +209,11 @@ async fn main() -> Result<()> {
             let mut store = open_store(&cli)?;
             let index = open_index(&cli)?;
             let blobs = open_blobs(&cli)?;
-            for id in seeds::load(seeds_path)? {
-                store.add_seed(&id)?;
-            }
             let opts = Options {
                 max_fetches: *max,
                 once: *once,
                 concurrency: node.concurrency,
+                seeds: seeds::load(seeds_path)?,
             };
             let stats = crawl::crawl(&mut store, &index, &blobs, &node.connect(), &opts).await?;
             println!("{stats:?}");
@@ -211,6 +267,9 @@ async fn main() -> Result<()> {
                 println!("{:7.3}  {}\n         {}", hit.score, hit.title, hit.link);
                 if !hit.aliases.is_empty() {
                     println!("         aka {}", hit.aliases.join(", "));
+                }
+                if let Some(repo) = hit.source.first() {
+                    println!("         source {repo}");
                 }
             }
         }
