@@ -120,7 +120,7 @@ is replaced and no other contract references it.
 | **freenames registry** | Nothing | Every claimed or pinned name's owner (the winning claim: lowest proof hash, pins first) → that persona's zone contract |
 | **freenames zone** | Nothing (records become **aliases**: the name `owner-name/record` is attached to the target contract and indexed with its docs) | Every record target. `freenet:<name>[/sub]` links in any content are resolved through the registry and zones |
 | **atlas index** | Nothing (Atlas's own summaries are not ours to republish) | Every entry's contract id |
-| **app-owned** (code hash in the app map, see below) | One doc per contract: the state decoded as JSON or CBOR with its human-readable strings indexed (keys used as field hints for the title), or else UTF-8 text runs of 4+ words. Title = app name + first strong string; link = the app's site | Link patterns found in the state |
+| **app-owned** (code hash in the app map, see below) | Kind `App`. The state is decoded as JSON or CBOR, and JSON embedded in strings is walked too. A collection of records (the root, or the dominant nested collection) becomes **one doc per record**, at most 5000 per contract with 20 KB text each; anything else becomes one doc. The title is the app name plus the first title-like string; field names like title/name/subject are used as hints. If nothing decodes, UTF-8 text runs of 4+ words are used. The link is the app's site | Link patterns found in the state |
 | **unknown** | Nothing | Byte scan for the same link patterns as websites |
 
 **Id literals.** Contract wasm code is scanned for link patterns and
