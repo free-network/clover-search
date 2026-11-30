@@ -50,7 +50,7 @@
           inherit src;
           cargoLock = {
             lockFile = ./Cargo.lock;
-            # Git crates (freenet-shared, atlas) are fetched with builtins.fetchGit
+            # Git crates (freenet-shared, atlas, delta) are fetched with builtins.fetchGit
             # instead of keeping a hash per crate.
             allowBuiltinFetchGit = true;
           };
