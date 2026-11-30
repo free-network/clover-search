@@ -37,8 +37,18 @@ pub struct Discovered {
     pub candidate: bool,
 }
 
+/// A human-readable name for another contract (e.g. a FreeNames record `scobru/freetunes`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Alias {
+    pub target: String,
+    pub name: String,
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Extracted {
     pub docs: Vec<Doc>,
     pub discovered: Vec<Discovered>,
+    pub aliases: Vec<Alias>,
+    /// Code-host URLs found in the content (github.com, gitlab.com, codeberg.org), normalized to the repo root.
+    pub code_links: Vec<String>,
 }

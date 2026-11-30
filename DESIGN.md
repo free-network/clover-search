@@ -110,6 +110,8 @@ Workspace crates (Rust; River and Freebird provide Rust types):
 | **freebird feed** | One doc per peep (`PostV1.content`, time, author), one per profile (`ProfileV1`) | Follows (`FollowsV1`) turn into the followed authors' feed and inbox keys. A reply's `in_reply_to.author` turns into that author's feed. Links in peep text |
 | **freebird inbox** | Nothing | Each reply's `PostRef.author` becomes a feed key |
 | **freebird directory** | Nothing | Each listing's `author` becomes feed and inbox keys. This is the main source of Freebird authors |
+| **freenames registry** | Nothing | Every claimed or pinned name's owner (the winning claim: lowest proof hash, pins first) → that persona's zone contract |
+| **freenames zone** | Nothing (records become **aliases**: the name `owner-name/record` is attached to the target contract and indexed with its docs) | Every record target. `freenet:<name>[/sub]` links in any content are resolved through the registry and zones |
 | **atlas index** | Nothing (Atlas's own summaries are not ours to republish) | Every entry's contract id |
 | **unknown** | Nothing | Byte scan for the same link patterns as websites |
 
@@ -122,6 +124,27 @@ bundle full of random keys can't flood the frontier.
 `ui/src/keys.rs` does it: `ContractKey::from_params_and_code(cbor(FeedParametersV1{author,..}), feed_contract.wasm)`.
 We depend on `freebird-core` (AGPL-3.0) for the wire types and vendor the
 wasm files listed in its `scripts/wasm-hashes.txt`.
+
+**FreeNames** ([scobru/freenames](https://github.com/scobru/freenames)).
+The registry and zone states are JSON. Zone key = instance of the zone code
+hash `115ee6…0d15` with params `persona(32 bytes) ‖ "/v1/contract/web/CDC7PTxNxfaNnJ3RJs8UrNHTScpT2NTujhvUiwirVejE/"`.
+The registry is the same code hash family (`79eba6…0476`) with the admin key
+`4498bd…e9f3`. The code hashes come from FreeNames' `docs/integration.md`.
+
+**Code links and sources.** Every extractor reports code-host URLs (GitHub,
+GitLab, Codeberg) found in content as `code_links`. These are recorded only;
+the crawler never fetches github.com pages. Each site gets a *source* repo,
+stored as `sources(contract_id, repo_url, method, confidence)`, found by:
+1. **known apps**: a `[[source]]` table in `seeds.toml` (confidence high);
+2. **GitHub code search** for the contract id (needs `GITHUB_TOKEN`,
+   rate-limited, cached; confidence high when the id appears in the repo);
+3. **Atlas entries** that carry a source URL (medium);
+4. **links on the site**: `package.json` `repository`, footer and about-page
+   links (low, high when exactly one repo is linked).
+
+The best source is shown as a badge on results, and the repo's owner/name is
+indexed with the site's docs, so a search for `scobru` finds that person's
+sites.
 
 **Delta sites.** Delta sites are not separate contracts: every Delta site is
 served by the same container, `EqJ5…`, and addressed as `(app, resource)`
@@ -265,6 +288,7 @@ Every contract id found in the source trees, in `seeds.toml`:
 | `8nXH9SDHE28yPVbudRJDnf3mJi1AFZeV9EYGsqeya1Nv` | Freebird web app | Freebird `common/src/attestation.rs` |
 | `9fGcxYMNAdMET8h9mBsBobCHqHKV2YzxCfAN68rB8JBQ` | Freebird directory (current build) | Freebird `ui/src/keys.rs` |
 | `Lci4MiN15tQ41PKqkzbj2mi9qXMuphQG8vU4tqt5CJG` | Freebird directory (live build) | Freebird `ui/src/keys.rs` |
+| `CDC7PTxNxfaNnJ3RJs8UrNHTScpT2NTujhvUiwirVejE` | FreeNames site (registry/zones derive from code hashes) | FreeNames docs |
 | `H95nuEskNdZkteREY4fVRVQyj3cjiG5iNJcQM64pFK8p` | unknown app (🌦️ link) | River official room description |
 | room owner `4uNUKFzZQCnzo4K2ecZ16cMsYEEfoaRS35z6exEsbvm4` | River Official room (name and description only) | River `ui/src/short_handle.rs` |
 
