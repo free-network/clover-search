@@ -6,20 +6,27 @@ license = "AGPL-3.0-or-later"
 
 [dependencies]
 anyhow.workspace = true
+blake3 = "1.8.8"
 bs58 = "0.5"
-freenet-stdlib = "0.12.2"
+clover-index.workspace = true
+freenet-stdlib = { version = "0.12.2", features = ["net"] }
+futures = "0.3.34"
 hex = "0.4"
 regex = "1"
+rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite_migration = "2.9"
 scraper = "0.29"
 serde.workspace = true
 serde_json = "1"
 sha2 = "0.10"
+tantivy = "0.27"
 tar = "0.4"
-tracing = "0.1"
+tokio = { version = "1.54.1", features = ["rt", "time", "sync", "macros"] }
+tokio-tungstenite = "0.27"
+toml = "1.2.3"
+tracing = "0.1.44"
 xz2 = "0.1"
 
 [dev-dependencies]
-blake3 = "1"
-freenet-stdlib = { version = "0.12.2", features = ["net"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
-tokio-tungstenite = "0.27"
+tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "time"] }

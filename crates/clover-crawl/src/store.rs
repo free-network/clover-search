@@ -1,0 +1,494 @@
+//! Crawl state in SQLite: frontier, contracts, doc ids, link graph, blocklist.
+
+use std::path::Path;
+use std::sync::LazyLock;
+
+use anyhow::{Context, Result, bail};
+use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite_migration::{M, Migrations};
+
+use crate::extract::Discovered;
+
+static MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
+    Migrations::new(vec![M::up(
+        "CREATE TABLE contracts (
+            id TEXT PRIMARY KEY NOT NULL,
+            code_hash TEXT,
+            kind TEXT,
+            state_hash TEXT,
+            fetched_at INTEGER,
+            next_fetch INTEGER,
+            depth INTEGER NOT NULL,
+            found_via TEXT,
+            status TEXT NOT NULL
+                CHECK (status IN ('pending', 'candidate', 'ok', 'failed', 'dropped')),
+            seed INTEGER NOT NULL DEFAULT 0,
+            failures INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX contracts_frontier ON contracts (status, next_fetch);
+
+        CREATE TABLE docs (
+            doc_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            contract_id TEXT NOT NULL REFERENCES contracts (id),
+            item_key TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            hash TEXT NOT NULL,
+            UNIQUE (contract_id, item_key)
+        );
+
+        CREATE TABLE edges (
+            src_contract TEXT NOT NULL REFERENCES contracts (id),
+            dst_contract TEXT NOT NULL REFERENCES contracts (id),
+            PRIMARY KEY (src_contract, dst_contract)
+        ) WITHOUT ROWID;
+
+        CREATE TABLE blocklist (
+            contract_id TEXT,
+            author TEXT,
+            reason TEXT NOT NULL,
+            CHECK ((contract_id IS NULL) != (author IS NULL))
+        );
+        CREATE UNIQUE INDEX blocklist_contract ON blocklist (contract_id);
+        CREATE UNIQUE INDEX blocklist_author ON blocklist (author);",
+    )])
+});
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    /// Known to be linked (or a seed); not fetched successfully yet.
+    Pending,
+    /// Bare base58 match; one GET confirms or drops it.
+    Candidate,
+    Ok,
+    Failed,
+    /// A candidate the node could not find.
+    Dropped,
+}
+
+impl Status {
+    fn as_str(self) -> &'static str {
+        match self {
+            Status::Pending => "pending",
+            Status::Candidate => "candidate",
+            Status::Ok => "ok",
+            Status::Failed => "failed",
+            Status::Dropped => "dropped",
+        }
+    }
+
+    fn parse(s: &str) -> Result<Self> {
+        Ok(match s {
+            "pending" => Status::Pending,
+            "candidate" => Status::Candidate,
+            "ok" => Status::Ok,
+            "failed" => Status::Failed,
+            "dropped" => Status::Dropped,
+            other => bail!("unknown contract status {other:?}"),
+        })
+    }
+}
+
+/// A frontier entry that is due for fetching.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Due {
+    pub id: String,
+    pub code_hash: Option<String>,
+    pub state_hash: Option<String>,
+    pub kind: Option<String>,
+    pub depth: u32,
+    pub status: Status,
+    pub failures: u32,
+}
+
+/// A doc as tracked for change detection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocRow {
+    pub doc_id: u64,
+    pub item_key: String,
+    pub kind: String,
+    pub hash: String,
+}
+
+/// Everything learnt from one successful fetch, written in one transaction.
+#[derive(Debug)]
+pub struct FetchOutcome<'a> {
+    pub id: &'a str,
+    pub code_hash: &'a str,
+    pub kind: &'a str,
+    pub state_hash: &'a str,
+    pub now: i64,
+    pub next_fetch: i64,
+    /// `(item_key, kind, hash)` of every indexed doc now in the contract.
+    pub docs: &'a [(String, String, String)],
+    pub discovered: &'a [Discovered],
+}
+
+pub struct Store {
+    conn: Connection,
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+        Self::init(conn)
+    }
+
+    #[cfg(test)]
+    pub fn open_in_memory() -> Result<Self> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(mut conn: Connection) -> Result<Self> {
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        MIGRATIONS
+            .to_latest(&mut conn)
+            .context("migrating the store")?;
+        Ok(Self { conn })
+    }
+
+    /// Add a seed (depth 0, fetched before anything else). Revives a dropped contract.
+    pub fn add_seed(&self, id: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO contracts (id, depth, status, seed) VALUES (?1, 0, 'pending', 1)
+             ON CONFLICT (id) DO UPDATE SET
+                seed = 1,
+                depth = 0,
+                status = CASE WHEN status IN ('candidate', 'dropped') THEN 'pending' ELSE status END,
+                next_fetch = CASE WHEN status = 'dropped' THEN NULL ELSE next_fetch END",
+            [id],
+        )?;
+        Ok(())
+    }
+
+    /// Contracts due at `now`, best first: seeds, then linked before candidates, then shallow first.
+    pub fn due(&self, now: i64, limit: usize) -> Result<Vec<Due>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, code_hash, state_hash, kind, depth, status, failures FROM contracts
+             WHERE status != 'dropped'
+               AND (next_fetch IS NULL OR next_fetch <= ?1)
+               AND id NOT IN (SELECT contract_id FROM blocklist WHERE contract_id IS NOT NULL)
+             ORDER BY seed DESC, status = 'candidate', depth, next_fetch NULLS FIRST
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![now, limit as i64], |r| {
+            Ok((
+                Due {
+                    id: r.get(0)?,
+                    code_hash: r.get(1)?,
+                    state_hash: r.get(2)?,
+                    kind: r.get(3)?,
+                    depth: r.get(4)?,
+                    status: Status::Pending,
+                    failures: r.get(6)?,
+                },
+                r.get::<_, String>(5)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (mut due, status) = row?;
+            due.status = Status::parse(&status)?;
+            Ok(due)
+        })
+        .collect()
+    }
+
+    /// Earliest scheduled fetch among contracts that are not due yet (blocklisted ones excluded).
+    pub fn next_due_at(&self) -> Result<Option<i64>> {
+        Ok(self.conn.query_row(
+            "SELECT min(next_fetch) FROM contracts
+             WHERE status != 'dropped'
+               AND id NOT IN (SELECT contract_id FROM blocklist WHERE contract_id IS NOT NULL)",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn status(&self, id: &str) -> Result<Option<Status>> {
+        let status: Option<String> = self
+            .conn
+            .query_row("SELECT status FROM contracts WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        status.as_deref().map(Status::parse).transpose()
+    }
+
+    /// The state hash matched the last fetch: only reschedule.
+    pub fn record_unchanged(&self, id: &str, now: i64, next_fetch: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE contracts SET fetched_at = ?2, next_fetch = ?3, status = 'ok', failures = 0
+             WHERE id = ?1",
+            params![id, now, next_fetch],
+        )?;
+        Ok(())
+    }
+
+    /// A fetch failed; the caller computed the back-off from the previous failure count.
+    pub fn record_failure(&self, id: &str, next_fetch: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE contracts SET next_fetch = ?2, failures = failures + 1,
+                status = CASE WHEN status = 'candidate' THEN 'candidate' ELSE 'failed' END
+             WHERE id = ?1",
+            params![id, next_fetch],
+        )?;
+        Ok(())
+    }
+
+    pub fn drop_candidate(&self, id: &str) -> Result<()> {
+        let n = self.conn.execute(
+            "UPDATE contracts SET status = 'dropped' WHERE id = ?1 AND status = 'candidate'",
+            [id],
+        )?;
+        if n != 1 {
+            bail!("{id} is not a candidate");
+        }
+        Ok(())
+    }
+
+    pub fn block_contract(&self, id: &str, reason: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO blocklist (contract_id, reason) VALUES (?1, ?2)",
+            params![id, reason],
+        )?;
+        Ok(())
+    }
+
+    pub fn docs_of(&self, contract_id: &str) -> Result<Vec<DocRow>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT doc_id, item_key, kind, hash FROM docs WHERE contract_id = ?1 ORDER BY doc_id",
+        )?;
+        let rows = stmt.query_map([contract_id], |r| {
+            Ok(DocRow {
+                doc_id: r.get::<_, i64>(0)? as u64,
+                item_key: r.get(1)?,
+                kind: r.get(2)?,
+                hash: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Stable doc id for each item key, allocating new ids as needed. A newly allocated doc
+    /// gets an empty hash, so it counts as changed until [`Store::record_fetch`] stores its
+    /// real hash.
+    pub fn assign_doc_ids(
+        &mut self,
+        contract_id: &str,
+        items: &[(String, String)],
+    ) -> Result<Vec<u64>> {
+        let tx = self.conn.transaction()?;
+        let ids = {
+            // Look up before inserting: an upsert would advance the AUTOINCREMENT counter
+            // even when it hits an existing row, leaving holes in the id space.
+            let mut find = tx.prepare_cached(
+                "SELECT doc_id FROM docs WHERE contract_id = ?1 AND item_key = ?2",
+            )?;
+            let mut insert = tx.prepare_cached(
+                "INSERT INTO docs (contract_id, item_key, kind, hash) VALUES (?1, ?2, ?3, '')
+                 RETURNING doc_id",
+            )?;
+            let mut ids = Vec::with_capacity(items.len());
+            for (item_key, kind) in items {
+                let id: i64 = match find
+                    .query_row(params![contract_id, item_key], |r| r.get(0))
+                    .optional()?
+                {
+                    Some(id) => id,
+                    None => insert.query_row(params![contract_id, item_key, kind], |r| r.get(0))?,
+                };
+                ids.push(id as u64);
+            }
+            ids
+        };
+        tx.commit()?;
+        Ok(ids)
+    }
+
+    /// Store a successful fetch: contract row, doc hashes (docs not listed are deleted),
+    /// outgoing edges (replaced) and newly discovered contracts.
+    pub fn record_fetch(&mut self, f: &FetchOutcome) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE contracts SET code_hash = ?2, kind = ?3, state_hash = ?4, fetched_at = ?5,
+                next_fetch = ?6, status = 'ok', failures = 0
+             WHERE id = ?1",
+            params![f.id, f.code_hash, f.kind, f.state_hash, f.now, f.next_fetch],
+        )?;
+
+        tx.execute(
+            "CREATE TEMP TABLE IF NOT EXISTS current_keys (item_key TEXT PRIMARY KEY)",
+            [],
+        )?;
+        tx.execute("DELETE FROM current_keys", [])?;
+        {
+            let mut keep = tx.prepare_cached("INSERT INTO current_keys VALUES (?1)")?;
+            let mut upd = tx.prepare_cached(
+                "UPDATE docs SET kind = ?3, hash = ?4 WHERE contract_id = ?1 AND item_key = ?2",
+            )?;
+            for (item_key, kind, hash) in f.docs {
+                keep.execute([item_key])?;
+                if upd.execute(params![f.id, item_key, kind, hash])? != 1 {
+                    bail!("doc {item_key:?} of {} has no doc id", f.id);
+                }
+            }
+        }
+        tx.execute(
+            "DELETE FROM docs WHERE contract_id = ?1
+             AND item_key NOT IN (SELECT item_key FROM current_keys)",
+            [f.id],
+        )?;
+
+        tx.execute("DELETE FROM edges WHERE src_contract = ?1", [f.id])?;
+        let depth: u32 =
+            tx.query_row("SELECT depth FROM contracts WHERE id = ?1", [f.id], |r| {
+                r.get(0)
+            })?;
+        {
+            let mut enqueue = tx.prepare_cached(
+                "INSERT INTO contracts (id, depth, found_via, status) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (id) DO UPDATE SET
+                    depth = min(depth, excluded.depth),
+                    status = CASE WHEN excluded.status = 'pending' AND status IN ('candidate', 'dropped')
+                                  THEN 'pending' ELSE status END,
+                    next_fetch = CASE WHEN excluded.status = 'pending' AND status = 'dropped'
+                                      THEN NULL ELSE next_fetch END",
+            )?;
+            let mut edge = tx.prepare_cached("INSERT OR IGNORE INTO edges VALUES (?1, ?2)")?;
+            for d in f.discovered {
+                if d.id == f.id {
+                    continue;
+                }
+                let status = if d.candidate {
+                    Status::Candidate
+                } else {
+                    Status::Pending
+                };
+                enqueue.execute(params![d.id, depth + 1, f.id, status.as_str()])?;
+                edge.execute(params![f.id, d.id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn reschedule_all(&self, at: i64) -> Result<()> {
+        self.conn
+            .execute("UPDATE contracts SET next_fetch = ?1", [at])?;
+        Ok(())
+    }
+
+    pub fn edges_from(&self, src: &str) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT dst_contract FROM edges WHERE src_contract = ?1 ORDER BY dst_contract",
+        )?;
+        let rows = stmt.query_map([src], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn depth(&self, id: &str) -> Result<Option<u32>> {
+        Ok(self
+            .conn
+            .query_row("SELECT depth FROM contracts WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .optional()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn discovered(id: &str, candidate: bool) -> Discovered {
+        Discovered {
+            id: id.into(),
+            candidate,
+        }
+    }
+
+    #[test]
+    fn migrations_are_valid() {
+        MIGRATIONS.validate().unwrap();
+    }
+
+    #[test]
+    fn doc_ids_are_stable_and_dense() {
+        let mut s = Store::open_in_memory().unwrap();
+        s.add_seed("A").unwrap();
+        let items = |keys: &[&str]| -> Vec<(String, String)> {
+            keys.iter()
+                .map(|k| (k.to_string(), "page".into()))
+                .collect()
+        };
+        let first = s.assign_doc_ids("A", &items(&["/a", "/b"])).unwrap();
+        assert_eq!(first, vec![1, 2]);
+        // Re-upsert in another order, plus one new key.
+        let again = s.assign_doc_ids("A", &items(&["/c", "/b", "/a"])).unwrap();
+        assert_eq!(again, vec![3, 2, 1]);
+
+        let docs = [("/a".to_string(), "page".to_string(), "h1".to_string())];
+        s.record_fetch(&FetchOutcome {
+            id: "A",
+            code_hash: "C",
+            kind: "website",
+            state_hash: "S",
+            now: 10,
+            next_fetch: 20,
+            docs: &docs,
+            discovered: &[],
+        })
+        .unwrap();
+        let rows = s.docs_of("A").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].doc_id, rows[0].hash.as_str()), (1, "h1"));
+        // Freed ids are not reused.
+        assert_eq!(s.assign_doc_ids("A", &items(&["/d"])).unwrap(), vec![4]);
+    }
+
+    #[test]
+    fn frontier_order_and_discovery() {
+        let mut s = Store::open_in_memory().unwrap();
+        s.add_seed("A").unwrap();
+        s.assign_doc_ids("A", &[]).unwrap();
+        s.record_fetch(&FetchOutcome {
+            id: "A",
+            code_hash: "C",
+            kind: "unknown",
+            state_hash: "S",
+            now: 0,
+            next_fetch: 100,
+            docs: &[],
+            discovered: &[discovered("Z", true), discovered("B", false)],
+        })
+        .unwrap();
+        let due: Vec<_> = s.due(0, 10).unwrap().into_iter().map(|d| d.id).collect();
+        assert_eq!(due, vec!["B", "Z"]);
+        assert_eq!(s.depth("B").unwrap(), Some(1));
+        assert_eq!(s.edges_from("A").unwrap(), vec!["B", "Z"]);
+        assert_eq!(s.status("Z").unwrap(), Some(Status::Candidate));
+
+        s.drop_candidate("Z").unwrap();
+        assert_eq!(s.due(0, 10).unwrap().len(), 1);
+        // A real link revives a dropped candidate.
+        s.record_fetch(&FetchOutcome {
+            id: "A",
+            code_hash: "C",
+            kind: "unknown",
+            state_hash: "S2",
+            now: 0,
+            next_fetch: 100,
+            docs: &[],
+            discovered: &[discovered("Z", false)],
+        })
+        .unwrap();
+        assert_eq!(s.status("Z").unwrap(), Some(Status::Pending));
+        assert_eq!(s.edges_from("A").unwrap(), vec!["Z"]);
+
+        s.block_contract("B", "test").unwrap();
+        let due: Vec<_> = s.due(0, 10).unwrap().into_iter().map(|d| d.id).collect();
+        assert_eq!(due, vec!["Z"]);
+        assert_eq!(s.due(100, 10).unwrap()[0].id, "A");
+    }
+}
