@@ -6,4 +6,6 @@ license = "AGPL-3.0-or-later"
 
 [dependencies]
 anyhow.workspace = true
+bs58 = "0.5"
+regex = "1"
 serde.workspace = true

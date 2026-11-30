@@ -4,6 +4,8 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod links;
+
 /// One searchable item inside a contract (a page, a peep, a profile, a room).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Doc {
