@@ -8,6 +8,7 @@
 mod engine;
 mod link;
 mod shard;
+mod suggest;
 
 #[cfg(target_arch = "wasm32")]
 mod app;
