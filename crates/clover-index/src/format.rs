@@ -107,15 +107,14 @@ struct PostingsWire {
 impl From<Postings> for PostingsWire {
     fn from(p: Postings) -> Self {
         let mut prev = 0i64;
-        let doc_deltas = p
-            .0
-            .iter()
-            .map(|&(doc, _)| {
-                let delta = i64::from(doc) - prev;
-                prev = i64::from(doc);
-                delta
-            })
-            .collect();
+        let doc_deltas =
+            p.0.iter()
+                .map(|&(doc, _)| {
+                    let delta = i64::from(doc) - prev;
+                    prev = i64::from(doc);
+                    delta
+                })
+                .collect();
         Self {
             doc_deltas,
             scores: p.0.into_iter().map(|(_, s)| s).collect(),
@@ -241,14 +240,23 @@ mod tests {
 
     #[test]
     fn term_shard_roundtrip() {
-        let postings = Postings::new(vec![(5, 10), (900, 200), (3, 200), (4_000_000_000, 10), (0, 1)]);
+        let postings = Postings::new(vec![
+            (5, 10),
+            (900, 200),
+            (3, 200),
+            (4_000_000_000, 10),
+            (0, 1),
+        ]);
         assert_eq!(
             postings.as_slice(),
             [(3, 200), (900, 200), (5, 10), (4_000_000_000, 10), (0, 1)]
         );
         let shard = TermShard {
             generation: 7,
-            terms: BTreeMap::from([("freenet".into(), postings), ("empty".into(), Postings::default())]),
+            terms: BTreeMap::from([
+                ("freenet".into(), postings),
+                ("empty".into(), Postings::default()),
+            ]),
         };
         assert_eq!(decode::<TermShard>(&encode(&shard)).unwrap(), shard);
     }
@@ -268,7 +276,8 @@ mod tests {
                 (
                     3,
                     DocMeta {
-                        link: "freenet:E4m5WbaC4cdbpDjL82WfYUnrM9iMnfaaN8Tsn7UHPMjZ/index.html".into(),
+                        link: "freenet:E4m5WbaC4cdbpDjL82WfYUnrM9iMnfaaN8Tsn7UHPMjZ/index.html"
+                            .into(),
                         title: "Freenet".into(),
                         snippet: "Decentralized, censorship-resistant".into(),
                         kind: DocKind::Page,

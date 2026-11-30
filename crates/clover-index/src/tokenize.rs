@@ -48,13 +48,19 @@ mod tests {
 
     #[test]
     fn nfkc_fullwidth() {
-        assert_eq!(tokenize("ＦＲＥＥＮＥＴ ｓｅａｒｃｈ"), ["freenet", "search"]);
+        assert_eq!(
+            tokenize("ＦＲＥＥＮＥＴ ｓｅａｒｃｈ"),
+            ["freenet", "search"]
+        );
     }
 
     #[test]
     fn non_ascii_unstemmed_and_cjk() {
         assert_eq!(tokenize("Größe"), ["größe"]);
-        assert_eq!(tokenize("自由网络 search"), ["自", "由", "网", "络", "search"]);
+        assert_eq!(
+            tokenize("自由网络 search"),
+            ["自", "由", "网", "络", "search"]
+        );
         assert!(tokenize("").is_empty());
         assert!(tokenize("  — !! ").is_empty());
     }
