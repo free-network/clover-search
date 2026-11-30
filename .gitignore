@@ -9,3 +9,4 @@
 /data-crawl*.log
 /reprocess*.log
 /build*.json
+/publish*.log
