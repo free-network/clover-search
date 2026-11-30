@@ -297,6 +297,15 @@ River `Ai4VLoC2jGdhpcB2UU8VPo3efUoxjm1Ju9VKXqRC63Az` (room contract),
 `6qF2H5JRPBxbKC45UtPnzdDzyfsejYFW1UwDLGDU66mu` (chat delegate). Atlas
 publishes its own pointer (see its `FREENET.md`).
 
+**Node cache.** At the start of every crawl run (and every 30 minutes during
+a long run), the crawler asks our node for every contract it currently hosts:
+`NodeQuery::NodeDiagnostics` with `contract_keys` left empty returns them as
+`contract_states` (freenet-core `p2p_protoc.rs`, `collect_contract_states`).
+These are enqueued as seeds with `found_via = node-cache`. They include
+contracts the network routed through our node, so they reach well beyond our
+own links. (`NodeQuery::NeighborHostingInfo` would also list neighbours'
+contracts, but the node doesn't implement it yet.)
+
 `clover seeds add <id|link>` adds more seeds by hand.
 
 ## 8. Policy
