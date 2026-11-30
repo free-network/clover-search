@@ -195,6 +195,37 @@ const ENQUEUE: &str = "INSERT INTO contracts (id, depth, found_via, status) VALU
         next_fetch = CASE WHEN excluded.status = 'pending' AND status = 'dropped'
                           THEN NULL ELSE next_fetch END";
 
+/// [`ENQUEUE`] for ids rediscovered by reprocessing stored content: a dropped candidate
+/// found again, even only as a candidate, becomes a candidate due now (the crawl revives
+/// dropped ones on real links only, so repeated literals don't churn).
+const ENQUEUE_REDISCOVERED: &str = "INSERT INTO contracts (id, depth, found_via, status)
+     VALUES (?1, ?2, ?3, ?4)
+     ON CONFLICT (id) DO UPDATE SET
+        depth = min(depth, excluded.depth),
+        status = CASE WHEN excluded.status = 'pending' AND status IN ('candidate', 'dropped')
+                      THEN 'pending'
+                      WHEN status = 'dropped' THEN 'candidate'
+                      ELSE status END,
+        next_fetch = CASE WHEN status = 'dropped' THEN NULL ELSE next_fetch END";
+
+/// How [`Store::enqueue_unlinked`] treats ids already in the frontier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Revive {
+    /// The crawl: only a real link revives a dropped candidate.
+    OnLinks,
+    /// Reprocessing: any rediscovery revives a dropped candidate.
+    Always,
+}
+
+/// What an [`Store::enqueue_unlinked`] call did.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Enqueued {
+    /// Ids not in the frontier before.
+    pub added: usize,
+    /// Dropped candidates made due again.
+    pub revived: usize,
+}
+
 /// How many contracts point at a blob, as state or as code.
 const BLOB_REFS: &str = "SELECT (SELECT count(*) FROM contracts WHERE state_blob = ?1)
      + (SELECT count(*) FROM contracts WHERE code_blob = ?1)";
@@ -957,27 +988,56 @@ impl Store {
     /// Enqueue contracts one level below `src` (or revive them). Edges are recorded
     /// separately, with the processed data; ids found in a contract's code (shared by every
     /// instance) or derived from it (River rooms under a new room code hash) get none.
-    pub fn enqueue_unlinked(&mut self, src: &str, found: &[Discovered]) -> Result<()> {
+    pub fn enqueue_unlinked(
+        &mut self,
+        src: &str,
+        found: &[Discovered],
+        revive: Revive,
+    ) -> Result<Enqueued> {
+        let mut done = Enqueued::default();
         if found.is_empty() {
-            return Ok(());
+            return Ok(done);
         }
         let tx = self.conn.savepoint()?;
         let depth: u32 = tx.query_row("SELECT depth FROM contracts WHERE id = ?1", [src], |r| {
             r.get(0)
         })?;
         {
-            let mut enqueue = tx.prepare_cached(ENQUEUE)?;
+            let mut enqueue = tx.prepare_cached(match revive {
+                Revive::OnLinks => ENQUEUE,
+                Revive::Always => ENQUEUE_REDISCOVERED,
+            })?;
+            let mut status_of = tx.prepare_cached("SELECT status FROM contracts WHERE id = ?1")?;
             for d in found.iter().filter(|d| d.id != src) {
+                let before: Option<String> =
+                    status_of.query_row([&d.id], |r| r.get(0)).optional()?;
                 let status = if d.candidate {
                     Status::Candidate
                 } else {
                     Status::Pending
                 };
                 enqueue.execute(params![d.id, depth + 1, src, status.as_str()])?;
+                match before.as_deref() {
+                    None => done.added += 1,
+                    Some("dropped") if revive == Revive::Always || !d.candidate => {
+                        done.revived += 1
+                    }
+                    Some(_) => {}
+                }
             }
         }
         tx.commit()?;
-        Ok(())
+        Ok(done)
+    }
+
+    /// Every stored code blob, with the first contract (by id) that has it.
+    pub fn code_blobs(&self) -> Result<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT code_blob, min(id) FROM contracts WHERE code_blob IS NOT NULL
+             GROUP BY code_blob ORDER BY code_blob",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// The app that ships this code hash: the first site by confidence, then id. Its label
@@ -1528,8 +1588,12 @@ mod tests {
     fn frontier_order_and_discovery() {
         let mut s = Store::open_in_memory().unwrap();
         s.add_seed("A").unwrap();
-        s.enqueue_unlinked("A", &[discovered("Z", true), discovered("B", false)])
-            .unwrap();
+        s.enqueue_unlinked(
+            "A",
+            &[discovered("Z", true), discovered("B", false)],
+            Revive::OnLinks,
+        )
+        .unwrap();
         s.record_ok("A", 0, 100).unwrap();
         let due: Vec<_> = s.due(0, 10).unwrap().into_iter().map(|d| d.id).collect();
         assert_eq!(due, vec!["B", "Z"]);
@@ -1543,13 +1607,48 @@ mod tests {
         assert_eq!(due, vec!["B", "Z"]);
         assert_eq!(s.next_due_at().unwrap(), Some(50));
         // A real link revives a dropped candidate.
-        s.enqueue_unlinked("A", &[discovered("Z", false)]).unwrap();
+        s.enqueue_unlinked("A", &[discovered("Z", false)], Revive::OnLinks)
+            .unwrap();
         assert_eq!(s.status("Z").unwrap(), Some(Status::Pending));
 
         s.block_contract("B", "test").unwrap();
         let due: Vec<_> = s.due(0, 10).unwrap().into_iter().map(|d| d.id).collect();
         assert_eq!(due, vec!["Z"]);
         assert_eq!(s.due(100, 10).unwrap()[0].id, "A");
+    }
+
+    #[test]
+    fn only_reprocessing_revives_dropped_candidates_found_as_candidates() {
+        let mut s = Store::open_in_memory().unwrap();
+        s.add_seed("A").unwrap();
+        s.enqueue_unlinked("A", &[discovered("Z", true)], Revive::OnLinks)
+            .unwrap();
+        s.drop_candidate("Z", 50).unwrap();
+        let z = [discovered("Z", true)];
+        let done = s.enqueue_unlinked("A", &z, Revive::OnLinks).unwrap();
+        assert_eq!(done, Enqueued::default());
+        assert_eq!(s.status("Z").unwrap(), Some(Status::Dropped));
+        assert!(s.due(0, 10).unwrap().iter().all(|d| d.id != "Z"));
+        let done = s.enqueue_unlinked("A", &z, Revive::Always).unwrap();
+        assert_eq!(
+            done,
+            Enqueued {
+                added: 0,
+                revived: 1
+            }
+        );
+        assert_eq!(s.status("Z").unwrap(), Some(Status::Candidate));
+        assert!(s.due(0, 10).unwrap().iter().any(|d| d.id == "Z"));
+        let done = s
+            .enqueue_unlinked("A", &[discovered("N", true)], Revive::Always)
+            .unwrap();
+        assert_eq!(
+            done,
+            Enqueued {
+                added: 1,
+                revived: 0
+            }
+        );
     }
 
     #[test]

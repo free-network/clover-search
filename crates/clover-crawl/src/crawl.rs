@@ -27,7 +27,7 @@ use crate::reprocess;
 use crate::seeds::{Seeds, parse_id};
 use crate::sources::{self, replace_and_reindex, site_link_sources};
 use crate::store::{
-    Confidence, DocRow, Due, Method, ProcessedOutcome, Source, Status, Store, Stored,
+    Confidence, DocRow, Due, Method, ProcessedOutcome, Revive, Source, Status, Store, Stored,
 };
 use crate::text_index::{TextIndex, doc_kind_str};
 
@@ -426,6 +426,19 @@ pub(crate) struct Crawler<'a> {
     pub(crate) batch: bool,
     /// Index changes not committed yet (batch mode).
     pending: bool,
+    /// Set while reprocessing stored content: every id found is enqueued with
+    /// [`Revive::Always`], and counted here.
+    pub(crate) rediscovered: Option<Rediscovered>,
+}
+
+/// Ids found while reprocessing stored content.
+#[derive(Debug, Default)]
+pub(crate) struct Rediscovered {
+    /// Distinct ids seen.
+    pub seen: HashSet<String>,
+    pub added: usize,
+    /// Dropped candidates made due again.
+    pub revived: usize,
 }
 
 struct Applied<'a> {
@@ -477,7 +490,26 @@ impl<'a> Crawler<'a> {
             versions: Versions::CURRENT,
             batch: false,
             pending: false,
+            rediscovered: None,
         })
+    }
+
+    /// Enqueue the contracts `src` leads to (without edges): as the crawl does, or, while
+    /// reprocessing, reviving dropped candidates and counting.
+    pub(crate) fn enqueue(&mut self, src: &str, found: &[Discovered]) -> Result<()> {
+        match &mut self.rediscovered {
+            None => {
+                self.store.enqueue_unlinked(src, found, Revive::OnLinks)?;
+            }
+            Some(r) => {
+                let done = self.store.enqueue_unlinked(src, found, Revive::Always)?;
+                r.seen
+                    .extend(found.iter().filter(|d| d.id != src).map(|d| d.id.clone()));
+                r.added += done.added;
+                r.revived += done.revived;
+            }
+        }
+        Ok(())
     }
 
     /// Commit the index if anything was added to it since its last commit.
@@ -871,7 +903,7 @@ impl<'a> Crawler<'a> {
             app_code = extracted.app_code.len(),
             "processed"
         );
-        self.store.enqueue_unlinked(id, &extracted.discovered)?;
+        self.enqueue(id, &extracted.discovered)?;
         record(self.store, &kind)?;
         self.apply(
             Applied {
@@ -936,7 +968,7 @@ impl<'a> Crawler<'a> {
             let found = links::scan(id, &c.bytes).discovered;
             if !found.is_empty() {
                 info!(%id, ids = found.len(), "contract ids in new code");
-                self.store.enqueue_unlinked(id, &found)?;
+                self.store.enqueue_unlinked(id, &found, Revive::OnLinks)?;
             }
         }
         Ok(())
@@ -976,7 +1008,7 @@ impl<'a> Crawler<'a> {
                         candidate: false,
                     })
                     .collect();
-                self.store.enqueue_unlinked(id, &rooms)?;
+                self.enqueue(id, &rooms)?;
                 Extracted::default()
             }
             Kind::AtlasPointer => {
@@ -1350,6 +1382,8 @@ mod tests {
         /// Code hash per contract; default `CODE`.
         code_hashes: HashMap<String, String>,
         params: HashMap<String, Vec<u8>>,
+        /// Code bytes per contract; default `WASM`.
+        codes: HashMap<String, Vec<u8>>,
         calls: RefCell<Vec<(String, bool)>>,
         hosted: Vec<String>,
         /// Node outage: this many GETs, node-cache queries and probes (counted together)
@@ -1394,7 +1428,7 @@ mod tests {
                             .get(id)
                             .cloned()
                             .unwrap_or_else(|| "CODE".into()),
-                        bytes: WASM.to_vec(),
+                        bytes: self.codes.get(id).cloned().unwrap_or_else(|| WASM.to_vec()),
                         params: self.params.get(id).cloned().unwrap_or_default(),
                     }),
                 })),
@@ -1599,7 +1633,9 @@ mod tests {
     fn apply(e: &mut Env, id: &str, kind: Kind, state_hash: &str, ex: &Extracted) -> Stats {
         let mut c = Crawler::new(&mut e.store, &e.index, &e.blobs).unwrap();
         let now = unix_now();
-        c.store.enqueue_unlinked(id, &ex.discovered).unwrap();
+        c.store
+            .enqueue_unlinked(id, &ex.discovered, Revive::OnLinks)
+            .unwrap();
         c.store
             .record_ok(id, now, now + recrawl_interval(kind.name()).unwrap())
             .unwrap();
@@ -1948,6 +1984,87 @@ mod tests {
                 .borrow()
                 .iter()
                 .all(|(i, _)| POINTERS.contains(&i.as_str()))
+        );
+    }
+
+    /// Dropped candidates found again in reprocessed content or code are due again; others
+    /// stay on their weekly retry.
+    #[tokio::test]
+    async fn reprocess_reenqueues_ids_and_revives_dropped_candidates() {
+        let (a, in_state, in_code, elsewhere) = (id(1), id(50), id(51), id(52));
+        let mut e = env();
+        let mut node = fake_node();
+        e.store.add_seed(&a).unwrap();
+        node.states.insert(
+            a.clone(),
+            Some(format!("literal {in_state} here").into_bytes()),
+        );
+        node.codes
+            .insert(a.clone(), format!("\0asm {in_code}\0").into_bytes());
+        node.code_hashes.insert(a.clone(), "ACODE".into());
+        // Found as bare literals: candidates, which the node can't find.
+        node.states.insert(in_state.clone(), None);
+        node.states.insert(in_code.clone(), None);
+        e.crawl(&node).await;
+        // A dropped candidate nothing reprocessed names.
+        e.store
+            .enqueue_unlinked(
+                &a,
+                &[Discovered {
+                    id: elsewhere.clone(),
+                    candidate: true,
+                }],
+                Revive::OnLinks,
+            )
+            .unwrap();
+        let week = unix_now() + DROPPED_RETRY;
+        e.store.drop_candidate(&elsewhere, week).unwrap();
+        for x in [&in_state, &in_code, &elsewhere] {
+            assert_eq!(e.store.status(x).unwrap(), Some(Status::Dropped), "{x}");
+        }
+
+        let seeds = Seeds::default();
+        let stats = crate::reprocess::reprocess(
+            &mut e.store,
+            &e.index,
+            &e.blobs,
+            &seeds,
+            crate::reprocess::Scope::All,
+        )
+        .unwrap();
+        assert_eq!(stats.dropped_revived, 2);
+        assert_eq!(stats.ids_added, 0);
+        assert!(stats.ids_seen >= 2);
+        let due: Vec<String> = e
+            .store
+            .due(unix_now(), 100)
+            .unwrap()
+            .into_iter()
+            .map(|d| d.id)
+            .collect();
+        for x in [&in_state, &in_code] {
+            assert_eq!(e.store.status(x).unwrap(), Some(Status::Candidate), "{x}");
+            assert!(due.contains(x), "{x} due");
+        }
+        assert_eq!(e.store.status(&elsewhere).unwrap(), Some(Status::Dropped));
+        assert!(!due.contains(&elsewhere));
+        assert!(
+            e.store
+                .due(week, 100)
+                .unwrap()
+                .iter()
+                .any(|d| d.id == elsewhere)
+        );
+
+        // Still not found: back to the weekly retry.
+        e.crawl(&node).await;
+        assert_eq!(e.store.status(&in_state).unwrap(), Some(Status::Dropped));
+        assert!(
+            !e.store
+                .due(unix_now(), 100)
+                .unwrap()
+                .iter()
+                .any(|d| d.id == in_state)
         );
     }
 

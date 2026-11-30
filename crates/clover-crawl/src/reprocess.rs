@@ -38,9 +38,10 @@ use tracing::{info, warn};
 
 use crate::blobs::Blobs;
 use crate::classify::{self, Kind, Resolved, Versions, classify};
-use crate::crawl::{Crawler, Input, Outcome, POINTERS, Raw, extract_pure, unix_now};
+use crate::crawl::{Crawler, Input, Outcome, POINTERS, Raw, Rediscovered, extract_pure, unix_now};
 use crate::extract::delta;
 use crate::extract::freebird::FreebirdKind;
+use crate::extract::links;
 use crate::seeds::Seeds;
 use crate::sources;
 use crate::store::App;
@@ -53,6 +54,12 @@ pub struct Stats {
     /// Contracts whose extractor failed (logged); they have no processed data.
     pub failed: usize,
     pub docs_indexed: usize,
+    /// Distinct contract ids found in the content and code processed (all re-enqueued).
+    pub ids_seen: usize,
+    /// Of those, ids the frontier did not have.
+    pub ids_added: usize,
+    /// Of those, dropped candidates made due again.
+    pub dropped_revived: usize,
 }
 
 /// The step a contract of this kind is processed in (see the module docs).
@@ -110,6 +117,9 @@ pub(crate) fn reprocess_with(
     store.relax_processed_sync()?;
     let mut c = Crawler::new(store, index, blobs)?;
     c.versions = versions;
+    // Every id in the content is re-enqueued, reviving dropped candidates: catches ids
+    // lost to early drops.
+    c.rediscovered = Some(Rediscovered::default());
     let mut stats = Stats::default();
     c.known_sources(seeds)?;
     for pointer in POINTERS {
@@ -141,11 +151,42 @@ pub(crate) fn reprocess_with(
     let (processed, failed) = process_in_order(&mut c, work, now, parallel)?;
     stats.processed += processed;
     stats.failed += failed;
+    scan_code(&mut c)?;
     let n = sources::refresh_code_search(c.store, index, &c.writer)?;
     c.writer.commit()?;
     info!(contracts = n, "code-search sources derived");
     stats.docs_indexed = c.stats.docs_indexed;
+    let r = c
+        .rediscovered
+        .take()
+        .context("internal: rediscovery counts")?;
+    (stats.ids_seen, stats.ids_added, stats.dropped_revived) = (r.seen.len(), r.added, r.revived);
+    info!(
+        seen = stats.ids_seen,
+        added = stats.ids_added,
+        revived = stats.dropped_revived,
+        "contract ids in the reprocessed content and code enqueued"
+    );
     Ok(stats)
+}
+
+/// Scan every stored code blob for contract ids (the crawl scans code only the first time
+/// it sees it) and enqueue them, without edges, under the first contract (by id) that has
+/// that code, as the crawl does. The scans run in parallel.
+fn scan_code(c: &mut Crawler) -> Result<()> {
+    let code = c.store.code_blobs()?;
+    let blobs = c.blobs;
+    let found = code
+        .par_iter()
+        .map(|(blob, id)| Ok((id, links::scan(id, &blobs.get(blob)?).discovered)))
+        .collect::<Result<Vec<_>>>()?;
+    c.store.begin_batch()?;
+    for (id, found) in found {
+        c.enqueue(id, &found)?;
+    }
+    c.store.commit_batch()?;
+    info!(blobs = code.len(), "code scanned for contract ids");
+    Ok(())
 }
 
 /// Re-do, from their stored state, the contracts processed by an older classifier or
@@ -160,8 +201,22 @@ pub(crate) fn redo_outdated(c: &mut Crawler, now: i64) -> Result<(usize, usize)>
         contracts = work.len(),
         "re-doing contracts processed by older processor versions"
     );
-    let (processed, failed) = process_in_order(c, work, now, true)?;
-    info!(processed, failed, "outdated contracts re-done");
+    // Ids in the re-done content are re-enqueued as `reprocess` does.
+    c.rediscovered = Some(Rediscovered::default());
+    let done = process_in_order(c, work, now, true);
+    let r = c
+        .rediscovered
+        .take()
+        .context("internal: rediscovery counts")?;
+    let (processed, failed) = done?;
+    info!(
+        processed,
+        failed,
+        ids_seen = r.seen.len(),
+        ids_added = r.added,
+        dropped_revived = r.revived,
+        "outdated contracts re-done"
+    );
     Ok((processed + failed, failed))
 }
 

@@ -177,6 +177,18 @@ How it is implemented:
   dir and rebuilds everything. It writes to the crawl database only what
   processing always writes there: contracts it leads to are added to the
   frontier, the Atlas and Delta pointer floors and the Atlas index seed.
+* **Rediscovery.** Reprocessing (`reprocess` with or without `--force`, and
+  the processor-version pass at crawl start) puts every contract id found in
+  the content it processes back into the frontier, links and candidate
+  literals alike, to catch anything lost to early drops: a `dropped`
+  candidate found again, even only as a candidate, becomes a `candidate` due
+  now (lowest priority); if the node still can't find it, it goes back to its
+  weekly retry. The crawl keeps its rule (only a real link revives a dropped
+  candidate), so literals it keeps seeing don't churn. `reprocess` also scans
+  every stored code blob for ids (the crawl scans code only the first time it
+  sees it), enqueued without edges under the first contract (by id) with that
+  code, and reports the distinct ids seen, the ids newly added and the
+  dropped candidates revived.
 * **Parallel reprocessing.** The steps above are barriers. Within a step, rayon
   threads read and decompress the blobs, classify, and run the part of
   extraction that needs nothing from the store (`extract_pure`: every kind but
@@ -1040,6 +1052,17 @@ Smaller choices made during implementation and accepted in bulk
   at once (peak 1.2 GB RSS on the current data).
 * Re-aliasing and source re-indexing rewrite committed docs only, so in batch
   mode the index is committed first whenever they happen.
+
+**Rediscovery in reprocess** (2026-11-30, awaiting approval; §3)
+* The crawl-start processor-version pass revives dropped candidates too (it
+  re-extracts stored content, like `reprocess`), but does not rescan code
+  blobs; only the `reprocess` command does.
+* A code blob shared by several contracts is scanned once, its ids enqueued
+  under the first contract by id (depth of that contract + 1).
+* "Ids seen" counts distinct ids, the processed contracts' own excluded.
+* Only `dropped` rows are revived; `failed` contracts keep their back-off.
+* On a copy of the live data (2026-11-30): 2909 ids seen, 0 new, 143 of the
+  144 dropped candidates revived.
 
 **Operations (NixOS module, 2026-11-30, awaiting approval)**
 * System units with a configurable `user`, not user units or home-manager:
