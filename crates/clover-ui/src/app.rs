@@ -339,6 +339,14 @@ fn Footer(manifest: Option<Manifest>) -> Element {
                 None => rsx! { p { "The index manifest is fetched with your first search." } },
             }
             p { "Shards signed by " code { "{vk}" } }
+            p {
+                a {
+                    href: "https://github.com/free-network/clover-search",
+                    target: "_blank",
+                    rel: "noopener noreferrer",
+                    "Source on GitHub"
+                }
+            }
         }
     }
 }

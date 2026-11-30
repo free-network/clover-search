@@ -265,6 +265,7 @@ footer {
 }
 footer p { margin: 0.15rem 0; }
 footer code { overflow-wrap: anywhere; }
+footer a { color: var(--green); }
 
 @media (max-width: 34rem) {
   .top { flex-direction: column; align-items: stretch; gap: 0.6rem; }
