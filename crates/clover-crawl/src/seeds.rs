@@ -152,7 +152,7 @@ mod tests {
     fn repo_seed_file_loads() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../seeds.toml");
         let seeds = load(&path).unwrap();
-        assert_eq!(seeds.contracts.len(), 12);
+        assert_eq!(seeds.contracts.len(), 14);
         let has = |id: &str| seeds.contracts.iter().any(|c| c == id);
         assert!(has(&crate::extract::freenames::registry_id()));
         for dir in crate::extract::freebird::directory_ids() {
@@ -168,7 +168,7 @@ mod tests {
         ] {
             assert!(seeds.pointers.iter().any(|x| x == p), "{p}");
         }
-        assert_eq!(seeds.sources.len(), 5);
+        assert_eq!(seeds.sources.len(), 6);
         assert!(seeds.sources.contains(&(
             "CDC7PTxNxfaNnJ3RJs8UrNHTScpT2NTujhvUiwirVejE".to_string(),
             "https://github.com/scobru/freenames".to_string()

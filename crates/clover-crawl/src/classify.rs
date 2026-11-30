@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 use anyhow::Result;
 
 use crate::extract::freebird::{self, FreebirdKind};
-use crate::extract::{atlas, freenames, river, website};
+use crate::extract::{asocial, atlas, freenames, river, website};
 use crate::store::App;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +24,8 @@ pub enum Kind {
     FreenamesRegistry,
     FreenamesZone,
     Freebird(FreebirdKind),
+    /// An asocial record store (one code hash; which store comes from the parameters).
+    Asocial,
     RiverRoom,
     AtlasIndex,
     Unknown,
@@ -38,6 +40,7 @@ pub const FREENAMES_ZONE: &str = "freenames-zone";
 pub const FREEBIRD_DIRECTORY: &str = "freebird-directory";
 pub const FREEBIRD_FEED: &str = "freebird-feed";
 pub const FREEBIRD_INBOX: &str = "freebird-inbox";
+pub const ASOCIAL_STORE: &str = "asocial-store";
 pub const RIVER_ROOM: &str = "river-room";
 pub const ATLAS_INDEX: &str = "atlas-index";
 pub const UNKNOWN: &str = "unknown";
@@ -55,6 +58,7 @@ impl Kind {
             Kind::Freebird(FreebirdKind::Directory(_)) => FREEBIRD_DIRECTORY,
             Kind::Freebird(FreebirdKind::Feed(_)) => FREEBIRD_FEED,
             Kind::Freebird(FreebirdKind::Inbox(_)) => FREEBIRD_INBOX,
+            Kind::Asocial => ASOCIAL_STORE,
             Kind::RiverRoom => RIVER_ROOM,
             Kind::AtlasIndex => ATLAS_INDEX,
             Kind::Unknown => UNKNOWN,
@@ -117,6 +121,9 @@ pub fn classify(
     }
     if let Some(kind) = freebird::kind_of(code_hash) {
         return Ok(Kind::Freebird(kind));
+    }
+    if asocial::is_records(code_hash) {
+        return Ok(Kind::Asocial);
     }
     if resolved.river_room.as_deref() == Some(code_hash)
         || RIVER_LEGACY_ROOM_CODE_HASHES.iter().any(|h| h == code_hash)
@@ -185,6 +192,7 @@ mod tests {
             c("X", atlas::LEGACY_INDEX_CODE_HASHES[0], b""),
             Kind::AtlasIndex
         );
+        assert_eq!(c("X", &asocial::records_code_hash(), &web), Kind::Asocial);
         for (fb, hash) in freebird::code_hashes() {
             assert_eq!(c("X", &hash, &web), Kind::Freebird(fb));
         }

@@ -158,8 +158,8 @@ How it is implemented:
   them up there. A doc that disappears and comes back keeps its id.
 * **Reprocess order:** the River and Atlas pointers (from their stored state),
   then the `seeds.toml` River owners; then websites; the FreeNames registry;
-  zones; Freebird directories and inboxes; feeds; Atlas indexes; app-owned and
-  unknown contracts; River rooms last (an owner without stored params comes
+  zones; Freebird directories and inboxes; feeds; Atlas indexes; app-owned,
+  unknown and asocial contracts; River rooms last (an owner without stored params comes
   from invites anywhere). Each step goes by contract id. The `known` sources
   come from `seeds.toml` first; the `code-search` sources are derived from the
   cache at the end. Contracts whose extractor fails are logged and counted,
@@ -206,6 +206,7 @@ How it is implemented:
 
 1. Known code hashes. For River, resolve its pointer records. For Freebird,
    hash its vendored wasm, current generation and the `_v1` live generation.
+   For asocial, hash its vendored records contract.
 2. State layout: anything with the web container layout is a website.
 3. Anything else is `unknown`.
 
@@ -222,6 +223,7 @@ How it is implemented:
 | **freenames registry** | Nothing | Every claimed or pinned name's owner (the winning claim: lowest proof hash, pins first) → that persona's zone contract |
 | **freenames zone** | Nothing (records become **aliases**: the name `owner-name/record` is attached to the target contract and indexed with its docs) | Every record target. `freenet:<name>[/sub]` links in any content are resolved through the registry and zones |
 | **atlas index** | Nothing (Atlas's own summaries are not ours to republish) | Every entry's contract id |
+| **asocial store** (kind by the store's parameters) | Works store: one `Page` per listed work (title; kind word, description, tags; link `#work/<slot>`), unlisted works noindex, withdrawn ones nothing. Own store: the profile (`Profile`: name, about, public fields) and each playlist (`Page`: title, description). Discussion: one `Peep` per comment (text, author key, time), on works and on person pages alike, except deleted comments and those the page owner hid (with their answers). Directories, direct messages (`mailbox\0…`, never read) and other stores: nothing | Directory pointers, trusts and follows, comment authors, mentions and quotes, playlist works, linked works (downloads, trailers, moves, `asocial://` links) → each person's own store, page discussion and works stores, each work's discussion and sites. Links in every text |
 | **app-owned** (code hash in the app map, see below) | Kind `App`. The state is decoded as JSON or CBOR, and JSON embedded in strings is walked too. A collection of records (the root, or the dominant nested collection) becomes **one doc per record**, at most 5000 per contract with 20 KB text each; anything else becomes one doc. The title is the app name plus the first title-like string; field names like title/name/subject are used as hints. If nothing decodes, UTF-8 text runs of 4+ words are used. The link is the app's site | Link patterns found in the state |
 | **unknown** | Nothing | Byte scan for the same link patterns as websites |
 
@@ -240,6 +242,32 @@ bundle full of random keys can't flood the frontier.
 `ui/src/keys.rs` does it: `ContractKey::from_params_and_code(cbor(FeedParametersV1{author,..}), feed_contract.wasm)`.
 We depend on `freebird-core` (AGPL-3.0) for the wire types and vendor the
 wasm files listed in its `scripts/wasm-hashes.txt`.
+
+**asocial** ([porky11/asocial](https://gitlab.com/porky11/asocial), MIT OR
+Apache-2.0). Three pieces of frozen code: the site contract (a work, a
+person's pictures, the portal; web container layout, so sites are websites),
+the records contract (every catalog, discussion, profile and playlist) and
+the identity delegate. All record stores share the records contract's code
+hash (vendored `asocial_records_contract.wasm`, commit `44b6b92`); which store
+a contract is comes from its parameters (an optional owner, proof-of-work
+rules, a cap, the name), which the crawler keeps from the GET that returned
+the code, so an asocial store without stored parameters fails. The parameters
+must hash to the contract's id. Records are read with asocial's own crates
+(`asocial-records`, `-catalog`, `-thread`, `-profile`, `-playlist`, a git
+dependency pinned to the same commit), so formats, `hide:` records, deletions
+and withdrawals are read as asocial reads them. Every record is checked as the
+records contract checks it (signature for the store's name, owner, proof of
+work); records that fail are dropped with a warning. Store ids are derived
+from the parameters asocial's crates build (`directory\0<catalog>`,
+`works\0<catalog>` with the publisher as owner, `own`, `discussion\0<subject>`),
+site ids from the publisher, the title and every site contract generation
+(`SITE_GENERATIONS`). Docs link into the portal
+`BhhLhAiMAcZaSEJ31Zwri59D3F3E112DY6w3J51iLJT9` (`#work/<slot>`,
+`#person/<key>`, `#playlist/<owner>/<id>`, `…/<comment id>`); authors are
+base58 keys. The catalog `asocial` (the portal's) is the known catalog: its
+directory is seeded, and every person found gets a works store in it (and in
+the catalog of the store being read). Communities, lobbies, handlers and
+trophies are not read.
 
 **FreeNames** ([scobru/freenames](https://github.com/scobru/freenames)).
 The registry and zone states are JSON. Zone key = instance of the zone code
@@ -321,7 +349,9 @@ state format; it comes after the first release.
 **Opt-out.** A website opts out with `<meta name="robots" content="noindex">`
 in a page, or a `robots.txt` in its archive containing `Disallow: /`. A
 Freebird author opts out with `#noindex` in their profile bio. Opted-out
-content is not indexed, but its links are still followed.
+content is not indexed, but its links are still followed. asocial has no
+opt-out of its own: an unlisted work is noindex, and its site and discussion
+are not followed; a comment the page owner hid is not indexed.
 
 ## 4. Ranking
 
@@ -540,11 +570,15 @@ Every contract id found in the source trees, in `seeds.toml`:
 | `CDC7PTxNxfaNnJ3RJs8UrNHTScpT2NTujhvUiwirVejE` | FreeNames site (registry/zones derive from code hashes) | FreeNames docs |
 | `H95nuEskNdZkteREY4fVRVQyj3cjiG5iNJcQM64pFK8p` | unknown app (🌦️ link) | River official room description |
 | `HhGmKLAhGSpwUx46eTDnjxiAvaWtMSfMDQek8hwSUpnT` | FreeNames registry (names → owner personas → zones) | derived from the registry code hash and admin key (`freenames::registry_id`) |
+| `BhhLhAiMAcZaSEJ31Zwri59D3F3E112DY6w3J51iLJT9` | asocial portal (site; shows the catalog `asocial`) | asocial `README.md` |
+| `6bbcj4xCtDmKztYJrWrrrkvXMQXTrhyP75BzxjBRiUdv` | asocial catalog directory `asocial` (publishers → works, profiles, discussions) | derived from the records contract code hash and `directory_parameters("asocial")` (`asocial::directory_ids`) |
 | room owner `4uNUKFzZQCnzo4K2ecZ16cMsYEEfoaRS35z6exEsbvm4` | River Official room (name and description only); `[[river_room]]`, its room id follows the current room code hash | River `ui/src/short_handle.rs` |
 
 The Freebird directory ids are also derived in code
 (`freebird::directory_ids()`) and enqueued on every run, whatever
-`seeds.toml` says.
+`seeds.toml` says. The asocial directory id is derived in code as well
+(`asocial::directory_ids()`), but only enqueued through `seeds.toml`; a test
+checks it is there.
 
 Pointer records used to resolve current code hashes (`[[pointer]]`, not
 indexed; fetched at the start of every run, see §3 "Pointers"):
@@ -559,7 +593,7 @@ Known source repos (`[[source]]`, confidence high): River web container →
 `freenet/river`, Freebird web app → `skandragon/freenet-freebird`, FreeNames
 site → `scobru/freenames`, Atlas UI → `freenet/atlas`, freenet.org →
 `freenet/web` (named as the freenet.org site repo in freenet-core's
-`open_link.rs` and `operations.rs`).
+`open_link.rs` and `operations.rs`), asocial portal → `gitlab.com/porky11/asocial`.
 
 **Node cache.** At the start of every crawl run (and every 30 minutes during
 a long run), the crawler asks our node for every contract it currently hosts:
@@ -581,7 +615,7 @@ contracts, but the node doesn't implement it yet.)
   table (by contract or author) keeps spam and abuse out, and is applied at
   build time.
 * Licensing: `freebird-core` is AGPL-3.0 and `river-core` is LGPL-3.0, so the
-  crawler binary is AGPL-3.0. `clover-index` and `clover-ui` don't link
+  crawler binary is AGPL-3.0. asocial's crates are MIT OR Apache-2.0. `clover-index` and `clover-ui` don't link
   either crate and can be licensed separately.
 
 ## 9. Build order
@@ -736,3 +770,37 @@ Smaller choices made during implementation and accepted in bulk
 * The blocklist is applied by contract id when crawling, and by author when
   building.
 * `--once` stops when nothing is due.
+
+**asocial** (2026-11-30, awaiting approval)
+* asocial's own crates are a git dependency pinned to commit `44b6b92`
+  (rather than trimmed copies of the wire types as for Freebird): the
+  formats, hide and deletion rules and the store checks are theirs. It adds
+  a second ed25519-dalek (3.0) next to ours (2.2). Only the records contract
+  wasm is vendored; site generations come from the crate's
+  `SITE_GENERATIONS`.
+* One kind, `asocial-store`, for every store, re-crawled hourly; the store
+  type comes from the parameters, not the code hash.
+* An asocial store without stored parameters fails: no map from ids to
+  parameters is kept (Freebird keeps one for authors).
+* Known catalogs: `asocial` only (the live portal's). The command line's
+  default catalog `main` and the old single-store catalog `catalog\0asocial`
+  are not seeded.
+* Works are `Page` docs with the kind word (game, tool, picture, sound,
+  video, link), description and tags as text and the publication time as
+  `ts`; playlists are `Page` docs; comments are `Peep`s titled "Comment on
+  <work title>" or "Comment on the page of <key>". Authors are base58 keys,
+  not profile names (a name lives in another contract).
+* Unlisted works are noindex and their site and discussion are not
+  followed; withdrawn works give nothing but their move pointers.
+* Comments on person pages are indexed (the README calls that section
+  public). Comments the page owner hid, with their answers, are not; hides
+  in community stores are not read (communities are not read at all).
+* Reposts (a quote without text) give no doc; their quote is followed.
+* Profile text includes the public fields (`key: value`) except `asocial.*`
+  portal settings. Trusted and followed people are followed; blocked and
+  ignored ones are not.
+* Communities, lobbies, handlers, trophies, scores and account moves
+  (`successor:`) are not read. Direct messages and private stores are never
+  decoded.
+* No opt-out of asocial's own; the Freebird `#noindex` convention is not
+  applied to asocial profiles.
