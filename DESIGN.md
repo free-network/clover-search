@@ -113,6 +113,7 @@ Workspace crates (Rust; River and Freebird provide Rust types):
 | **freenames registry** | Nothing | Every claimed or pinned name's owner (the winning claim: lowest proof hash, pins first) → that persona's zone contract |
 | **freenames zone** | Nothing (records become **aliases**: the name `owner-name/record` is attached to the target contract and indexed with its docs) | Every record target. `freenet:<name>[/sub]` links in any content are resolved through the registry and zones |
 | **atlas index** | Nothing (Atlas's own summaries are not ours to republish) | Every entry's contract id |
+| **app-owned** (code hash in the app map, see below) | One doc per contract: the state decoded as JSON or CBOR with its human-readable strings indexed (keys used as field hints for the title), or else UTF-8 text runs of 4+ words. Title = app name + first strong string; link = the app's site | Link patterns found in the state |
 | **unknown** | Nothing | Byte scan for the same link patterns as websites |
 
 **Candidates.** Bare base58 matches go into the frontier at low priority with
@@ -145,6 +146,18 @@ stored as `sources(contract_id, repo_url, method, confidence)`, found by:
 The best source is shown as a badge on results, and the repo's owner/name is
 indexed with the site's docs, so a search for `scobru` finds that person's
 sites.
+
+**Apps without source (e.g. Freefold `BQSfdAxj…`).** Many apps ship their
+contract wasm inside their site archive (Freefold has `community_shard.wasm`,
+`thread_shard.wasm`, `user_shard.wasm`, …) and derive content addresses at
+runtime. The website extractor hashes every `.wasm` in an archive with BLAKE3,
+which is Freenet's code hash, and records `app_code(code_hash, site_id, file)`.
+Any contract whose code hash is in that table is attributed to that app and
+goes through the *app-owned* generic extractor. It is reached through links
+or through the node cache. Code hashes the app's JavaScript lists explicitly
+(older generations) are attributed the same way, at lower confidence. This
+works for any app with no custom extractor. Quality varies, and a dedicated
+extractor replaces it where one exists.
 
 **Delta sites.** Delta sites are not separate contracts: every Delta site is
 served by the same container, `EqJ5…`, and addressed as `(app, resource)`
