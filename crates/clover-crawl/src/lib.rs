@@ -1,9 +1,11 @@
 //! Crawler: frontier, fetcher, extractors, store.
 
+pub mod build;
 pub mod classify;
 pub mod crawl;
 pub mod extract;
 pub mod node;
+pub mod publish;
 pub mod seeds;
 pub mod store;
 pub mod text_index;

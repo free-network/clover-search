@@ -8,9 +8,11 @@ license = "AGPL-3.0-or-later"
 anyhow.workspace = true
 blake3 = "1.8.8"
 bs58 = "0.5"
-clover-index.workspace = true
+clover-index = { workspace = true, features = ["build"] }
+ed25519-dalek = "2.2"
 freenet-stdlib = { version = "0.12.2", features = ["net"] }
 futures = "0.3.34"
+getrandom = "0.3"
 hex = "0.4"
 regex = "1"
 rusqlite = { version = "0.43", features = ["bundled"] }
