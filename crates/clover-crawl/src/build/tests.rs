@@ -138,7 +138,14 @@ pub(crate) fn crawl() -> Crawl {
     }
     // In tantivy, but the store has no row for it (like a noindex doc).
     index
-        .upsert(&w, 999, "A", &doc("A/hidden", "Freenet", "freenet", None), &[], &[])
+        .upsert(
+            &w,
+            999,
+            "A",
+            &doc("A/hidden", "Freenet", "freenet", None),
+            &[],
+            &[],
+        )
         .unwrap();
     w.commit().unwrap();
     drop(store);
