@@ -197,6 +197,13 @@ How it is implemented:
   command that opens the crawl database refuses to start while
   `data/clover.sqlite` exists and `data/crawl/crawl.sqlite` does not.
 
+**Reprocess refills the frontier.** Reprocess re-enqueues every contract id
+found in content (links and candidate literals) and in every stored code
+blob. A `dropped` id that turns up again during reprocess becomes a due
+candidate again, getting one fresh try before going back to the weekly retry.
+This catches ids lost to early drops (user decision, 2026-11-30). The live
+crawl still revives dropped ids only for real links.
+
 **Processor versions (automatic re-detection).** Each contract in
 `processed.sqlite` records the processor version it was handled with: one
 constant for classification, plus one per extractor kind, bumped whenever that
