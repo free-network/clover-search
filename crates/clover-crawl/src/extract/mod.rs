@@ -31,13 +31,7 @@ pub struct Doc {
     pub noindex: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum DocKind {
-    Page,
-    Peep,
-    Profile,
-    Room,
-}
+pub use clover_index::DocKind;
 
 /// A contract instance id (base58) found while extracting.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
