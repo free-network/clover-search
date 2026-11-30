@@ -111,7 +111,7 @@ pub fn App() -> Element {
     let mut partial = use_signal(|| None::<(String, usize, Search)>);
     // The unfinished last word expands to all its completions, not only the most
     // frequent ("Show all words starting with …"); a new search resets it.
-    let mut all_words = use_signal(|| false);
+    let mut all_words = use_signal(|| link::hash_all(&initial_hash));
     // Bumped on every keystroke and search: a completion fetch started for an
     // older value is dropped.
     let mut typed = use_signal(|| 0u64);
@@ -140,6 +140,10 @@ pub fn App() -> Element {
             let p = link::hash_page(&hash);
             if *page.peek() != p {
                 page.set(p);
+            }
+            let all = link::hash_all(&hash);
+            if *all_words.peek() != all {
+                all_words.set(all);
             }
             if *query.peek() != q {
                 draft.set(q.clone());
@@ -232,6 +236,7 @@ pub fn App() -> Element {
         set_hash(&link::state_hash(
             &query.peek(),
             *page.peek(),
+            *all_words.peek(),
             t.hash_value().as_deref(),
         ));
         trust_problems.set(vec![]);
@@ -249,6 +254,7 @@ pub fn App() -> Element {
         set_hash(&link::state_hash(
             &q,
             1,
+            false,
             trust.peek().hash_value().as_deref(),
         ));
         if *query.peek() == q && *page.peek() == 1 {
@@ -265,6 +271,7 @@ pub fn App() -> Element {
         set_hash(&link::state_hash(
             &query.peek(),
             p,
+            *all_words.peek(),
             trust.peek().hash_value().as_deref(),
         ));
         page.set(p);
@@ -412,7 +419,7 @@ pub fn App() -> Element {
                     onclick: move |e| {
                         e.prevent_default();
                         help.set(false);
-                        set_hash(&link::state_hash("", 1, trust.peek().hash_value().as_deref()));
+                        set_hash(&link::state_hash("", 1, false, trust.peek().hash_value().as_deref()));
                         typed += 1;
                         suggestions.write().close();
                         draft.set(String::new());
@@ -508,7 +515,17 @@ pub fn App() -> Element {
                                     names: names.clone(),
                                     idx: trust.read().hash_value(),
                                     on_page: go_page,
-                                    on_all_words: move |_| all_words.set(true),
+                                    all: all_words(),
+                                    on_all_words: move |_| {
+                                        set_hash(&link::state_hash(
+                                            &query.peek(),
+                                            1,
+                                            true,
+                                            trust.peek().hash_value().as_deref(),
+                                        ));
+                                        page.set(1);
+                                        all_words.set(true);
+                                    },
                                 }
                             },
                             _ => rsx! { Progress { bar: progress(), names: names.clone() } },
@@ -527,7 +544,17 @@ pub fn App() -> Element {
                                     names: names.clone(),
                                     idx: trust.read().hash_value(),
                                     on_page: go_page,
-                                    on_all_words: move |_| all_words.set(true),
+                                    all: all_words(),
+                                    on_all_words: move |_| {
+                                        set_hash(&link::state_hash(
+                                            &query.peek(),
+                                            1,
+                                            true,
+                                            trust.peek().hash_value().as_deref(),
+                                        ));
+                                        page.set(1);
+                                        all_words.set(true);
+                                    },
                                 }
                             },
                         },
@@ -685,6 +712,7 @@ fn Results(
     query: String,
     names: Vec<String>,
     idx: Option<String>,
+    all: bool,
     on_page: EventHandler<usize>,
     on_all_words: EventHandler<MouseEvent>,
 ) -> Element {
@@ -770,7 +798,7 @@ fn Results(
                     " — only the {EXPAND_TOP} most frequent of them were searched; {search.more_completions} more are left out."
                 }
             }
-            Pager { page: search.page, pages: search.pages, query, idx, on_page }
+            Pager { page: search.page, pages: search.pages, query, idx, all, on_page }
         }
     }
 }
@@ -783,13 +811,14 @@ fn Pager(
     pages: usize,
     query: String,
     idx: Option<String>,
+    all: bool,
     on_page: EventHandler<usize>,
 ) -> Element {
     let items = page_items(page, pages);
     if items.is_empty() {
         return rsx! {};
     }
-    let href = |p: usize| link::state_hash(&query, p, idx.as_deref());
+    let href = |p: usize| link::state_hash(&query, p, all, idx.as_deref());
     let step = |p: usize, label: &'static str, rel: &'static str, enabled: bool| {
         if enabled {
             rsx! {
@@ -1216,7 +1245,7 @@ fn TypeChips(query: String, on_change: EventHandler<String>) -> Element {
 /// An example query on the tips page: a link that runs it.
 #[component]
 fn Example(q: &'static str, idx: Option<String>, run_query: EventHandler<String>) -> Element {
-    let href = link::state_hash(q, 1, idx.as_deref());
+    let href = link::state_hash(q, 1, false, idx.as_deref());
     rsx! {
         a {
             class: "example",
@@ -1319,7 +1348,7 @@ fn Help(
                 for a in apps.iter() {
                     {
                         let q = format!("type:{a}");
-                        let href = link::state_hash(&q, 1, idx.as_deref());
+                        let href = link::state_hash(&q, 1, false, idx.as_deref());
                         rsx! {
                             a {
                                 key: "{a}",

@@ -1595,3 +1595,7 @@ approved as built:
   at 256 KB of CBOR.
 * **Dependency:** `chunk-contract` and `signed-shard-contract` from
   freenet-shared trunk `0a03cbe` (`Cargo.lock`).
+
+* "Show all words starting with …" is kept in the URL as `&all=1`, next to
+  `q`, `p` and `idx`, so reloads and shared links keep the full expansion. A
+  new search drops it (user decision 2026-11-30).

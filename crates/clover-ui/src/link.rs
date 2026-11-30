@@ -90,10 +90,12 @@ pub fn query_hash(q: &str) -> String {
     format!("#q={}", encode(q))
 }
 
-/// The URL hash for a query, its results page (1-based) and the trust list's
-/// `idx=` value (DESIGN §6 "Several indexes"): `#q=…&p=…&idx=…`, leaving out an
-/// empty part and page 1 (and the page when there is no query), `#` if all are.
-pub fn state_hash(q: &str, page: usize, idx: Option<&str>) -> String {
+/// The URL hash for a query, its results page (1-based), whether the unfinished
+/// last word expands to all its completions ("Show all words starting with …")
+/// and the trust list's `idx=` value (DESIGN §6 "Several indexes"):
+/// `#q=…&p=…&all=1&idx=…`, leaving out an empty part, page 1 and `all` off (and
+/// the page and `all` when there is no query), `#` if all are.
+pub fn state_hash(q: &str, page: usize, all: bool, idx: Option<&str>) -> String {
     let mut hash = if q.is_empty() {
         "#".to_owned()
     } else {
@@ -101,6 +103,9 @@ pub fn state_hash(q: &str, page: usize, idx: Option<&str>) -> String {
     };
     if !q.is_empty() && page > 1 {
         hash += &format!("&p={page}");
+    }
+    if !q.is_empty() && all {
+        hash += "&all=1";
     }
     if let Some(idx) = idx {
         hash += if q.is_empty() { "idx=" } else { "&idx=" };
@@ -137,6 +142,12 @@ pub fn hash_page(hash: &str) -> usize {
         .and_then(|p| p.parse::<usize>().ok())
         .filter(|&p| p > 0)
         .unwrap_or(1)
+}
+
+/// Whether a URL hash asks for every completion of the unfinished last word
+/// (`all=1`).
+pub fn hash_all(hash: &str) -> bool {
+    hash_param(hash, "all") == Some("1")
 }
 
 /// The raw (still encoded) value of `key=` in a URL hash.
@@ -309,10 +320,10 @@ mod tests {
 
     #[test]
     fn state_hash_parts() {
-        assert_eq!(state_hash("", 1, None), "#");
-        assert_eq!(state_hash("a b", 1, None), "#q=a%20b");
-        assert_eq!(state_hash("", 1, Some("X,Y")), "#idx=X,Y");
-        let h = state_hash("a&b", 1, Some("X:l%2C"));
+        assert_eq!(state_hash("", 1, false, None), "#");
+        assert_eq!(state_hash("a b", 1, false, None), "#q=a%20b");
+        assert_eq!(state_hash("", 1, false, Some("X,Y")), "#idx=X,Y");
+        let h = state_hash("a&b", 1, false, Some("X:l%2C"));
         assert_eq!(h, "#q=a%26b&idx=X:l%2C");
         assert_eq!(hash_query(&h).as_deref(), Some("a&b"));
         assert_eq!(hash_param(&h, "idx"), Some("X:l%2C"));
@@ -323,17 +334,23 @@ mod tests {
     /// comes back out; page 1 (a new query) is the hash without `p=`.
     #[test]
     fn page_in_the_hash() {
-        let h = state_hash("p=2 & more", 3, Some("X:l"));
+        let h = state_hash("p=2 & more", 3, false, Some("X:l"));
         assert_eq!(h, "#q=p%3D2%20%26%20more&p=3&idx=X:l");
         assert_eq!(hash_page(&h), 3);
         assert_eq!(hash_query(&h).as_deref(), Some("p=2 & more"));
         assert_eq!(hash_param(&h, "idx"), Some("X:l"));
         // A new query starts on page 1: no `p=`, read back as 1.
-        let fresh = state_hash("other", 1, Some("X:l"));
+        let fresh = state_hash("other", 1, false, Some("X:l"));
         assert!(!fresh.contains("&p="));
         assert_eq!(hash_page(&fresh), 1);
         // No query, no page.
-        assert_eq!(state_hash("", 4, None), "#");
+        assert_eq!(state_hash("", 4, false, None), "#");
+        // "Show all words" survives reloads and shared links; a page 1 search drops it.
+        let h = state_hash("freen", 2, true, Some("X"));
+        assert_eq!(h, "#q=freen&p=2&all=1&idx=X");
+        assert!(hash_all(&h));
+        assert!(!hash_all(&state_hash("freen", 1, false, None)));
+        assert_eq!(state_hash("", 1, true, None), "#");
         for bad in ["#q=a&p=0", "#q=a&p=-1", "#q=a&p=x", "#q=a&p=", "#q=a"] {
             assert_eq!(hash_page(bad), 1, "{bad}");
         }

@@ -230,7 +230,7 @@ mod tests {
         let value = t.hash_value().unwrap();
         assert_eq!(value.matches(',').count(), 1);
         assert!(!value.contains(['&', '#', ' ']));
-        let hash = link::state_hash("some query", 2, Some(&value));
+        let hash = link::state_hash("some query", 2, false, Some(&value));
         let (back, problems) = TrustList::from_hash(vk(1), &hash);
         assert_eq!(back, t);
         assert!(problems.is_empty());
