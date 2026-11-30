@@ -5,6 +5,12 @@ Freenet node. It GETs signed index shards over the node's WebSocket API,
 verifies them against the publisher key compiled into it, and ranks in the
 browser (DESIGN §6).
 
+Besides the compiled-in publisher, the user can add other publishers' keys in
+the settings panel (gear icon); every index is searched and the results are
+merged (DESIGN §6 "Several indexes"). The list is kept in the URL hash
+(`#q=…&idx=<vk>[:<label>],…`), since the node's sandboxed iframe has no
+storage: bookmark the page to keep it.
+
 ## Build configuration
 
 Two values are compiled in. Both are **base58** (Bitcoin alphabet, the way
