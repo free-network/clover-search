@@ -1,5 +1,6 @@
 //! Crawl state in SQLite: frontier, contracts, doc ids, link graph, blocklist.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -89,6 +90,42 @@ static MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
             persona TEXT NOT NULL
         );",
         ),
+        // Freebird feed/inbox authors, River room owners, pointer anti-rollback floors,
+        // source repos and the GitHub code search cache.
+        M::up(
+            "CREATE TABLE freebird_authors (
+            contract_id TEXT PRIMARY KEY NOT NULL,
+            author TEXT NOT NULL
+        );
+
+        CREATE TABLE river_rooms (
+            room_id TEXT PRIMARY KEY NOT NULL,
+            owner_vk TEXT NOT NULL
+        );
+        CREATE INDEX river_rooms_owner ON river_rooms (owner_vk);
+
+        CREATE TABLE pointer_floors (
+            pointer_id TEXT PRIMARY KEY NOT NULL,
+            version INTEGER NOT NULL,
+            code_hash TEXT NOT NULL
+        );
+
+        CREATE TABLE sources (
+            contract_id TEXT NOT NULL,
+            repo_url TEXT NOT NULL,
+            method TEXT NOT NULL
+                CHECK (method IN ('known', 'code-search', 'atlas', 'site-links')),
+            confidence TEXT NOT NULL CHECK (confidence IN ('high', 'medium', 'low')),
+            PRIMARY KEY (contract_id, repo_url, method)
+        ) WITHOUT ROWID;
+        CREATE INDEX sources_method ON sources (method);
+
+        CREATE TABLE code_search (
+            contract_id TEXT PRIMARY KEY NOT NULL,
+            searched_at INTEGER NOT NULL,
+            result_json TEXT NOT NULL
+        );",
+        ),
     ])
 });
 
@@ -104,6 +141,23 @@ const ENQUEUE: &str = "INSERT INTO contracts (id, depth, found_via, status) VALU
 /// How many contracts point at a blob, as state or as code.
 const BLOB_REFS: &str = "SELECT (SELECT count(*) FROM contracts WHERE state_blob = ?1)
      + (SELECT count(*) FROM contracts WHERE code_blob = ?1)";
+
+const DUE_COLUMNS: &str = "id, code_hash, state_hash, kind, depth, status, failures, state_blob";
+
+fn due_row(r: &rusqlite::Row) -> rusqlite::Result<Result<Due>> {
+    let status: String = r.get(5)?;
+    let due = Due {
+        id: r.get(0)?,
+        code_hash: r.get(1)?,
+        state_hash: r.get(2)?,
+        kind: r.get(3)?,
+        depth: r.get(4)?,
+        status: Status::Pending,
+        failures: r.get(6)?,
+        state_blob: r.get(7)?,
+    };
+    Ok(Status::parse(&status).map(|status| Due { status, ..due }))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
@@ -181,6 +235,77 @@ pub struct FetchOutcome<'a> {
     pub app_code: &'a [AppCode],
 }
 
+/// How a source repo was found; declaration order is the preference order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Method {
+    /// `[[source]]` in `seeds.toml`.
+    Known,
+    /// GitHub code search for the contract id.
+    CodeSearch,
+    /// An Atlas entry's code-host URL.
+    Atlas,
+    /// Code-host links on the site itself.
+    SiteLinks,
+}
+
+impl Method {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Method::Known => "known",
+            Method::CodeSearch => "code-search",
+            Method::Atlas => "atlas",
+            Method::SiteLinks => "site-links",
+        }
+    }
+
+    fn parse(s: &str) -> Result<Self> {
+        Ok(match s {
+            "known" => Method::Known,
+            "code-search" => Method::CodeSearch,
+            "atlas" => Method::Atlas,
+            "site-links" => Method::SiteLinks,
+            other => bail!("unknown source method {other:?}"),
+        })
+    }
+}
+
+/// Declaration order is the preference order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Confidence {
+    High,
+    Medium,
+    Low,
+}
+
+impl Confidence {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Confidence::High => "high",
+            Confidence::Medium => "medium",
+            Confidence::Low => "low",
+        }
+    }
+
+    fn parse(s: &str) -> Result<Self> {
+        Ok(match s {
+            "high" => Confidence::High,
+            "medium" => Confidence::Medium,
+            "low" => Confidence::Low,
+            other => bail!("unknown source confidence {other:?}"),
+        })
+    }
+}
+
+/// A source repo of a contract (`sources` table).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Source {
+    pub contract_id: String,
+    /// Normalized by `links::normalize_code_url`: `https://<host>/<owner>/<repo>`.
+    pub repo_url: String,
+    pub method: Method,
+    pub confidence: Confidence,
+}
+
 /// The app a code hash is attributed to (see `app_code`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct App {
@@ -243,35 +368,24 @@ impl Store {
 
     /// Contracts due at `now`, best first: seeds, then linked before candidates, then shallow first.
     pub fn due(&self, now: i64, limit: usize) -> Result<Vec<Due>> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT id, code_hash, state_hash, kind, depth, status, failures, state_blob FROM contracts
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT {DUE_COLUMNS} FROM contracts
              WHERE status != 'dropped'
                AND (next_fetch IS NULL OR next_fetch <= ?1)
                AND id NOT IN (SELECT contract_id FROM blocklist WHERE contract_id IS NOT NULL)
              ORDER BY seed DESC, status = 'candidate', depth, next_fetch NULLS FIRST
-             LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(params![now, limit as i64], |r| {
-            Ok((
-                Due {
-                    id: r.get(0)?,
-                    code_hash: r.get(1)?,
-                    state_hash: r.get(2)?,
-                    kind: r.get(3)?,
-                    depth: r.get(4)?,
-                    status: Status::Pending,
-                    failures: r.get(6)?,
-                    state_blob: r.get(7)?,
-                },
-                r.get::<_, String>(5)?,
-            ))
-        })?;
-        rows.map(|row| {
-            let (mut due, status) = row?;
-            due.status = Status::parse(&status)?;
-            Ok(due)
-        })
-        .collect()
+             LIMIT ?2"
+        ))?;
+        let rows = stmt.query_map(params![now, limit as i64], due_row)?;
+        rows.map(|row| row?).collect()
+    }
+
+    /// The frontier entry of one contract, due or not.
+    pub fn due_entry(&self, id: &str) -> Result<Option<Due>> {
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT {DUE_COLUMNS} FROM contracts WHERE id = ?1"
+        ))?;
+        stmt.query_row([id], due_row).optional()?.transpose()
     }
 
     /// Earliest scheduled fetch among contracts that are not due yet (blocklisted ones excluded).
@@ -533,9 +647,10 @@ impl Store {
             .optional()?)
     }
 
-    /// Enqueue contracts found in `src`'s code, one level below it. No edges: the code is
-    /// shared by every instance and is not a link made by this contract.
-    pub fn enqueue_from_code(&mut self, src: &str, found: &[Discovered]) -> Result<()> {
+    /// Enqueue contracts one level below `src` without recording edges from it: ids found in
+    /// its code (shared by every instance, not a link made by this contract) or derived from
+    /// it (River rooms under a new room code hash).
+    pub fn enqueue_unlinked(&mut self, src: &str, found: &[Discovered]) -> Result<()> {
         let tx = self.conn.transaction()?;
         let depth: u32 = tx.query_row("SELECT depth FROM contracts WHERE id = ?1", [src], |r| {
             r.get(0)
@@ -635,6 +750,242 @@ impl Store {
             "UPDATE contracts SET next_fetch = ?2, state_hash = NULL WHERE kind = ?1",
             params![kind, now],
         )?)
+    }
+
+    /// Pending contract (not a seed) for a pointer record, fetched at the start of every run.
+    pub fn add_pointer(&self, id: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO contracts (id, depth, found_via, status) VALUES (?1, 0, 'pointer', 'pending')
+             ON CONFLICT (id) DO UPDATE SET
+                depth = 0,
+                status = CASE WHEN status IN ('candidate', 'dropped') THEN 'pending' ELSE status END",
+            [id],
+        )?;
+        Ok(())
+    }
+
+    /// The author (hex) of a Freebird feed or inbox, as learnt from a directory, inbox, feed
+    /// or the contract's parameters.
+    pub fn freebird_author(&self, contract_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT author FROM freebird_authors WHERE contract_id = ?1",
+                [contract_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// `(contract_id, author hex)` pairs. The id is derived from the author, so an existing
+    /// row is never changed.
+    pub fn add_freebird_authors(&mut self, rows: &[(String, String)]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut ins = tx.prepare_cached(
+                "INSERT INTO freebird_authors VALUES (?1, ?2)
+                 ON CONFLICT (contract_id) DO NOTHING",
+            )?;
+            for (id, author) in rows {
+                ins.execute(params![id, author])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Owner verifying key (base58) of a River room.
+    pub fn river_room_owner(&self, room_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT owner_vk FROM river_rooms WHERE room_id = ?1",
+                [room_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// `(room_id, owner_vk base58)` pairs.
+    pub fn add_river_rooms(&mut self, rows: &[(String, String)]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut ins = tx.prepare_cached(
+                "INSERT INTO river_rooms VALUES (?1, ?2) ON CONFLICT (room_id) DO NOTHING",
+            )?;
+            for (room, owner) in rows {
+                ins.execute(params![room, owner])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Every known River room owner (base58), sorted.
+    pub fn river_owners(&self) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT DISTINCT owner_vk FROM river_rooms ORDER BY owner_vk")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// `(version, code_hash)` of the last record a pointer resolved to.
+    pub fn pointer_floor(&self, pointer_id: &str) -> Result<Option<(u32, [u8; 32])>> {
+        let row: Option<(u32, String)> = self
+            .conn
+            .query_row(
+                "SELECT version, code_hash FROM pointer_floors WHERE pointer_id = ?1",
+                [pointer_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        row.map(|(v, h)| {
+            let hash: [u8; 32] = hex::decode(&h)
+                .ok()
+                .and_then(|b| b.try_into().ok())
+                .with_context(|| format!("pointer floor of {pointer_id}: bad code hash {h:?}"))?;
+            Ok((v, hash))
+        })
+        .transpose()
+    }
+
+    /// Raise a pointer's anti-rollback floor. Lowering it is refused: the resolver never
+    /// accepts a record below the floor, so a lower version here is a bug.
+    pub fn set_pointer_floor(
+        &self,
+        pointer_id: &str,
+        version: u32,
+        code_hash: &[u8; 32],
+    ) -> Result<()> {
+        if let Some((old, _)) = self.pointer_floor(pointer_id)?
+            && old > version
+        {
+            bail!("pointer {pointer_id}: floor would go back from version {old} to {version}");
+        }
+        self.conn.execute(
+            "INSERT INTO pointer_floors VALUES (?1, ?2, ?3)
+             ON CONFLICT (pointer_id) DO UPDATE SET
+                version = excluded.version, code_hash = excluded.code_hash",
+            params![pointer_id, version, hex::encode(code_hash)],
+        )?;
+        Ok(())
+    }
+
+    /// Replace the sources found by `method`: for one contract when `contract_id` is given,
+    /// else every source of that method. Returns the contracts whose rows were touched
+    /// (before or after), so the caller can re-index the ones whose best source changed.
+    pub fn replace_sources(
+        &mut self,
+        method: Method,
+        contract_id: Option<&str>,
+        rows: &[Source],
+    ) -> Result<BTreeSet<String>> {
+        let tx = self.conn.transaction()?;
+        let mut touched = BTreeSet::new();
+        {
+            let mut old = tx.prepare_cached(
+                "SELECT DISTINCT contract_id FROM sources
+                 WHERE method = ?1 AND (?2 IS NULL OR contract_id = ?2)",
+            )?;
+            for id in old.query_map(params![method.as_str(), contract_id], |r| r.get(0))? {
+                touched.insert(id?);
+            }
+        }
+        tx.execute(
+            "DELETE FROM sources WHERE method = ?1 AND (?2 IS NULL OR contract_id = ?2)",
+            params![method.as_str(), contract_id],
+        )?;
+        {
+            let mut ins =
+                tx.prepare_cached("INSERT OR IGNORE INTO sources VALUES (?1, ?2, ?3, ?4)")?;
+            for r in rows {
+                if r.method != method || contract_id.is_some_and(|c| c != r.contract_id) {
+                    bail!("source {r:?} does not belong to this replacement");
+                }
+                ins.execute(params![
+                    r.contract_id,
+                    r.repo_url,
+                    r.method.as_str(),
+                    r.confidence.as_str()
+                ])?;
+                touched.insert(r.contract_id.clone());
+            }
+        }
+        tx.commit()?;
+        Ok(touched)
+    }
+
+    /// Sources of one contract (or of all), best first per contract.
+    pub fn sources(&self, contract_id: Option<&str>) -> Result<Vec<Source>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT contract_id, repo_url, method, confidence FROM sources
+             WHERE ?1 IS NULL OR contract_id = ?1
+             ORDER BY contract_id,
+                CASE confidence WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END,
+                CASE method WHEN 'known' THEN 0 WHEN 'code-search' THEN 1
+                            WHEN 'atlas' THEN 2 ELSE 3 END,
+                repo_url",
+        )?;
+        let rows = stmt.query_map([contract_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (contract_id, repo_url, method, confidence) = row?;
+            Ok(Source {
+                contract_id,
+                repo_url,
+                method: Method::parse(&method)?,
+                confidence: Confidence::parse(&confidence)?,
+            })
+        })
+        .collect()
+    }
+
+    /// Highest confidence, then method order known > code-search > atlas > site-links.
+    pub fn best_source(&self, contract_id: &str) -> Result<Option<Source>> {
+        Ok(self.sources(Some(contract_id))?.into_iter().next())
+    }
+
+    /// Website contracts (sites and app sites) with no code search since `searched_before`:
+    /// never searched first, then seeds and shallow ones.
+    pub fn code_search_due(&self, searched_before: i64, limit: usize) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT c.id FROM contracts c LEFT JOIN code_search s ON s.contract_id = c.id
+             WHERE c.kind = 'website' AND c.status = 'ok'
+               AND (s.searched_at IS NULL OR s.searched_at < ?1)
+             ORDER BY s.searched_at NULLS FIRST, c.seed DESC, c.depth, c.id
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![searched_before, limit as i64], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn record_code_search(&self, contract_id: &str, now: i64, result_json: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO code_search VALUES (?1, ?2, ?3)
+             ON CONFLICT (contract_id) DO UPDATE SET
+                searched_at = excluded.searched_at, result_json = excluded.result_json",
+            params![contract_id, now, result_json],
+        )?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn code_search_result(&self, contract_id: &str) -> Result<Option<(i64, String)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT searched_at, result_json FROM code_search WHERE contract_id = ?1",
+                [contract_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
     }
 
     #[cfg(test)]

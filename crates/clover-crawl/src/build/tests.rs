@@ -133,7 +133,7 @@ pub(crate) fn crawl() -> Crawl {
             })
             .unwrap();
         for (doc_id, d) in ids.iter().zip(docs) {
-            index.upsert(&w, *doc_id, id, d, &[]).unwrap();
+            index.upsert(&w, *doc_id, id, d, &[], &[]).unwrap();
         }
     }
     // In tantivy, but the store has no row for it (like a noindex doc).
@@ -143,6 +143,7 @@ pub(crate) fn crawl() -> Crawl {
             999,
             "A",
             &doc("A/hidden", "Freenet", "freenet", None),
+            &[],
             &[],
         )
         .unwrap();
@@ -154,8 +155,8 @@ pub(crate) fn crawl() -> Crawl {
     conn.execute_batch(
         "INSERT INTO blocklist (contract_id, reason) VALUES ('C', 'spam');
          INSERT INTO blocklist (author, reason) VALUES ('spammer', 'spam');
-         INSERT INTO sources VALUES ('A', 'https://github.com/low/a', 'links', 'low');
-         INSERT INTO sources VALUES ('A', 'https://github.com/high/a', 'seeds', 'high');
+         INSERT INTO sources VALUES ('A', 'https://github.com/low/a', 'site-links', 'low');
+         INSERT INTO sources VALUES ('A', 'https://github.com/high/a', 'known', 'high');
          INSERT INTO aliases VALUES ('A', 'bob/search', 'B');
          INSERT INTO aliases VALUES ('A', 'alice/search', 'B');
          INSERT INTO aliases VALUES ('A', 'alice/search', 'C');",
@@ -184,6 +185,7 @@ pub(crate) fn change_doc(c: &Crawl, item_key: &str, text: &str) {
             doc_id as u64,
             &contract,
             &doc(item_key, title, text, None),
+            &[],
             &[],
         )
         .unwrap();

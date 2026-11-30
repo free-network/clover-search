@@ -518,17 +518,34 @@ pub fn extract_feed(feed_id: &str, author: &Author, state: &[u8]) -> anyhow::Res
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
     use sha2::{Digest, Sha256};
 
-    fn sk(seed: u8) -> SigningKey {
+    pub(crate) fn sk(seed: u8) -> SigningKey {
         SigningKey::from_bytes(&[seed; 32])
     }
 
-    fn vk(seed: u8) -> Author {
+    pub(crate) fn vk(seed: u8) -> Author {
         sk(seed).verifying_key().to_bytes()
+    }
+
+    /// For the crawler's tests: a validly signed feed state of author `seed` under `g`, with
+    /// one peep per text.
+    pub(crate) fn feed_state(g: Generation, seed: u8, peeps: &[&str]) -> Vec<u8> {
+        let k = sk(seed);
+        let posts = peeps
+            .iter()
+            .enumerate()
+            .map(|(i, text)| post(g, &k, 1_700_000_000_000 + i as u64, text, None))
+            .collect();
+        feed(g, &k, "", &[], posts)
+    }
+
+    /// For the crawler's tests: a feed's parameters, as the node returns them.
+    pub(crate) fn feed_params(author: &Author) -> Vec<u8> {
+        cbor(&key_params("author", author))
     }
 
     fn ids(out: &Extracted) -> Vec<&str> {

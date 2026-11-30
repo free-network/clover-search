@@ -12,14 +12,18 @@ use tantivy::IndexWriter;
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
+use freenet_migrate::pointer::PointerFloor;
+
 use crate::blobs::{self, Blobs};
-use crate::classify::{self, Kind, classify};
+use crate::classify::{self, Kind, Resolved, classify};
+use crate::extract::freebird::{self, FreebirdKind};
 use crate::extract::{
-    Alias, Discovered, Doc, Extracted, freenames, generic, links, unknown, website,
+    Alias, Discovered, Doc, Extracted, atlas, freenames, generic, links, river, unknown, website,
 };
-use crate::node::{Fetched, Node};
-use crate::seeds::parse_id;
-use crate::store::{Due, FetchOutcome, Status, Store};
+use crate::node::{Fetched, Node, is_unavailable};
+use crate::seeds::{Seeds, parse_id};
+use crate::sources::{self, replace_and_reindex, site_link_sources};
+use crate::store::{Confidence, Due, FetchOutcome, Method, Source, Status, Store};
 use crate::text_index::{TextIndex, doc_kind_str};
 
 const HOUR: i64 = 60 * 60;
@@ -35,6 +39,8 @@ pub trait Fetcher {
     fn get(&self, id: &str, with_code: bool) -> impl Future<Output = Result<Option<Fetched>>>;
     /// Instance ids of every contract the node hosts.
     fn hosted(&self) -> impl Future<Output = Result<Vec<String>>>;
+    /// Check that the node is reachable again after a [`NodeUnavailable`](crate::node::NodeUnavailable).
+    fn probe(&self) -> impl Future<Output = Result<()>>;
 }
 
 impl Fetcher for Node {
@@ -44,6 +50,48 @@ impl Fetcher for Node {
 
     fn hosted(&self) -> impl Future<Output = Result<Vec<String>>> {
         Node::hosted(self)
+    }
+
+    fn probe(&self) -> impl Future<Output = Result<()>> {
+        Node::probe(self)
+    }
+}
+
+/// Retry interval while the node is unreachable: doubling from the first to the last.
+const NODE_RETRY_FIRST: Duration = Duration::from_secs(5);
+const NODE_RETRY_MAX: Duration = Duration::from_secs(5 * 60);
+
+/// Probe the node until it answers, backing off from 5 s to 5 min. Errors other than
+/// [`NodeUnavailable`](crate::node::NodeUnavailable) end the crawl.
+async fn wait_for_node<F: Fetcher>(fetcher: &F, cause: &anyhow::Error) -> Result<()> {
+    let mut wait = NODE_RETRY_FIRST;
+    warn!(retry_in_s = wait.as_secs(), "{cause:#}; pausing the crawl");
+    loop {
+        tokio::time::sleep(wait).await;
+        match fetcher.probe().await {
+            Ok(()) => {
+                info!("node reachable again; resuming the crawl");
+                return Ok(());
+            }
+            Err(e) if is_unavailable(&e) => {
+                wait = (wait * 2).min(NODE_RETRY_MAX);
+                warn!(retry_in_s = wait.as_secs(), "{e:#}");
+            }
+            Err(e) => return Err(e.context("probing the node")),
+        }
+    }
+}
+
+/// Run `op` against the node, pausing through outages until it gets an answer.
+async fn through_outages<F: Fetcher, T, Fut: Future<Output = Result<T>>>(
+    fetcher: &F,
+    mut op: impl FnMut() -> Fut,
+) -> Result<T> {
+    loop {
+        match op().await {
+            Err(e) if is_unavailable(&e) => wait_for_node(fetcher, &e).await?,
+            other => return other,
+        }
     }
 }
 
@@ -77,6 +125,8 @@ pub struct Options {
     /// Stop when nothing is due instead of waiting for the next scheduled fetch.
     pub once: bool,
     pub concurrency: usize,
+    /// Read from `seeds.toml`; applied at the start of the run.
+    pub seeds: Seeds,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -97,11 +147,31 @@ fn unix_now() -> i64 {
 }
 
 fn recrawl_interval(kind: &str) -> Result<i64> {
+    use classify::*;
     Ok(match kind {
-        classify::WEBSITE | classify::APP_OWNED | classify::UNKNOWN => DAY,
-        classify::FREENAMES_REGISTRY | classify::FREENAMES_ZONE => HOUR,
+        WEBSITE | APP_OWNED | UNKNOWN | FREEBIRD_INBOX | RIVER_ROOM | ATLAS_INDEX => DAY,
+        // Also re-resolved at the start of every run.
+        RIVER_POINTER | ATLAS_POINTER => DAY,
+        FREENAMES_REGISTRY | FREENAMES_ZONE | FREEBIRD_FEED | FREEBIRD_DIRECTORY => HOUR,
         other => bail!("unknown contract kind {other:?}"),
     })
+}
+
+/// 32 bytes from base58 (River owner keys).
+fn key32(b58: &str) -> Result<[u8; 32]> {
+    let mut buf = [0u8; 32];
+    match bs58::decode(b58).onto(&mut buf) {
+        Ok(32) => Ok(buf),
+        _ => bail!("{b58:?} is not 32 bytes of base58"),
+    }
+}
+
+/// 32 bytes from hex (Freebird authors as stored).
+fn hex32(s: &str) -> Result<[u8; 32]> {
+    hex::decode(s)
+        .ok()
+        .and_then(|b| b.try_into().ok())
+        .with_context(|| format!("{s:?} is not 32 bytes of hex"))
 }
 
 /// Exponential back-off after the `failures`-th consecutive failure (0-based).
@@ -156,19 +226,29 @@ pub async fn crawl<F: Fetcher>(
         bail!("concurrency must be at least 1");
     }
     let mut c = Crawler::new(store, index, blobs)?;
+    c.start(fetcher, &opts.seeds).await?;
     let mut started = 0usize;
     let mut in_flight = FuturesUnordered::new();
     let mut busy: HashSet<String> = HashSet::new();
     let budget_left = |started: usize| opts.max_fetches.is_none_or(|max| started < max);
     let mut next_refresh = Instant::now();
+    // Set when a fetch found the node unreachable: start nothing new, let the fetches in
+    // flight finish, then wait for the node.
+    let mut outage: Option<anyhow::Error> = None;
 
     loop {
-        if Instant::now() >= next_refresh {
-            seed_from_node(c.store, fetcher).await?;
+        if in_flight.is_empty()
+            && let Some(cause) = outage.take()
+        {
+            wait_for_node(fetcher, &cause).await?;
+        }
+        if outage.is_none() && Instant::now() >= next_refresh {
+            let store: &Store = c.store;
+            through_outages(fetcher, move || seed_from_node(store, fetcher)).await?;
             next_refresh = Instant::now() + NODE_CACHE_REFRESH;
         }
         let free = opts.concurrency - in_flight.len();
-        if free > 0 && budget_left(started) {
+        if outage.is_none() && free > 0 && budget_left(started) {
             for due in c.store.due(unix_now(), free + busy.len())? {
                 if in_flight.len() == opts.concurrency || !budget_left(started) {
                     break;
@@ -185,6 +265,9 @@ pub async fn crawl<F: Fetcher>(
         }
 
         let Some((due, result)) = in_flight.next().await else {
+            if outage.is_some() {
+                continue;
+            }
             if !budget_left(started) || opts.once {
                 break;
             }
@@ -198,7 +281,16 @@ pub async fn crawl<F: Fetcher>(
             continue;
         };
         busy.remove(&due.id);
-        c.handle(due, result)?;
+        match result {
+            // Not the contract's fault: it stays due with its failure count, and the fetch
+            // doesn't count against the budget.
+            Err(e) if is_unavailable(&e) => {
+                debug!(id = %due.id, "not fetched: node unreachable");
+                started -= 1;
+                outage.get_or_insert(e);
+            }
+            result => c.handle(due, result)?,
+        }
     }
     Ok(c.stats)
 }
@@ -211,6 +303,8 @@ struct Crawler<'a> {
     writer: IndexWriter,
     stats: Stats,
     names: NameCache,
+    /// Code hashes the pointers named this run.
+    resolved: Resolved,
 }
 
 struct Applied<'a> {
@@ -230,7 +324,201 @@ impl<'a> Crawler<'a> {
             blobs,
             stats: Stats::default(),
             names: NameCache::default(),
+            resolved: Resolved::default(),
         })
+    }
+
+    /// Start of a run: enqueue the seeds and Freebird's directories, record the known
+    /// sources, resolve the River and Atlas pointers (fatal if either fails: rooms and the
+    /// Atlas index could not be classified), then enqueue the seeded River rooms.
+    async fn start<F: Fetcher>(&mut self, fetcher: &F, seeds: &Seeds) -> Result<()> {
+        for id in seeds.contracts.iter().chain(&freebird::directory_ids()) {
+            self.store.add_seed(id)?;
+        }
+        let known: Vec<Source> = seeds
+            .sources
+            .iter()
+            .map(|(contract, repo)| Source {
+                contract_id: contract.clone(),
+                repo_url: repo.clone(),
+                method: Method::Known,
+                confidence: Confidence::High,
+            })
+            .collect();
+        let n = replace_and_reindex(
+            self.store,
+            self.index,
+            &self.writer,
+            Method::Known,
+            None,
+            &known,
+        )?;
+        self.writer.commit()?;
+        if n > 0 {
+            info!(contracts = n, "known sources changed; re-indexed");
+        }
+
+        for pointer in [river::ROOM_POINTER_ID, atlas::INDEX_POINTER_ID] {
+            self.store.add_pointer(pointer)?;
+            let due = self
+                .store
+                .due_entry(pointer)?
+                .context("pointer row just added")?;
+            let result = loop {
+                match fetcher.get(pointer, due.code_hash.is_none()).await {
+                    Err(e) if is_unavailable(&e) => wait_for_node(fetcher, &e).await?,
+                    result => break result,
+                }
+            };
+            self.handle(due, result)?;
+        }
+        if self.resolved.river_room.is_none() {
+            bail!(
+                "the River room pointer {} did not resolve (see the warning above); \
+                 River rooms can't be found without it",
+                river::ROOM_POINTER_ID
+            );
+        }
+        if self.resolved.atlas_index.is_none() {
+            bail!(
+                "the Atlas index pointer {} did not resolve (see the warning above)",
+                atlas::INDEX_POINTER_ID
+            );
+        }
+
+        let owners = seeds
+            .river_owners
+            .iter()
+            .map(|o| key32(o))
+            .collect::<Result<Vec<_>>>()?;
+        for room in self.add_river_owners(&owners)? {
+            self.store.add_seed(&room)?;
+        }
+        Ok(())
+    }
+
+    /// What an Atlas index leads to: its entries and app containers, its River rooms (owners
+    /// recorded), and, for the `current` generation only, the Atlas sources (retired
+    /// generations are frozen snapshots and must not replace them).
+    fn atlas_index(
+        &mut self,
+        id: &str,
+        index: atlas::AtlasIndex,
+        current: bool,
+    ) -> Result<Extracted> {
+        let mut ex = index.extracted;
+        let containers = index
+            .app_resources
+            .iter()
+            .filter_map(|r| r.container_id.clone());
+        let owners = index
+            .rooms
+            .iter()
+            .map(|r| key32(&r.owner_vk))
+            .collect::<Result<Vec<_>>>()?;
+        let rooms = self.add_river_owners(&owners)?;
+        for found in containers.chain(rooms) {
+            push_discovered(
+                &mut ex.discovered,
+                Discovered {
+                    id: found,
+                    candidate: false,
+                },
+            );
+        }
+        if current {
+            let rows: Vec<Source> = index
+                .sources
+                .iter()
+                .map(|s| Source {
+                    contract_id: s.contract_id.clone(),
+                    repo_url: s.repo_url.clone(),
+                    method: Method::Atlas,
+                    confidence: Confidence::Medium,
+                })
+                .collect();
+            replace_and_reindex(
+                self.store,
+                self.index,
+                &self.writer,
+                Method::Atlas,
+                None,
+                &rows,
+            )?;
+        }
+        info!(
+            %id,
+            current,
+            links = ex.discovered.len(),
+            rooms = index.rooms.len(),
+            sources = index.sources.len(),
+            "Atlas index"
+        );
+        Ok(ex)
+    }
+
+    /// Record River room owners and return their room ids under the current room code hash.
+    fn add_river_owners(&mut self, owners: &[[u8; 32]]) -> Result<Vec<String>> {
+        let hash = self
+            .resolved
+            .river_room
+            .clone()
+            .context("River room code hash not resolved")?;
+        let rows = owners
+            .iter()
+            .map(|o| Ok((river::room_id(o, &hash)?, bs58::encode(o).into_string())))
+            .collect::<Result<Vec<_>>>()?;
+        self.store.add_river_rooms(&rows)?;
+        Ok(rows.into_iter().map(|(room, _)| room).collect())
+    }
+
+    /// Record which author every feed and inbox of `authors` belongs to.
+    fn learn_freebird_authors(&mut self, authors: &[freebird::Author]) -> Result<()> {
+        let rows: Vec<(String, String)> = authors
+            .iter()
+            .flat_map(|a| {
+                let author = hex::encode(a);
+                freebird::feed_ids(a)
+                    .into_iter()
+                    .chain(freebird::inbox_ids(a))
+                    .map(move |id| (id, author.clone()))
+            })
+            .collect();
+        self.store.add_freebird_authors(&rows)
+    }
+
+    /// A feed's author: from its parameters when they came with this fetch, else as learnt
+    /// from a directory, inbox or feed.
+    fn freebird_author(&mut self, id: &str, params: Option<&[u8]>) -> Result<freebird::Author> {
+        if let Some(params) = params {
+            let author = freebird::author_from_params(params)?;
+            self.store
+                .add_freebird_authors(&[(id.to_owned(), hex::encode(author))])?;
+            return Ok(author);
+        }
+        match self.store.freebird_author(id)? {
+            Some(hex) => hex32(&hex),
+            None => {
+                bail!("author of Freebird feed {id} is unknown (no params, not in a directory)")
+            }
+        }
+    }
+
+    /// A room's owner: from its parameters when they came with this fetch, else as learnt
+    /// from seeds, invites or Atlas.
+    fn river_owner(&mut self, id: &str, params: Option<&[u8]>) -> Result<[u8; 32]> {
+        if let Some(params) = params {
+            let p: river_core::room_state::ChatRoomParametersV1 =
+                ciborium::from_reader(params).context("decoding River room parameters")?;
+            let owner = p.owner.to_bytes();
+            self.store
+                .add_river_rooms(&[(id.to_owned(), bs58::encode(owner).into_string())])?;
+            return Ok(owner);
+        }
+        match self.store.river_room_owner(id)? {
+            Some(b58) => key32(&b58),
+            None => bail!("owner of River room {id} is unknown (no params, never linked)"),
+        }
     }
 
     /// Record one fetch. Errors returned here are store, blob or index failures and end the
@@ -251,7 +539,10 @@ impl<'a> Crawler<'a> {
         self.stats.fetched += 1;
 
         let state_hash = blobs::hash(&fetched.state);
-        if due.state_hash.as_deref() == Some(state_hash.as_str()) {
+        // Pointers are always re-read: their resolution lives in memory for the run.
+        if due.state_hash.as_deref() == Some(state_hash.as_str())
+            && classify::pointer_kind(id).is_none()
+        {
             let kind = due
                 .kind
                 .as_deref()
@@ -272,7 +563,7 @@ impl<'a> Crawler<'a> {
         // The raw bytes go to disk before extraction, so a failing extractor keeps them.
         self.store_blobs(id, &fetched)?;
 
-        let kind = classify(&code_hash, &fetched.state, || {
+        let kind = classify(id, &code_hash, &fetched.state, &self.resolved, || {
             self.store.app_for_code(&code_hash)
         })?;
         if kind == Kind::FreenamesZone
@@ -281,7 +572,8 @@ impl<'a> Crawler<'a> {
         {
             self.store.set_zone_persona(id, &hex::encode(persona))?;
         }
-        let extracted = match self.extract(id, &kind, &fetched.state) {
+        let params = fetched.code.as_ref().map(|c| c.params.as_slice());
+        let extracted = match self.extract(id, &kind, &code_hash, &fetched.state, params) {
             Ok(x) => x,
             Err(e) => {
                 let why = format!("{} extractor failed: {e:#}", kind.name());
@@ -343,14 +635,80 @@ impl<'a> Crawler<'a> {
             let found = links::scan(id, &c.bytes).discovered;
             if !found.is_empty() {
                 info!(%id, ids = found.len(), "contract ids in new code");
-                self.store.enqueue_from_code(id, &found)?;
+                self.store.enqueue_unlinked(id, &found)?;
             }
         }
         Ok(())
     }
 
-    fn extract(&mut self, id: &str, kind: &Kind, state: &[u8]) -> Result<Extracted> {
+    /// `params` are the instance's parameters when the code came with this fetch.
+    fn extract(
+        &mut self,
+        id: &str,
+        kind: &Kind,
+        code_hash: &str,
+        state: &[u8],
+        params: Option<&[u8]>,
+    ) -> Result<Extracted> {
         let mut ex = match kind {
+            Kind::RiverPointer => {
+                let hash = river::room_code_hash_from_pointer(state)?;
+                if self.resolved.river_room.as_ref() != Some(&hash) {
+                    info!(code_hash = %hash, "River room contract code hash");
+                }
+                self.resolved.river_room = Some(hash);
+                // Every known owner's room under this (possibly new) code hash.
+                let owners = self
+                    .store
+                    .river_owners()?
+                    .iter()
+                    .map(|o| key32(o))
+                    .collect::<Result<Vec<_>>>()?;
+                let rooms: Vec<Discovered> = self
+                    .add_river_owners(&owners)?
+                    .into_iter()
+                    .map(|id| Discovered {
+                        id,
+                        candidate: false,
+                    })
+                    .collect();
+                self.store.enqueue_unlinked(id, &rooms)?;
+                Extracted::default()
+            }
+            Kind::AtlasPointer => {
+                let floor = match self.store.pointer_floor(id)? {
+                    Some((version, hash)) => PointerFloor::at(version, hash)
+                        .map_err(|e| anyhow::anyhow!("stored floor of {id}: {e}"))?,
+                    None => PointerFloor::never_resolved(),
+                };
+                let r = atlas::resolve_index_pointer(state, floor)?;
+                self.store.set_pointer_floor(id, r.version, &r.code_hash)?;
+                let hash = bs58::encode(r.code_hash).into_string();
+                info!(version = r.version, index = %r.index_id, "Atlas index");
+                self.resolved.atlas_index = Some(hash);
+                self.store.add_seed(&r.index_id)?;
+                Extracted::default()
+            }
+            Kind::Freebird(fb) => {
+                let (ex, authors) = match fb {
+                    FreebirdKind::Directory(_) => freebird::extract_directory(state)?,
+                    FreebirdKind::Inbox(_) => freebird::extract_inbox(state)?,
+                    FreebirdKind::Feed(_) => {
+                        let author = self.freebird_author(id, params)?;
+                        freebird::extract_feed(id, &author, state)?
+                    }
+                };
+                self.learn_freebird_authors(&authors)?;
+                ex
+            }
+            Kind::RiverRoom => {
+                let owner = self.river_owner(id, params)?;
+                river::extract_room(&owner, id, state)?
+            }
+            Kind::AtlasIndex => {
+                let current = self.resolved.atlas_index.as_deref() == Some(code_hash);
+                self.atlas_index(id, atlas::read_index(state)?, current)?
+            }
             Kind::Website => website::extract(id, state)?,
             Kind::Unknown => unknown::extract(id, state),
             Kind::AppOwned { site_id, label } => generic::extract(id, site_id, label, state),
@@ -384,6 +742,26 @@ impl<'a> Crawler<'a> {
                 ),
                 Some(_) => {}
                 None => debug!(%id, link, "name link not resolved"),
+            }
+        }
+        // River room links and invites in any doc's text lead to rooms.
+        let owners: BTreeSet<[u8; 32]> = ex
+            .docs
+            .iter()
+            .flat_map(|d| river::parse_invites(&format!("{}\n{}", d.title, d.text)))
+            .collect();
+        if !owners.is_empty() {
+            let owners: Vec<[u8; 32]> = owners.into_iter().collect();
+            for room in self.add_river_owners(&owners)? {
+                if room != id {
+                    push_discovered(
+                        &mut ex.discovered,
+                        Discovered {
+                            id: room,
+                            candidate: false,
+                        },
+                    );
+                }
             }
         }
         Ok(ex)
@@ -507,12 +885,27 @@ impl<'a> Crawler<'a> {
         let own_aliases = aliases_after(store, a.id)?;
         let own_aliases_changed = own_aliases != store.aliases_of(a.id, None)?;
 
+        // A site's own code-host links are its site-links sources (other kinds have none).
+        let source_before = store.best_source(a.id)?;
+        let site_links = if *a.kind == Kind::Website {
+            site_link_sources(a.id, &extracted.code_links)
+        } else {
+            Vec::new()
+        };
+        store.replace_sources(Method::SiteLinks, Some(a.id), &site_links)?;
+        let source = store.best_source(a.id)?;
+        let source_changed = source != source_before;
+        let source_terms = sources::source_terms(source.as_ref());
+
         let mut rows = Vec::with_capacity(docs.len());
         let mut current = HashSet::new();
         for (doc, doc_id) in docs.iter().zip(ids) {
             let hash = doc_hash(doc);
-            if own_aliases_changed || previous.get(&doc.item_key).map(|(_, h)| h) != Some(&hash) {
-                index.upsert(writer, doc_id, a.id, doc, &own_aliases)?;
+            if own_aliases_changed
+                || source_changed
+                || previous.get(&doc.item_key).map(|(_, h)| h) != Some(&hash)
+            {
+                index.upsert(writer, doc_id, a.id, doc, &own_aliases, &source_terms)?;
                 self.stats.docs_indexed += 1;
             }
             current.insert(doc.item_key.as_str());
@@ -602,10 +995,36 @@ mod tests {
         params: HashMap<String, Vec<u8>>,
         calls: RefCell<Vec<(String, bool)>>,
         hosted: Vec<String>,
+        /// Node outage: this many GETs, node-cache queries and probes (counted together)
+        /// fail with `NodeUnavailable`.
+        down_for: std::cell::Cell<usize>,
+        /// Calls that still succeed before the outage of `down_for` starts.
+        up_for: std::cell::Cell<usize>,
+        probes: std::cell::Cell<usize>,
+    }
+
+    impl FakeNode {
+        fn down(&self) -> Result<()> {
+            if self.up_for.get() > 0 {
+                self.up_for.set(self.up_for.get() - 1);
+                return Ok(());
+            }
+            let n = self.down_for.get();
+            if n == 0 {
+                return Ok(());
+            }
+            self.down_for.set(n - 1);
+            Err(crate::node::NodeUnavailable {
+                url: "ws://fake".into(),
+                reason: "connection refused".into(),
+            }
+            .into())
+        }
     }
 
     impl Fetcher for FakeNode {
         async fn get(&self, id: &str, with_code: bool) -> Result<Option<Fetched>> {
+            self.down()?;
             self.calls.borrow_mut().push((id.to_string(), with_code));
             match self.states.get(id) {
                 None => bail!("connection reset"),
@@ -626,8 +1045,73 @@ mod tests {
         }
 
         async fn hosted(&self) -> Result<Vec<String>> {
+            self.down()?;
             Ok(self.hosted.clone())
         }
+
+        async fn probe(&self) -> Result<()> {
+            self.probes.set(self.probes.get() + 1);
+            self.down()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn node_outage_pauses_without_failing_contracts() {
+        let (a, b, missing) = (id(1), id(2), id(3));
+        let mut e = env();
+        let mut node = fake_node();
+        for x in [&a, &b, &missing] {
+            e.store.add_seed(x).unwrap();
+        }
+        node.states.insert(a.clone(), Some(Vec::new()));
+        node.states.insert(b.clone(), Some(Vec::new()));
+        // Down for the first pointer GET and two probes; the third probe gets through.
+        node.down_for.set(3);
+        let stats = e.crawl(&node).await;
+        assert_eq!(node.probes.get(), 3);
+        assert_eq!((stats.fetched, stats.failed), (2 + POINTER_GETS, 1));
+        assert_eq!(e.store.status(&a).unwrap(), Some(Status::Ok));
+        // A per-request error still backs off the contract.
+        assert_eq!(e.store.status(&missing).unwrap(), Some(Status::Failed));
+
+        // Down mid-crawl: the GETs that hit the outage are retried, nothing fails.
+        e.store.reschedule_all(0).unwrap();
+        node.states.insert(a.clone(), Some(b"v2".to_vec()));
+        node.states.insert(missing.clone(), Some(Vec::new()));
+        node.up_for.set(POINTER_GETS + 1);
+        node.down_for.set(4);
+        let stats = e.crawl(&node).await;
+        assert_eq!(stats.failed, 0);
+        for x in [&a, &b, &missing] {
+            assert_eq!(e.store.status(x).unwrap(), Some(Status::Ok), "{x}");
+        }
+    }
+
+    /// `state` of the `river.room-contract` record in River's `pointer-records.toml`.
+    const RIVER_POINTER_STATE: &str = "000000111790925b248875123f8948d29a5abf472a17c143eec1f4f5db1f9dd28c1a0fda3402048679e8f97a0785bf74ee7f787593fa5f1035ceef48098057ea0b68399326bb47fa17187ad2444af3c5ced3a7eb9dcd615acafbde67f00b11f53165ad00";
+    /// Atlas `pointer-records.toml` at the pinned commit.
+    const ATLAS_POINTER_STATE: &str = "00000001ee6713f87a43f870f8c697f1749b4e367cb3dd2d5affb9d7a51cd27dce12647ba12555d602e821fb61fd06984ad31fe76d3bb794683937278450097fc5957f8ca7af237c8c3bc2223222810fb15bb5fe51c1cd74d3175e6ac67b9cd767b82c0e";
+    /// The index id that record resolves to.
+    const ATLAS_INDEX_ID: &str = "2fX8DTqY59Gi4DhUNUF5WuoKwk9vDQStM4ibaP5wqqCt";
+    /// GETs every run makes before the frontier: the two pointers.
+    const POINTER_GETS: usize = 2;
+
+    /// A node serving River's and Atlas's real pointer records. The Atlas index they name
+    /// is not served (fetching it fails).
+    fn fake_node() -> FakeNode {
+        let mut node = FakeNode::default();
+        for (id, hex_state) in [
+            (river::ROOM_POINTER_ID, RIVER_POINTER_STATE),
+            (atlas::INDEX_POINTER_ID, ATLAS_POINTER_STATE),
+        ] {
+            node.states
+                .insert(id.to_string(), Some(hex::decode(hex_state).unwrap()));
+        }
+        node
+    }
+
+    fn room_hash() -> String {
+        river::room_code_hash_from_pointer(&hex::decode(RIVER_POINTER_STATE).unwrap()).unwrap()
     }
 
     fn opts() -> Options {
@@ -635,6 +1119,7 @@ mod tests {
             max_fetches: None,
             once: true,
             concurrency: 2,
+            seeds: Seeds::default(),
         }
     }
 
@@ -645,7 +1130,21 @@ mod tests {
         blobs: Blobs,
     }
 
+    /// Blocks the contracts every run enqueues (Freebird's directories, the Atlas index), so
+    /// tests not about them don't fetch them.
     fn env() -> Env {
+        let e = bare_env();
+        for id in freebird::directory_ids()
+            .iter()
+            .map(String::as_str)
+            .chain([ATLAS_INDEX_ID])
+        {
+            e.store.block_contract(id, "test").unwrap();
+        }
+        e
+    }
+
+    fn bare_env() -> Env {
         let dir = tempfile::tempdir().unwrap();
         Env {
             store: Store::open_in_memory().unwrap(),
@@ -653,6 +1152,10 @@ mod tests {
             blobs: Blobs::open(dir.path()).unwrap(),
             _dir: dir,
         }
+    }
+
+    fn crawl_opts(seeds: Seeds) -> Options {
+        Options { seeds, ..opts() }
     }
 
     impl Env {
@@ -668,7 +1171,7 @@ mod tests {
         let (a, b, c) = (id(1), id(2), id(3));
         let mut e = env();
         e.store.add_seed(&a).unwrap();
-        let mut node = FakeNode::default();
+        let mut node = fake_node();
         node.states
             .insert(a.clone(), Some(format!("see freenet:{b}").into_bytes()));
         node.states
@@ -679,7 +1182,7 @@ mod tests {
         node.states.insert(h.clone(), Some(Vec::new()));
 
         let stats = e.crawl(&node).await;
-        assert_eq!((stats.fetched, stats.failed), (3, 1));
+        assert_eq!((stats.fetched, stats.failed), (3 + POINTER_GETS, 1));
         assert_eq!(e.store.status(&h).unwrap(), Some(Status::Ok));
         assert_eq!(e.store.edges_from(&a).unwrap(), vec![b.clone()]);
         assert_eq!(e.store.depth(&c).unwrap(), Some(2));
@@ -691,7 +1194,7 @@ mod tests {
         e.store.reschedule_all(0).unwrap();
         node.calls.borrow_mut().clear();
         let stats = e.crawl(&node).await;
-        assert_eq!((stats.fetched, stats.unchanged), (3, 3));
+        assert_eq!((stats.fetched, stats.unchanged), (3 + POINTER_GETS, 3));
         let calls = node.calls.borrow();
         assert!(calls.iter().any(|(i, with_code)| *i == a && !with_code));
     }
@@ -699,7 +1202,7 @@ mod tests {
     #[tokio::test]
     async fn max_fetches_is_respected() {
         let mut e = env();
-        let mut node = FakeNode::default();
+        let mut node = fake_node();
         for n in 1..=5 {
             e.store.add_seed(&id(n)).unwrap();
             node.states.insert(id(n), Some(Vec::new()));
@@ -708,12 +1211,13 @@ mod tests {
             max_fetches: Some(3),
             once: false,
             concurrency: 2,
+            seeds: Seeds::default(),
         };
         let stats = crawl(&mut e.store, &e.index, &e.blobs, &node, &opts)
             .await
             .unwrap();
-        assert_eq!(stats.fetched, 3);
-        assert_eq!(node.calls.borrow().len(), 3);
+        assert_eq!(stats.fetched, 3 + POINTER_GETS);
+        assert_eq!(node.calls.borrow().len(), 3 + POINTER_GETS);
     }
 
     fn doc(key: &str, text: &str, noindex: bool) -> Doc {
@@ -781,7 +1285,7 @@ mod tests {
         assert!(e.index.query("grows", 10).unwrap().is_empty());
 
         // The candidate is not found and gets dropped.
-        let mut node = FakeNode::default();
+        let mut node = fake_node();
         node.states.insert(c.clone(), None);
         let stats = e.crawl(&node).await;
         assert_eq!(stats.dropped, 1);
@@ -792,7 +1296,7 @@ mod tests {
     async fn blobs_are_shared_and_deleted_when_unreferenced() {
         let (a, b) = (id(1), id(2));
         let mut e = env();
-        let mut node = FakeNode::default();
+        let mut node = fake_node();
         for x in [&a, &b] {
             e.store.add_seed(x).unwrap();
             node.states.insert(x.clone(), Some(b"same state".to_vec()));
@@ -807,7 +1311,7 @@ mod tests {
             );
         }
         // Two contracts, one state blob and one code blob.
-        assert_eq!(e.blobs.stats().unwrap().count, 2);
+        assert_eq!(e.blobs.stats().unwrap().count, 2 + POINTER_GETS as u64);
         assert_eq!(e.blobs.get(&code).unwrap(), WASM);
 
         // a changes: the shared old state stays, b still points at it.
@@ -815,7 +1319,7 @@ mod tests {
         e.store.reschedule_all(0).unwrap();
         e.crawl(&node).await;
         assert!(e.blobs.exists(&shared).unwrap());
-        assert_eq!(e.blobs.stats().unwrap().count, 3);
+        assert_eq!(e.blobs.stats().unwrap().count, 3 + POINTER_GETS as u64);
 
         // a changes again: its v2 blob is referenced by nobody and goes.
         node.states.insert(a.clone(), Some(b"a v3".to_vec()));
@@ -829,7 +1333,7 @@ mod tests {
         e.crawl(&node).await;
         assert!(!e.blobs.exists(&shared).unwrap());
         assert!(e.blobs.exists(&code).unwrap());
-        assert_eq!(e.blobs.stats().unwrap().count, 3);
+        assert_eq!(e.blobs.stats().unwrap().count, 3 + POINTER_GETS as u64);
     }
 
     #[tokio::test]
@@ -841,7 +1345,7 @@ mod tests {
         let mut state = 0u64.to_be_bytes().to_vec();
         state.extend_from_slice(&3u64.to_be_bytes());
         state.extend_from_slice(b"abc");
-        let mut node = FakeNode::default();
+        let mut node = fake_node();
         node.states.insert(a.clone(), Some(state.clone()));
         let stats = e.crawl(&node).await;
         assert_eq!(stats.failed, 1);
@@ -855,7 +1359,7 @@ mod tests {
     async fn new_code_is_scanned_for_ids() {
         let (a, b, linked) = (id(1), id(2), id(9));
         let mut e = env();
-        let mut node = FakeNode::default();
+        let mut node = fake_node();
         for x in [&a, &b] {
             e.store.add_seed(x).unwrap();
             node.states.insert(x.clone(), Some(Vec::new()));
@@ -883,7 +1387,7 @@ mod tests {
         let (site, u) = (id(1), id(2));
         let mut e = env();
         e.store.add_seed(&u).unwrap();
-        let mut node = FakeNode::default();
+        let mut node = fake_node();
         node.states
             .insert(u.clone(), Some(b"{\"post\": \"hello\"}".to_vec()));
         e.crawl(&node).await;
@@ -910,7 +1414,7 @@ mod tests {
 
         // Its state hasn't changed, but it is re-extracted as app-owned.
         let stats = e.crawl(&node).await;
-        assert_eq!((stats.fetched, stats.unchanged), (1, 0));
+        assert_eq!((stats.fetched, stats.unchanged), (1 + POINTER_GETS, 0));
         assert_eq!(e.store.kind(&u).unwrap().as_deref(), Some("app-owned"));
         assert_eq!(
             e.store.app_for_code("CODE").unwrap().unwrap().label,
@@ -977,7 +1481,7 @@ mod tests {
         let target = id(7);
         let mut e = env();
         e.store.add_seed(&registry).unwrap();
-        let mut node = FakeNode::default();
+        let mut node = fake_node();
         let reg_state = serde_json::json!({
             "claims": { "picard": { PERSONA: { "nonce": 0 } } },
             "pins": { "map": {} },
@@ -1021,6 +1525,325 @@ mod tests {
             c.resolve_name_link(&format!("fn:{other}/x")).unwrap(),
             Some(freenames::zone_id(other).unwrap())
         );
+    }
+
+    fn freebird_hash(kind: FreebirdKind) -> String {
+        freebird::code_hashes()
+            .into_iter()
+            .find(|(k, _)| *k == kind)
+            .unwrap()
+            .1
+    }
+
+    #[tokio::test]
+    async fn freebird_directory_feeds_and_authors() {
+        use freebird::Generation::{Current, Live};
+        use freebird::tests::{feed_params, feed_state, vk};
+        let mut e = bare_env();
+        let mut node = fake_node();
+        // The live directory fixture lists authors 11, 12 and 13.
+        let dir = freebird::directory_ids()[1].clone();
+        node.states.insert(
+            dir.clone(),
+            Some(include_bytes!("../vendor/freebird/directory_legacy.cbor").to_vec()),
+        );
+        node.code_hashes
+            .insert(dir.clone(), freebird_hash(FreebirdKind::Directory(Live)));
+        let feed = freebird::feed_ids(&vk(11))[1].clone();
+        node.states.insert(
+            feed.clone(),
+            Some(feed_state(Live, 11, &["clover meadows in spring"])),
+        );
+        node.code_hashes
+            .insert(feed.clone(), freebird_hash(FreebirdKind::Feed(Live)));
+        node.params.insert(feed.clone(), feed_params(&vk(11)));
+        // A feed reached with unusable params and no known author fails loudly.
+        let stray = id(40);
+        e.store.add_seed(&stray).unwrap();
+        node.states
+            .insert(stray.clone(), Some(feed_state(Current, 14, &["x"])));
+        node.code_hashes
+            .insert(stray.clone(), freebird_hash(FreebirdKind::Feed(Current)));
+        e.crawl(&node).await;
+
+        assert_eq!(
+            e.store.kind(&dir).unwrap().as_deref(),
+            Some("freebird-directory")
+        );
+        assert_eq!(
+            e.store.kind(&feed).unwrap().as_deref(),
+            Some("freebird-feed")
+        );
+        assert_eq!(e.index.query("meadows", 10).unwrap().len(), 1);
+        assert_eq!(e.store.status(&stray).unwrap(), Some(Status::Failed));
+        // Every listed author's feeds and inboxes are enqueued with their author known.
+        for author in [11, 12, 13] {
+            for id in freebird::feed_ids(&vk(author))
+                .into_iter()
+                .chain(freebird::inbox_ids(&vk(author)))
+            {
+                assert!(e.store.status(&id).unwrap().is_some(), "{id}");
+                assert_eq!(
+                    e.store.freebird_author(&id).unwrap(),
+                    Some(hex::encode(vk(author)))
+                );
+            }
+        }
+
+        // A later fetch comes without params: the author comes from the map.
+        node.states.insert(
+            feed.clone(),
+            Some(feed_state(
+                Live,
+                11,
+                &["clover meadows in spring", "second peep, clover again"],
+            )),
+        );
+        e.store.reschedule_all(0).unwrap();
+        e.crawl(&node).await;
+        assert!(
+            node.calls
+                .borrow()
+                .iter()
+                .any(|(i, code)| *i == feed && !code)
+        );
+        assert_eq!(e.index.query("second", 10).unwrap().len(), 1);
+
+        let mut c = Crawler::new(&mut e.store, &e.index, &e.blobs).unwrap();
+        assert!(c.freebird_author(&id(41), None).is_err());
+    }
+
+    fn room_params(owner: &[u8; 32]) -> Vec<u8> {
+        let mut out = Vec::new();
+        ciborium::into_writer(
+            &river_core::room_state::ChatRoomParametersV1 {
+                owner: ed25519_dalek::VerifyingKey::from_bytes(owner).unwrap(),
+            },
+            &mut out,
+        )
+        .unwrap();
+        out
+    }
+
+    #[tokio::test]
+    async fn river_rooms_from_seeds_and_invites() {
+        use ed25519_dalek::SigningKey;
+        use river_core::room_state::privacy::{PrivacyMode, RoomDisplayMetadata};
+        let (owner, other) = (
+            SigningKey::from_bytes(&[5; 32]),
+            SigningKey::from_bytes(&[6; 32]),
+        );
+        let (owner_vk, other_vk) = (
+            owner.verifying_key().to_bytes(),
+            other.verifying_key().to_bytes(),
+        );
+        let hash = room_hash();
+        let room = river::room_id(&owner_vk, &hash).unwrap();
+        let room2 = river::room_id(&other_vk, &hash).unwrap();
+        let other_b58 = bs58::encode(other_vk).into_string();
+        let public = |name: &str, desc: String| {
+            river::tests::room_state(
+                &owner,
+                PrivacyMode::Public,
+                RoomDisplayMetadata::public(name.into(), Some(desc)),
+            )
+        };
+        let desc = format!(
+            "Sister room: https://freenet.org/open#{}/?room={other_b58}",
+            river::RIVER_WEB_APP
+        );
+
+        let mut e = env();
+        let mut node = fake_node();
+        node.states
+            .insert(room.clone(), Some(public("Clover Room", desc.clone())));
+        node.code_hashes.insert(room.clone(), hash.clone());
+        node.params.insert(room.clone(), room_params(&owner_vk));
+        let seeds = Seeds {
+            river_owners: vec![bs58::encode(owner_vk).into_string()],
+            ..Seeds::default()
+        };
+        crawl(
+            &mut e.store,
+            &e.index,
+            &e.blobs,
+            &node,
+            &crawl_opts(seeds.clone()),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(e.store.kind(&room).unwrap().as_deref(), Some("river-room"));
+        let hits = e.index.query("clover", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].link, river::room_link(&owner_vk));
+        // Messages and nicknames stay in the raw blob only.
+        assert!(e.index.query("zebra", 10).unwrap().is_empty());
+        assert!(e.index.query("quokka", 10).unwrap().is_empty());
+        // The invite in the description leads to the other room.
+        assert!(e.store.edges_from(&room).unwrap().contains(&room2));
+        assert_eq!(e.store.status(&room2).unwrap(), Some(Status::Failed));
+        assert_eq!(e.store.river_room_owner(&room2).unwrap(), Some(other_b58));
+
+        // A later fetch has no params: the owner comes from river_rooms.
+        node.states.insert(
+            room.clone(),
+            Some(public("Clover Room", "renamed meadow".into())),
+        );
+        e.store.reschedule_all(0).unwrap();
+        crawl(&mut e.store, &e.index, &e.blobs, &node, &crawl_opts(seeds))
+            .await
+            .unwrap();
+        assert_eq!(e.index.query("meadow", 10).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn atlas_pointer_floor_and_index_wiring() {
+        let mut e = env();
+        let node = fake_node();
+        e.crawl(&node).await;
+        let floor = e
+            .store
+            .pointer_floor(atlas::INDEX_POINTER_ID)
+            .unwrap()
+            .unwrap();
+        assert_eq!(floor.0, 1);
+        assert_eq!(hex::encode(floor.1), &ATLAS_POINTER_STATE[8..72]);
+        // The index the pointer names is enqueued as a seed.
+        assert!(e.store.status(ATLAS_INDEX_ID).unwrap().is_some());
+
+        // What the index leads to (a real index is signed by Atlas's root key, so the
+        // decoded form is built by hand here).
+        let (site, container) = (id(1), id(2));
+        e.store.add_seed(&site).unwrap();
+        let site_ex = Extracted {
+            docs: vec![doc("index.html", "a site atlas lists", false)],
+            ..Default::default()
+        };
+        apply(&mut e, &site, Kind::Website, "S", &site_ex);
+        let owner = crate::extract::freebird::tests::vk(9);
+        let owner_b58 = bs58::encode(owner).into_string();
+        let index = atlas::AtlasIndex {
+            extracted: Extracted {
+                discovered: vec![Discovered {
+                    id: site.clone(),
+                    candidate: false,
+                }],
+                ..Default::default()
+            },
+            sources: vec![atlas::AtlasSource {
+                contract_id: site.clone(),
+                repo_url: "https://github.com/atlasowner/thing".into(),
+            }],
+            app_resources: vec![atlas::AppResource {
+                app: "delta".into(),
+                resource: "r".into(),
+                path: String::new(),
+                container_id: Some(container.clone()),
+                suffix: None,
+            }],
+            rooms: vec![atlas::RiverRoom {
+                owner_vk: owner_b58.clone(),
+            }],
+        };
+        let mut c = Crawler::new(&mut e.store, &e.index, &e.blobs).unwrap();
+        c.resolved.river_room = Some(room_hash());
+        // A retired generation leads to the same contracts but gives no sources.
+        let ex = c.atlas_index("I", index.clone(), false).unwrap();
+        let room = river::room_id(&owner, &room_hash()).unwrap();
+        let ids: Vec<&str> = ex.discovered.iter().map(|d| d.id.as_str()).collect();
+        assert_eq!(ids, [site.as_str(), container.as_str(), room.as_str()]);
+        assert!(c.store.best_source(&site).unwrap().is_none());
+        c.atlas_index("I", index, true).unwrap();
+        c.writer.commit().unwrap();
+        let best = c.store.best_source(&site).unwrap().unwrap();
+        assert_eq!(
+            (best.method, best.confidence),
+            (Method::Atlas, Confidence::Medium)
+        );
+        assert_eq!(c.store.river_room_owner(&room).unwrap(), Some(owner_b58));
+        assert_eq!(e.index.query("atlasowner", 10).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn atlas_pointer_rollback_is_fatal() {
+        let mut e = env();
+        let node = fake_node();
+        let hash: [u8; 32] = hex::decode(&ATLAS_POINTER_STATE[8..72])
+            .unwrap()
+            .try_into()
+            .unwrap();
+        e.store
+            .set_pointer_floor(atlas::INDEX_POINTER_ID, 2, &hash)
+            .unwrap();
+        let err = crawl(&mut e.store, &e.index, &e.blobs, &node, &opts())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Atlas index pointer"), "{err:#}");
+        assert_eq!(
+            e.store.status(atlas::INDEX_POINTER_ID).unwrap(),
+            Some(Status::Failed)
+        );
+    }
+
+    #[tokio::test]
+    async fn site_links_and_known_sources_are_searchable() {
+        let site = id(1);
+        let mut e = env();
+        e.store.add_seed(&site).unwrap();
+        let ex = Extracted {
+            docs: vec![doc("index.html", "a forum", false)],
+            code_links: vec!["https://github.com/linkowner/forum".into()],
+            ..Default::default()
+        };
+        apply(&mut e, &site, Kind::Website, "S", &ex);
+        let best = e.store.best_source(&site).unwrap().unwrap();
+        assert_eq!(
+            (best.method, best.confidence),
+            (Method::SiteLinks, Confidence::High)
+        );
+        let hits = e.index.query("linkowner", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].source, ["linkowner/forum", "linkowner"]);
+
+        // A known source outranks it; the index follows at the start of the next run.
+        let seeds = Seeds {
+            sources: vec![(site.clone(), "https://github.com/knownowner/forum".into())],
+            ..Seeds::default()
+        };
+        crawl(
+            &mut e.store,
+            &e.index,
+            &e.blobs,
+            &fake_node(),
+            &crawl_opts(seeds),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            e.store.best_source(&site).unwrap().unwrap().method,
+            Method::Known
+        );
+        assert_eq!(e.index.query("knownowner", 10).unwrap().len(), 1);
+        assert!(e.index.query("linkowner", 10).unwrap().is_empty());
+        // Two repos linked: both low.
+        let ex = Extracted {
+            code_links: vec![
+                "https://github.com/a/one".into(),
+                "https://github.com/b/two".into(),
+            ],
+            ..ex
+        };
+        apply(&mut e, &site, Kind::Website, "S2", &ex);
+        let low: Vec<_> = e
+            .store
+            .sources(Some(&site))
+            .unwrap()
+            .into_iter()
+            .filter(|s| s.method == Method::SiteLinks)
+            .map(|s| s.confidence)
+            .collect();
+        assert_eq!(low, [Confidence::Low, Confidence::Low]);
     }
 
     #[test]

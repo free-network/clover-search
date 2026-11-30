@@ -84,6 +84,8 @@ struct Fields {
     author: Field,
     /// Names other contracts give this doc's contract (FreeNames records), one value each.
     aliases: Field,
+    /// The contract's best source repo as `owner/repo` and `owner`, one value each.
+    source: Field,
 }
 
 fn schema() -> (Schema, Fields) {
@@ -104,7 +106,8 @@ fn schema() -> (Schema, Fields) {
         kind: b.add_text_field("kind", STRING | STORED),
         ts: b.add_u64_field("ts", STORED | FAST),
         author: b.add_text_field("author", STRING | STORED),
-        aliases: b.add_text_field("aliases", text_opts),
+        aliases: b.add_text_field("aliases", text_opts.clone()),
+        source: b.add_text_field("source", text_opts),
     };
     (b.build(), fields)
 }
@@ -115,6 +118,7 @@ pub struct Hit {
     pub title: String,
     pub link: String,
     pub aliases: Vec<String>,
+    pub source: Vec<String>,
 }
 
 pub struct TextIndex {
@@ -127,8 +131,14 @@ impl TextIndex {
     pub fn open(dir: &Path) -> Result<Self> {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         let (schema, fields) = schema();
-        let index = Index::open_or_create(MmapDirectory::open(dir)?, schema)
-            .with_context(|| format!("opening tantivy index in {}", dir.display()))?;
+        let index =
+            Index::open_or_create(MmapDirectory::open(dir)?, schema).with_context(|| {
+                format!(
+                    "opening tantivy index in {} (after a schema change it must be rebuilt: \
+                     see DESIGN.md §3, \"Rebuilding the local index\")",
+                    dir.display()
+                )
+            })?;
         Self::init(index, fields)
     }
 
@@ -159,7 +169,8 @@ impl TextIndex {
         w.delete_term(Term::from_field_u64(self.fields.doc_id, doc_id));
     }
 
-    /// Replace the indexed copy of `doc`, whose contract has these aliases.
+    /// Replace the indexed copy of `doc`, whose contract has these aliases and source terms
+    /// (see [`crate::sources::source_terms`]).
     pub fn upsert(
         &self,
         w: &IndexWriter,
@@ -167,12 +178,16 @@ impl TextIndex {
         contract_id: &str,
         doc: &Doc,
         aliases: &[String],
+        source: &[String],
     ) -> Result<()> {
         self.delete(w, doc_id);
         let f = &self.fields;
         let mut d = TantivyDocument::new();
         for a in aliases {
             d.add_text(f.aliases, a);
+        }
+        for t in source {
+            d.add_text(f.source, t);
         }
         d.add_u64(f.doc_id, doc_id);
         d.add_text(f.contract_id, contract_id);
@@ -197,6 +212,29 @@ impl TextIndex {
         w: &IndexWriter,
         contract_id: &str,
         aliases: &[String],
+    ) -> Result<usize> {
+        self.rewrite(w, contract_id, self.fields.aliases, aliases)
+    }
+
+    /// Re-index every committed doc of `contract_id` with new source terms. Returns how many
+    /// docs were rewritten.
+    pub fn set_source(
+        &self,
+        w: &IndexWriter,
+        contract_id: &str,
+        source: &[String],
+    ) -> Result<usize> {
+        self.rewrite(w, contract_id, self.fields.source, source)
+    }
+
+    /// Re-index every committed doc of `contract_id` with `values` in the multi-valued text
+    /// field `replaced`, keeping every other field.
+    fn rewrite(
+        &self,
+        w: &IndexWriter,
+        contract_id: &str,
+        replaced: Field,
+        values: &[String],
     ) -> Result<usize> {
         self.reader.reload()?;
         let searcher = self.reader.searcher();
@@ -223,8 +261,16 @@ impl TextIndex {
                     d.add_text(field, v);
                 }
             }
-            for a in aliases {
-                d.add_text(f.aliases, a);
+            for field in [f.aliases, f.source] {
+                if field == replaced {
+                    for v in values {
+                        d.add_text(field, v);
+                    }
+                } else {
+                    for v in old.get_all(field).filter_map(|v| v.as_str()) {
+                        d.add_text(field, v);
+                    }
+                }
             }
             self.delete(w, doc_id);
             w.add_document(d)?;
@@ -232,13 +278,18 @@ impl TextIndex {
         Ok(addrs.len())
     }
 
-    /// BM25 over title, text and aliases.
+    /// BM25 over title, text, aliases and source.
     pub fn query(&self, query: &str, limit: usize) -> Result<Vec<Hit>> {
         self.reader.reload()?;
         let searcher = self.reader.searcher();
         let parser = QueryParser::for_index(
             &self.index,
-            vec![self.fields.title, self.fields.text, self.fields.aliases],
+            vec![
+                self.fields.title,
+                self.fields.text,
+                self.fields.aliases,
+                self.fields.source,
+            ],
         );
         let q = parser.parse_query(query)?;
         let top = searcher.search(&q, &TopDocs::with_limit(limit).order_by_score())?;
@@ -261,6 +312,10 @@ impl TextIndex {
                     link: text(self.fields.link),
                     aliases: d
                         .get_all(self.fields.aliases)
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect(),
+                    source: d
+                        .get_all(self.fields.source)
                         .filter_map(|v| v.as_str().map(str::to_owned))
                         .collect(),
                 })

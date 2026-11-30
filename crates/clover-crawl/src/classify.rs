@@ -1,15 +1,20 @@
-//! Picks the extractor for a contract: known code hashes first, then state layout, then
-//! the app map (code shipped inside a known site's archive).
+//! Picks the extractor for a contract: pointer ids, then known code hashes, then state
+//! layout, then the app map (code shipped inside a known site's archive).
 
 use std::sync::LazyLock;
 
 use anyhow::Result;
 
-use crate::extract::{freenames, website};
+use crate::extract::freebird::{self, FreebirdKind};
+use crate::extract::{atlas, freenames, river, website};
 use crate::store::App;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Kind {
+    /// River's `river.room-contract` pointer record ([`river::ROOM_POINTER_ID`]).
+    RiverPointer,
+    /// Atlas's `atlas.index-contract` pointer record ([`atlas::INDEX_POINTER_ID`]).
+    AtlasPointer,
     Website,
     /// Code hash in the app map: attributed to the app at `site_id`, labelled `label`.
     AppOwned {
@@ -18,25 +23,57 @@ pub enum Kind {
     },
     FreenamesRegistry,
     FreenamesZone,
+    Freebird(FreebirdKind),
+    RiverRoom,
+    AtlasIndex,
     Unknown,
 }
 
+pub const RIVER_POINTER: &str = "river-pointer";
+pub const ATLAS_POINTER: &str = "atlas-pointer";
 pub const WEBSITE: &str = "website";
 pub const APP_OWNED: &str = "app-owned";
 pub const FREENAMES_REGISTRY: &str = "freenames-registry";
 pub const FREENAMES_ZONE: &str = "freenames-zone";
+pub const FREEBIRD_DIRECTORY: &str = "freebird-directory";
+pub const FREEBIRD_FEED: &str = "freebird-feed";
+pub const FREEBIRD_INBOX: &str = "freebird-inbox";
+pub const RIVER_ROOM: &str = "river-room";
+pub const ATLAS_INDEX: &str = "atlas-index";
 pub const UNKNOWN: &str = "unknown";
 
 impl Kind {
     /// The name stored in `contracts.kind`.
     pub fn name(&self) -> &'static str {
         match self {
+            Kind::RiverPointer => RIVER_POINTER,
+            Kind::AtlasPointer => ATLAS_POINTER,
             Kind::Website => WEBSITE,
             Kind::AppOwned { .. } => APP_OWNED,
             Kind::FreenamesRegistry => FREENAMES_REGISTRY,
             Kind::FreenamesZone => FREENAMES_ZONE,
+            Kind::Freebird(FreebirdKind::Directory(_)) => FREEBIRD_DIRECTORY,
+            Kind::Freebird(FreebirdKind::Feed(_)) => FREEBIRD_FEED,
+            Kind::Freebird(FreebirdKind::Inbox(_)) => FREEBIRD_INBOX,
+            Kind::RiverRoom => RIVER_ROOM,
+            Kind::AtlasIndex => ATLAS_INDEX,
             Kind::Unknown => UNKNOWN,
         }
+    }
+
+    pub fn is_pointer(&self) -> bool {
+        matches!(self, Kind::RiverPointer | Kind::AtlasPointer)
+    }
+}
+
+/// The pointer kind of a contract id, if it is one of the pointers the crawler resolves.
+pub fn pointer_kind(id: &str) -> Option<Kind> {
+    if id == river::ROOM_POINTER_ID {
+        Some(Kind::RiverPointer)
+    } else if id == atlas::INDEX_POINTER_ID {
+        Some(Kind::AtlasPointer)
+    } else {
+        None
     }
 }
 
@@ -49,18 +86,47 @@ pub static REGISTRY_CODE_HASH: LazyLock<String> =
     LazyLock::new(|| base58_of_hex(freenames::REGISTRY_CODE_HASH));
 pub static ZONE_CODE_HASH: LazyLock<String> =
     LazyLock::new(|| base58_of_hex(freenames::ZONE_CODE_HASH));
+static RIVER_LEGACY_ROOM_CODE_HASHES: LazyLock<Vec<String>> =
+    LazyLock::new(river::legacy_room_code_hashes);
+
+/// Code hashes learnt from pointer records in this run (base58).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Resolved {
+    /// The room contract code hash River's pointer names.
+    pub river_room: Option<String>,
+    /// The index contract code hash Atlas's pointer names.
+    pub atlas_index: Option<String>,
+}
 
 /// `app` looks the code hash up in the app map; it is only asked when nothing else matched.
 pub fn classify(
+    id: &str,
     code_hash: &str,
     state: &[u8],
+    resolved: &Resolved,
     app: impl FnOnce() -> Result<Option<App>>,
 ) -> Result<Kind> {
+    if let Some(kind) = pointer_kind(id) {
+        return Ok(kind);
+    }
     if code_hash == *REGISTRY_CODE_HASH {
         return Ok(Kind::FreenamesRegistry);
     }
     if code_hash == *ZONE_CODE_HASH {
         return Ok(Kind::FreenamesZone);
+    }
+    if let Some(kind) = freebird::kind_of(code_hash) {
+        return Ok(Kind::Freebird(kind));
+    }
+    if resolved.river_room.as_deref() == Some(code_hash)
+        || RIVER_LEGACY_ROOM_CODE_HASHES.iter().any(|h| h == code_hash)
+    {
+        return Ok(Kind::RiverRoom);
+    }
+    if resolved.atlas_index.as_deref() == Some(code_hash)
+        || atlas::LEGACY_INDEX_CODE_HASHES.contains(&code_hash)
+    {
+        return Ok(Kind::AtlasIndex);
     }
     // Layout before the app map: a site archive may well ship the web container's own wasm.
     if website::is_webapp(state) {
@@ -97,14 +163,36 @@ mod tests {
                 label: "app".into(),
             }))
         };
-        assert_eq!(
-            classify(&ZONE_CODE_HASH, b"{}", app).unwrap(),
-            Kind::FreenamesZone
-        );
-        assert_eq!(classify("X", b"{}", none).unwrap(), Kind::Unknown);
-        assert_eq!(classify("X", b"{}", app).unwrap().name(), APP_OWNED);
+        let r = Resolved {
+            river_room: Some("ROOM".into()),
+            atlas_index: Some("INDEX".into()),
+        };
+        let c = |id: &str, hash: &str, state: &[u8]| classify(id, hash, state, &r, app).unwrap();
+        assert_eq!(c("X", &ZONE_CODE_HASH, b"{}"), Kind::FreenamesZone);
+        assert_eq!(classify("X", "X", b"{}", &r, none).unwrap(), Kind::Unknown);
+        assert_eq!(c("X", "X", b"{}").name(), APP_OWNED);
         let mut web = 0u64.to_be_bytes().to_vec();
         web.extend_from_slice(&0u64.to_be_bytes());
-        assert_eq!(classify("X", &web, app).unwrap(), Kind::Website);
+        assert_eq!(c("X", "X", &web), Kind::Website);
+
+        assert_eq!(c(river::ROOM_POINTER_ID, "X", b""), Kind::RiverPointer);
+        assert_eq!(c(atlas::INDEX_POINTER_ID, "X", b""), Kind::AtlasPointer);
+        assert_eq!(c("X", "ROOM", b""), Kind::RiverRoom);
+        let legacy = river::legacy_room_code_hashes();
+        assert_eq!(c("X", &legacy[0], b""), Kind::RiverRoom);
+        assert_eq!(c("X", "INDEX", b""), Kind::AtlasIndex);
+        assert_eq!(
+            c("X", atlas::LEGACY_INDEX_CODE_HASHES[0], b""),
+            Kind::AtlasIndex
+        );
+        for (fb, hash) in freebird::code_hashes() {
+            assert_eq!(c("X", &hash, &web), Kind::Freebird(fb));
+        }
+        // Not resolved: the current hashes are unknown.
+        let none_resolved = Resolved::default();
+        assert_eq!(
+            classify("X", "ROOM", b"", &none_resolved, || Ok(None)).unwrap(),
+            Kind::Unknown
+        );
     }
 }

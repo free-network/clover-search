@@ -134,21 +134,6 @@ const REQUIRED_TABLES: [&str; 6] = [
     "aliases",
 ];
 
-fn confidence_rank(c: &rusqlite::types::Value) -> Result<f64> {
-    use rusqlite::types::Value as V;
-    Ok(match c {
-        V::Text(t) => match t.as_str() {
-            "high" => 3.0,
-            "medium" => 2.0,
-            "low" => 1.0,
-            other => bail!("sources: unknown confidence {other:?}"),
-        },
-        V::Integer(i) => *i as f64,
-        V::Real(r) => *r,
-        other => bail!("sources: unsupported confidence value {other:?}"),
-    })
-}
-
 fn load_store(path: &Path) -> Result<StoreData> {
     ensure!(
         path.exists(),
@@ -198,26 +183,37 @@ fn load_store(path: &Path) -> Result<StoreData> {
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
 
-    // Best source per contract: highest confidence, then the smallest URL (deterministic).
-    let mut sources: HashMap<String, (f64, String)> = HashMap::new();
-    let mut stmt = conn.prepare("SELECT contract_id, repo_url, confidence FROM sources")?;
+    // Best source per contract, as the crawler picks it (`Store::best_source`): highest
+    // confidence, then method known > code-search > atlas > site-links, then the smallest
+    // URL. The rows come best first; the first one per contract wins.
+    let mut sources: HashMap<String, String> = HashMap::new();
+    let mut stmt = conn.prepare(
+        "SELECT contract_id, repo_url, confidence, method FROM sources
+         ORDER BY contract_id,
+            CASE confidence WHEN 'high' THEN 0 WHEN 'medium' THEN 1 WHEN 'low' THEN 2 END,
+            CASE method WHEN 'known' THEN 0 WHEN 'code-search' THEN 1
+                        WHEN 'atlas' THEN 2 WHEN 'site-links' THEN 3 END,
+            repo_url",
+    )?;
     let rows = stmt.query_map([], |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
-            r.get::<_, rusqlite::types::Value>(2)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
         ))
     })?;
     for row in rows {
-        let (contract, url, confidence) = row?;
-        let rank = confidence_rank(&confidence)?;
-        let better = match sources.get(&contract) {
-            None => true,
-            Some((r, u)) => rank > *r || (rank == *r && url < *u),
-        };
-        if better {
-            sources.insert(contract, (rank, url));
-        }
+        let (contract, url, confidence, method) = row?;
+        ensure!(
+            ["high", "medium", "low"].contains(&confidence.as_str()),
+            "sources: unknown confidence {confidence:?}"
+        );
+        ensure!(
+            ["known", "code-search", "atlas", "site-links"].contains(&method.as_str()),
+            "sources: unknown method {method:?}"
+        );
+        sources.entry(contract).or_insert(url);
     }
 
     let mut aliases: HashMap<String, Vec<String>> = HashMap::new();
@@ -235,7 +231,7 @@ fn load_store(path: &Path) -> Result<StoreData> {
         blocked_authors,
         contracts,
         edges,
-        sources: sources.into_iter().map(|(c, (_, u))| (c, u)).collect(),
+        sources,
         aliases,
     })
 }

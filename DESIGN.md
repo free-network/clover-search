@@ -87,6 +87,28 @@ is replaced and no other contract references it.
 * `docs(doc_id, contract_id, item_key, kind, hash)` — doc ids and change detection; the text itself lives in tantivy (§5)
 * `edges(src_contract, dst_contract)` — the link graph, used for PageRank
 * `blocklist(contract_id | author, reason)`
+* `freebird_authors(contract_id, author)` — the author of each Freebird feed and
+  inbox, learnt from directories, inboxes, feeds and the GET's params
+* `river_rooms(room_id, owner_vk)` — River room owners (seeds, invites, Atlas, params)
+* `pointer_floors(pointer_id, version, code_hash)` — anti-rollback floor of each
+  resolved pointer record
+* `sources(contract_id, repo_url, method, confidence)` and
+  `code_search(contract_id, searched_at, result_json)` — see "Code links and sources"
+
+**Rebuilding the local index.** A tantivy schema change (e.g. the `source`
+field) makes the old index unreadable; `TextIndex::open` fails and says so.
+Rebuild by deleting the index directory and making every contract re-extract:
+`rm -r data/index && sqlite3 data/clover.sqlite "UPDATE contracts SET
+state_hash = NULL, next_fetch = NULL; UPDATE docs SET hash = ''"`, then
+`clover-search crawl`. This re-fetches everything.
+
+**Pointers.** At the start of every run the crawler GETs River's
+`river.room-contract` pointer and Atlas's `atlas.index-contract` pointer
+(their states are stored like any other contract's, kinds `river-pointer` and
+`atlas-pointer`). If either does not verify, the run stops: without the
+current code hashes, rooms and the Atlas index can't be classified. River's
+pointer is checked against the floor compiled into `river.rs`; Atlas's against
+the floor persisted from the last resolution.
 
 **Fetching.**
 
@@ -159,6 +181,29 @@ stored as `sources(contract_id, repo_url, method, confidence)`, found by:
 The best source is shown as a badge on results, and the repo's owner/name is
 indexed with the site's docs, so a search for `scobru` finds that person's
 sites.
+
+How it is implemented:
+* **Best source**: highest confidence, then method known > code-search >
+  atlas > site-links, then the smallest URL. The crawler and the builder use
+  the same order. It goes into the tantivy field `source` as `owner/repo` and
+  `owner`; docs are re-indexed whenever a contract's best source changes.
+* **known** is replaced from `seeds.toml` at the start of every crawl.
+* **site-links** is replaced on every extraction of a website from its
+  `code_links` (`package.json` `repository` counts as a link).
+* **atlas** is replaced from the current Atlas index only (retired
+  generations are frozen snapshots).
+* **code-search**: `clover-search sources search [--limit N]` (default 10)
+  calls `GET https://api.github.com/search/code?q=<contract id>` for website
+  contracts not searched in the last 30 days, never-searched first. Requests
+  are spaced 6 s apart (GitHub allows 10 code searches a minute); a 403/429
+  with `Retry-After`, or with `X-RateLimit-Remaining: 0`, waits and retries
+  (up to 3 times); a used-up quota after a success waits for
+  `X-RateLimit-Reset`. The parsed first page (`total_count`, distinct repos) is
+  cached in `code_search`. Every repo hit is a source with confidence high.
+  The token is `GITHUB_TOKEN`, read from the environment or a gitignored
+  `.env` at the working directory (loaded with `dotenvy`; real environment
+  variables win); it is never logged.
+* `clover-search sources list [id]` prints the sources, best first (`*`).
 
 **Apps without source (e.g. Freefold `BQSfdAxj…`).** Many apps ship their
 contract wasm inside their site archive (Freefold has `community_shard.wasm`,
@@ -365,12 +410,27 @@ Every contract id found in the source trees, in `seeds.toml`:
 | `Lci4MiN15tQ41PKqkzbj2mi9qXMuphQG8vU4tqt5CJG` | Freebird directory (live build) | Freebird `ui/src/keys.rs` |
 | `CDC7PTxNxfaNnJ3RJs8UrNHTScpT2NTujhvUiwirVejE` | FreeNames site (registry/zones derive from code hashes) | FreeNames docs |
 | `H95nuEskNdZkteREY4fVRVQyj3cjiG5iNJcQM64pFK8p` | unknown app (🌦️ link) | River official room description |
-| room owner `4uNUKFzZQCnzo4K2ecZ16cMsYEEfoaRS35z6exEsbvm4` | River Official room (name and description only) | River `ui/src/short_handle.rs` |
+| `HhGmKLAhGSpwUx46eTDnjxiAvaWtMSfMDQek8hwSUpnT` | FreeNames registry (names → owner personas → zones) | derived from the registry code hash and admin key (`freenames::registry_id`) |
+| room owner `4uNUKFzZQCnzo4K2ecZ16cMsYEEfoaRS35z6exEsbvm4` | River Official room (name and description only); `[[river_room]]`, its room id follows the current room code hash | River `ui/src/short_handle.rs` |
 
-Pointer records used to resolve current code hashes (not indexed):
-River `Ai4VLoC2jGdhpcB2UU8VPo3efUoxjm1Ju9VKXqRC63Az` (room contract),
-`6qF2H5JRPBxbKC45UtPnzdDzyfsejYFW1UwDLGDU66mu` (chat delegate). Atlas
-publishes its own pointer (see its `FREENET.md`).
+The Freebird directory ids are also derived in code
+(`freebird::directory_ids()`) and enqueued on every run, whatever
+`seeds.toml` says.
+
+Pointer records used to resolve current code hashes (`[[pointer]]`, not
+indexed; fetched at the start of every run, see §3 "Pointers"):
+
+| Id | Pointer |
+|---|---|
+| `Ai4VLoC2jGdhpcB2UU8VPo3efUoxjm1Ju9VKXqRC63Az` | River `river.room-contract` |
+| `6qF2H5JRPBxbKC45UtPnzdDzyfsejYFW1UwDLGDU66mu` | River chat delegate (listed, not used) |
+| `BwsKx5iDhjBJGDNAPtZbbC9f6twDAUrnb2Yh1D6Wng2K` | Atlas `atlas.index-contract` (Atlas `FREENET.md`) |
+
+Known source repos (`[[source]]`, confidence high): River web container →
+`freenet/river`, Freebird web app → `skandragon/freenet-freebird`, FreeNames
+site → `scobru/freenames`, Atlas UI → `freenet/atlas`, freenet.org →
+`freenet/web` (named as the freenet.org site repo in freenet-core's
+`open_link.rs` and `operations.rs`).
 
 **Node cache.** At the start of every crawl run (and every 30 minutes during
 a long run), the crawler asks our node for every contract it currently hosts:
@@ -481,6 +541,17 @@ Smaller choices made during implementation and accepted in bulk
 * Only candidates are dropped on not-found. Other contracts back off,
   starting at 10 minutes, doubling, and capped at 7 days.
 * Websites and unknown contracts are re-crawled daily.
+* Re-crawl intervals of the other kinds: Freebird feeds and directories and
+  FreeNames hourly; Freebird inboxes, River rooms, the Atlas index and the
+  pointers (also re-read at every run start) daily.
+* A Freebird feed's author comes from the GET's params when the code came
+  with it, else from `freebird_authors`; with neither the feed fails. A River
+  room's owner comes the same way from its params (CBOR
+  `ChatRoomParametersV1`, which the room id is derived from), else
+  `river_rooms`.
+* River room links and invite codes are looked for in the title and text of
+  every doc (indexed or noindex), including room descriptions.
+* Pointer GETs at run start don't count against `--max`.
 * Back-off is per contract: 10 minutes, doubling, capped at 7 days, reset
   on success.
 * **A node outage is not a contract failure.** If the local node can't be

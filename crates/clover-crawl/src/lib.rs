@@ -8,5 +8,6 @@ pub mod extract;
 pub mod node;
 pub mod publish;
 pub mod seeds;
+pub mod sources;
 pub mod store;
 pub mod text_index;

@@ -8,10 +8,10 @@
 use std::str::FromStr;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail};
 use freenet_stdlib::client_api::{
-    ClientRequest, ContractRequest, ContractResponse, HostResponse, NodeDiagnosticsConfig,
-    NodeQuery, QueryResponse, WebApi,
+    ClientRequest, ContractRequest, ContractResponse, ErrorKind, HostResponse,
+    NodeDiagnosticsConfig, NodeQuery, QueryResponse, WebApi,
 };
 use freenet_stdlib::prelude::ContractInstanceId;
 use tokio::sync::{Mutex, Semaphore};
@@ -39,6 +39,45 @@ pub struct Code {
     pub params: Vec<u8>,
 }
 
+/// The node could not be reached at all (connection refused, connect timeout, failed
+/// WebSocket handshake). Says nothing about the contract being fetched; the crawler pauses
+/// instead of backing the contract off. Match it with `err.downcast_ref::<NodeUnavailable>()`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeUnavailable {
+    pub url: String,
+    pub reason: String,
+}
+
+impl std::fmt::Display for NodeUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "node at {} is unreachable: {}", self.url, self.reason)
+    }
+}
+
+impl std::error::Error for NodeUnavailable {}
+
+/// Whether `err` (or anything in its chain) is a [`NodeUnavailable`].
+pub fn is_unavailable(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|e| e.downcast_ref::<NodeUnavailable>().is_some())
+}
+
+/// How one request on one connection ended, when it did not deliver a response.
+enum Exchange {
+    /// The connection was closed under us; worth one retry on a fresh connection.
+    Closed(anyhow::Error),
+    /// Timed out or answered with an error: a per-request failure.
+    Failed(anyhow::Error),
+}
+
+impl Exchange {
+    fn into_error(self) -> anyhow::Error {
+        match self {
+            Exchange::Closed(e) | Exchange::Failed(e) => e,
+        }
+    }
+}
+
 pub struct Node {
     url: String,
     timeout: Duration,
@@ -56,30 +95,71 @@ impl Node {
         }
     }
 
+    /// Open a connection. Every failure here (refused, timed out, failed handshake) is a
+    /// [`NodeUnavailable`]: the node is down, no contract is at fault.
     async fn connect(&self) -> Result<WebApi> {
+        let unavailable = |reason: String| NodeUnavailable {
+            url: self.url.clone(),
+            reason,
+        };
         let (ws, _) = tokio::time::timeout(self.timeout, connect_async(self.url.as_str()))
             .await
-            .map_err(|_| anyhow!("connecting to {} timed out", self.url))?
-            .with_context(|| format!("connecting to {}", self.url))?;
+            .map_err(|_| unavailable(format!("connect timed out after {:?}", self.timeout)))?
+            .map_err(|e| unavailable(e.to_string()))?;
         debug!(url = %self.url, "connected to node");
         Ok(WebApi::start(ws))
     }
 
-    /// Send one request on a pooled connection and wait for its one response.
+    /// Connect once, keeping the connection for the next request. Fails with
+    /// [`NodeUnavailable`] while the node is down.
+    pub async fn probe(&self) -> Result<()> {
+        let _slot = self.slots.acquire().await?;
+        let api = self.connect().await?;
+        self.idle.lock().await.push(api);
+        Ok(())
+    }
+
+    /// Send one request on a pooled connection and wait for its one response. A pooled
+    /// connection that turns out closed (the node restarted since it was opened) is replaced
+    /// by a fresh one once, so a node outage surfaces as [`NodeUnavailable`] from connecting.
     async fn request(&self, what: &str, request: ClientRequest<'static>) -> Result<HostResponse> {
         let _slot = self.slots.acquire().await?;
         let pooled = self.idle.lock().await.pop();
-        let mut api = match pooled {
-            Some(api) => api,
-            None => self.connect().await?,
-        };
+        if let Some(api) = pooled {
+            match self.exchange(api, what, request.clone()).await {
+                Err(Exchange::Closed(e)) => {
+                    debug!(url = %self.url, "pooled connection closed ({e:#}); reconnecting")
+                }
+                other => return other.map_err(Exchange::into_error),
+            }
+        }
+        let api = self.connect().await?;
+        self.exchange(api, what, request)
+            .await
+            .map_err(Exchange::into_error)
+    }
+
+    async fn exchange(
+        &self,
+        mut api: WebApi,
+        what: &str,
+        request: ClientRequest<'static>,
+    ) -> std::result::Result<HostResponse, Exchange> {
         api.send(request)
             .await
-            .with_context(|| format!("sending {what}"))?;
+            .map_err(|e| Exchange::Closed(anyhow!("sending {what}: {e}")))?;
         let response = tokio::time::timeout(self.timeout, api.recv())
             .await
-            .map_err(|_| anyhow!("{what} timed out after {:?}", self.timeout))?
-            .map_err(|e| anyhow!("{what} failed: {e}"))?;
+            .map_err(|_| Exchange::Failed(anyhow!("{what} timed out after {:?}", self.timeout)))?
+            .map_err(|e| {
+                let err = anyhow!("{what} failed: {e}");
+                match e.kind() {
+                    ErrorKind::ChannelClosed
+                    | ErrorKind::Disconnect
+                    | ErrorKind::TransportProtocolDisconnect => Exchange::Closed(err),
+                    _ => Exchange::Failed(err),
+                }
+            })?;
         // Only a connection that delivered a whole answer to its request is reused.
         self.idle.lock().await.push(api);
         Ok(response)
