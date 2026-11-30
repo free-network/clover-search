@@ -58,6 +58,8 @@
           # Tests need the workspace's dev setup; run them in the dev shell.
           doCheck = false;
           nativeBuildInputs = [ pkgs.pkg-config ];
+          # zstd-sys, lzma-sys and libsqlite3-sys link the system libraries when pkg-config finds them.
+          buildInputs = [ pkgs.zstd pkgs.xz pkgs.sqlite ];
           meta.mainProgram = "clover-search";
         };
       in
@@ -75,8 +77,10 @@
             # Dioxus CLI: keep in step with `dioxus` in crates/clover-ui/Cargo.toml
             dioxus-cli
 
-            # Build dependencies (sqlite, zstd and xz are built from source by their crates)
+            # Build dependencies (zstd-sys/lzma-sys link these via pkg-config; sqlite is bundled)
             pkg-config
+            zstd
+            xz
 
             # For WASM. dx refuses to build unless wasm-bindgen-cli matches the
             # `wasm-bindgen` version in Cargo.lock exactly; bump both together.
