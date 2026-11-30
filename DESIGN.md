@@ -522,6 +522,16 @@ Smaller choices made during implementation and accepted in bulk
 * Code links are lowercased in full and cut to `owner/repo` (GitLab subgroups
   become `group/sub`). Subdomains such as `gist.github.com` are skipped, and a
   fixed list of non-repo paths is excluded.
+* A code link must be followed by text (end of input, printable ASCII,
+  whitespace, NUL or a valid UTF-8 char). In a wasm data section string
+  literals sit back to back, so a URL runs into the next literals and ends
+  only at binary data; such a link is dropped. (Freebird's UI wasm gave
+  `skandragon/freenet-freebird_blanknoopener` from the literals
+  `…/freenet-freebird`, `_blank`, `noopener`.) A URL followed by text in wasm
+  still counts, and may still have absorbed a following literal.
+* GitHub links must be names GitHub allows: owner 1–39 letters, digits and
+  hyphens, not starting with a hyphen; repo 1–100 letters, digits, `.`, `-`,
+  `_`. Other hosts are not checked beyond the scanner's character set.
 * The `repository` field of the root `package.json` is read, including npm
   shorthands.
 

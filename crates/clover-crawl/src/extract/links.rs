@@ -212,9 +212,54 @@ fn code_repo(hay: &[u8], cap: &Captures) -> Option<String> {
     if NON_REPO_OWNERS.contains(&owner.as_str()) {
         return None;
     }
+    // The repo name must end in text. In binary data, such as a wasm module's data section,
+    // string literals sit back to back with no delimiter, so the name runs into the next
+    // literals (Freebird's `…/freenet-freebird` + `_blank` + `noopener`) and stops only at
+    // the next binary byte; where the URL really ends can't be known, so it is dropped.
+    if !text_follows(&hay[cap.get(0).unwrap().end()..]) {
+        return None;
+    }
     let repo = repo.trim_end_matches('.');
     let repo = repo.strip_suffix(".git").unwrap_or(repo);
-    (!repo.is_empty()).then(|| format!("https://{host}/{owner}/{repo}"))
+    if repo.is_empty() || (host == "github.com" && !(github_owner_ok(&owner) && github_repo_ok(repo))) {
+        return None;
+    }
+    Some(format!("https://{host}/{owner}/{repo}"))
+}
+
+/// True at the end of the input, or if `rest` starts with a printable ASCII char, whitespace,
+/// a NUL terminator or a valid multi-byte UTF-8 char.
+fn text_follows(rest: &[u8]) -> bool {
+    match rest.first() {
+        None => true,
+        Some(&b) if b.is_ascii() => b == 0 || b.is_ascii_graphic() || b.is_ascii_whitespace(),
+        Some(_) => {
+            let head = &rest[..rest.len().min(4)];
+            let valid = match std::str::from_utf8(head) {
+                Ok(_) => head.len(),
+                Err(e) => e.valid_up_to(),
+            };
+            valid > 0
+        }
+    }
+}
+
+/// A GitHub user or organization name: 1–39 chars, ASCII letters, digits and hyphens, not
+/// starting with a hyphen. (New accounts also can't end with one or have two in a row, but
+/// some old accounts do, so those are accepted.)
+fn github_owner_ok(owner: &str) -> bool {
+    (1..=39).contains(&owner.len())
+        && !owner.starts_with('-')
+        && owner.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// A GitHub repository name: 1–100 chars of ASCII letters, digits, `.`, `-` and `_`,
+/// not `.` or `..`.
+fn github_repo_ok(repo: &str) -> bool {
+    (1..=100).contains(&repo.len())
+        && repo != "."
+        && repo != ".."
+        && repo.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
 }
 
 #[cfg(test)]
@@ -334,8 +379,39 @@ mod tests {
             ("gitlab:group/proj", Some("https://gitlab.com/group/proj")),
             ("freenet/river", Some("https://github.com/freenet/river")),
             ("https://bitbucket.org/a/b", None),
+            // Names GitHub can't have.
+            ("https://github.com/under_score/repo", None),
+            ("https://github.com/dot.ted/repo", None),
+            ("https://github.com/-lead/repo", None),
+            (&format!("https://github.com/{}/repo", "a".repeat(40)), None),
+            (&format!("https://github.com/a/{}", "r".repeat(101)), None),
+            (&format!("https://github.com/{}/{}", "a".repeat(39), "r".repeat(100)), Some(&*format!("https://github.com/{}/{}", "a".repeat(39), "r".repeat(100)))),
+            // GitLab owners may have `_` and `.`.
+            ("https://gitlab.com/dot.ted_owner/repo", Some("https://gitlab.com/dot.ted_owner/repo")),
         ] {
             assert_eq!(normalize_code_url(input).as_deref(), want, "{input}");
         }
+    }
+
+    /// Regression: Freebird's site (`8nXH9SDH…`) gave `skandragon/freenet-freebird_blanknoopener`.
+    /// The bytes are from its `assets/freebird-ui_bg-*.wasm`: the Rust string literals
+    /// `https://github.com/skandragon/freenet-freebird`, `_blank` and `noopener` sit back
+    /// to back in the data section, followed by binary data.
+    #[test]
+    fn code_link_in_wasm_data_is_dropped() {
+        let wasm: &[u8] = b"\x00\x01\x00\x00\x00footermuted app-footer\x00\x00\x05\xfcI\x00\x05\x00\x00\x00V,J\x00\x10\x00A\x80\xd9\xa8\x02\x0bIhttps://github.com/skandragon/freenet-freebird_blanknoopener\xcc\xeeL\x00\x04\x00\x00\x00\x80,J\x00.\x00A\xd4\xd9\xa8\x02\x0b\r\xc4!M\x00\x06\x00\x00\x00\xae,J\x00\x06\x00A\xec\xd9\xa8\x02\x0b\r\xb0\xeeL\x00\x03\x00\x00\x00\xb4,J\x00\x08\x00A\x84\xda\xa8\x02\x0b\x19freenet-freebird\x01\x00\x00\x00";
+        assert!(scan(OWN, wasm).code_links.is_empty());
+
+        // In text the name ends at quotes, entities, escapes and markup.
+        let text = concat!(
+            r#"<a href="https://github.com/a/one" target="_blank" rel="noopener">"#,
+            r#"'https://github.com/a/two'&quot;x https://github.com/a/three&amp;y "#,
+            r#""https://github.com/a/four\"_blank\" https://github.com/a/five</a> "#,
+            "https://github.com/a/six\u{2019}s https://github.com/a/seven\0more https://github.com/a/eight",
+        );
+        assert_eq!(
+            scan(OWN, text.as_bytes()).code_links,
+            ["one", "two", "three", "four", "five", "six", "seven", "eight"].map(|r| format!("https://github.com/a/{r}"))
+        );
     }
 }
