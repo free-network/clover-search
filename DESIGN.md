@@ -1,0 +1,306 @@
+# clover-search — design
+
+A full-text search engine for Freenet. A crawler running next to our own node
+discovers contracts by following links, pulls content out of each one with an
+extractor for its type, and builds an inverted index. The index is published
+**into Freenet** as signed, versioned shard contracts. A search UI, itself a
+Freenet web app, answers queries in the user's browser by fetching only the
+shards its query terms land in.
+
+## 1. Constraints from the platform
+
+Taken from `freenet-core`, River and Freebird source; these decide the shape.
+
+| Fact | Source | Consequence |
+|---|---|---|
+| Contract id = hash(wasm, params); there is no list of all contracts | `docs/design/demand-driven-hosting.md` | Discovery happens only by following links, starting from seeds |
+| `GET { return_contract_code: true }` returns the wasm | `river/cli/src/api.rs` | The code hash identifies the contract type, which picks the extractor |
+| Every website uses the same state layout `[u64 len][CBOR meta][u64 len][tar.xz]` (`fdev website`, River's and freenet-shared's web containers) | `crates/website-contract/README.md` | Websites are detected by state layout, without knowing their code hash |
+| State cap is 50 MiB, but writes start failing well before that; ~1 MB is the practical ceiling | `MAX_STATE_SIZE`, Freebird `kb/specs/architecture.md` | Index shards stay ≤ 1 MB |
+| Contracts do no I/O and cannot read other contracts; nothing in the network runs queries | Freebird architecture spec | Queries are answered by the client |
+| Web apps run in a sandboxed iframe that can only reach the local node's WS API | `server/path_handlers.rs` | An external search server is unreachable from a web app, and would see every query anyway |
+| Hosting follows demand; anything nobody reads gets dropped ("an unwatched contract rots") | hosting doc, Freebird | Popular shards replicate on their own; the publisher has to re-PUT periodically |
+| A client gets 500 subscriptions per connection, and client operations are rate-limited | `contract/executor.rs`, `client_events/user_op_rate_limit.rs` | The crawler re-crawls on a schedule instead of subscribing to everything |
+| Addresses move whenever an app's wasm changes | River `FREENET.md`, Freebird `address-derivation.md` | Code hashes come from pointer records or vendored wasm, never hard-coded |
+
+### Why build locally and publish into Freenet
+
+* **Indexing needs a local download either way.** Text and links can only be
+  extracted from fetched content, so the crawler pulls everything it indexes.
+* **An external query server** can't be reached from a Freenet web app and
+  learns what every user searches for. Rejected.
+* **Every client crawling for itself** means every user downloads the whole
+  network. Rejected.
+* **A static sharded index in Freenet** means a query costs a handful of GETs.
+  The network does the replication for us, and the index is signed, so readers
+  can verify it came from us. **Chosen.**
+
+### Prior art: Atlas
+
+[freenet/atlas](https://github.com/freenet/atlas) (live at
+`771DvtPMwt2PumPyrFvsz7fpvU1gogcmb5qtS1yYEEH9`) is a curated discovery layer:
+a single index contract holding signed entries, one per resource, each
+described by an LLM, plus public River rooms. clover-search differs in two
+ways: it is an automatic full-text crawler (every page, every peep), and its
+index is sharded so it can grow past one contract. Atlas is used here as a
+**seed source**. Publishing our resource summaries as Atlas descriptors is a
+possible later step.
+
+## 2. Components
+
+```
+seeds ──► crawler ──► SQLite (frontier, contracts, docs, edges)
+            │ WS API of our own node                │
+            ▼                                       ▼
+      extractors (by type)                    index builder
+                                                   │
+                                     shards + manifest (signed)
+                                                   │
+                                     publisher ──► Freenet (signed-shard-contract)
+                                                   ▲
+           search UI (Dioxus web app) ── GET shards ┘
+```
+
+Workspace crates (Rust; River and Freebird provide Rust types):
+
+| Crate | Role |
+|---|---|
+| `clover-index` | Index format, tokenizer, query and ranking. Used by the builder, the CLI and the UI (compiled to wasm), so all three rank identically |
+| `clover-crawl` | Frontier, fetcher, extractors, SQLite store (crawl state), tantivy (doc text, BM25) |
+| `clover` (bin) | `crawl`, `build`, `publish`, `query` (local), `seeds` |
+| `clover-ui` | Dioxus search UI, deployed with `deploy-tool` from `~/freenet-shared` (`type = "dioxus"`) |
+| `signed-shard-contract` | Lives in `~/freenet-shared`; reusable by other publishers |
+
+## 3. Crawler
+
+**Store.** SQLite (`rusqlite`), with schema changes as migrations
+(`rusqlite_migration`).
+
+* `contracts(id, code_hash, kind, state_hash, fetched_at, next_fetch, depth, found_via, status)`
+* `docs(doc_id, contract_id, item_key, kind, hash)` — doc ids and change detection; the text itself lives in tantivy (§5)
+* `edges(src_contract, dst_contract)` — the link graph, used for PageRank
+* `blocklist(contract_id | author, reason)`
+
+**Fetching.**
+
+* All requests go through our node's WS API via `freenet-stdlib`'s `WebApi`.
+* The first fetch of a contract asks for its code (to learn the code hash);
+  later fetches don't.
+* Concurrency is bounded and kept under the node's per-client operation limit.
+* Re-crawls are scheduled by kind: posts and feeds hourly, sites daily, failed
+  contracts with exponential back-off.
+* A re-crawl whose `state_hash` hasn't changed is skipped.
+* No subscriptions. ponytail: polling; subscribe to the hottest few hundred if
+  freshness matters.
+
+**Classification**, checked in this order:
+
+1. Known code hashes. For River, resolve its pointer records. For Freebird,
+   hash its vendored wasm, current generation and the `_v1` live generation.
+2. State layout: anything with the web container layout is a website.
+3. Anything else is `unknown`.
+
+**Extractors.** Each implements one trait:
+`fn extract(state, params) -> (Vec<Doc>, Vec<Discovered>)`.
+
+| Kind | Indexed | Links followed |
+|---|---|---|
+| **website** | One doc per HTML page: `<title>`, headings, visible text, `meta description`. Text files (`.md`, `.txt`) too | HTML `href`/`src`/`action`. In every file, including JS, CSS and wasm data sections: `freenet:<id>`, `freenet://<id>`, `/v1/contract/web/<id>`, `freenet.org/open#<id>`, plus bare base58 strings that decode to exactly 32 bytes (*candidates*, see below). Same-site links become page relations, not new contracts |
+| **river room** | **Room name and description only**, and only for public rooms. Messages are never read or indexed. Private rooms are encrypted and skipped | Links in the description. Room keys come from the owner verifying key, found in River invite links/codes in other indexed content, using `river-core`'s derivation and the current room code hash from the `river.room-contract` pointer |
+| **freebird feed** | One doc per peep (`PostV1.content`, time, author), one per profile (`ProfileV1`) | Follows (`FollowsV1`) turn into the followed authors' feed and inbox keys. A reply's `in_reply_to.author` turns into that author's feed. Links in peep text |
+| **freebird inbox** | Nothing | Each reply's `PostRef.author` becomes a feed key |
+| **freebird directory** | Nothing | Each listing's `author` becomes feed and inbox keys. This is the main source of Freebird authors |
+| **atlas index** | Nothing (Atlas's own summaries are not ours to republish) | Every entry's contract id |
+| **unknown** | Nothing | Byte scan for the same link patterns as websites |
+
+**Candidates.** Bare base58 matches go into the frontier at low priority with
+`status = candidate`. One GET either confirms the contract exists or drops the
+candidate. ponytail: at most N candidates per source contract, so a minified
+bundle full of random keys can't flood the frontier.
+
+**Freebird keys.** Feed and inbox keys are derived the way Freebird's
+`ui/src/keys.rs` does it: `ContractKey::from_params_and_code(cbor(FeedParametersV1{author,..}), feed_contract.wasm)`.
+We depend on `freebird-core` (AGPL-3.0) for the wire types and vendor the
+wasm files listed in its `scripts/wasm-hashes.txt`.
+
+**Delta sites.** Delta sites are not separate contracts: every Delta site is
+served by the same container, `EqJ5…`, and addressed as `(app, resource)`
+(see Atlas's app registry). For now Delta is crawled as an ordinary website.
+Indexing individual Delta sites needs an extractor written against Delta's
+state format; it comes after the first release.
+
+**Opt-out.** A website opts out with `<meta name="robots" content="noindex">`
+in a page, or a `robots.txt` in its archive containing `Disallow: /`. A
+Freebird author opts out with `#noindex` in their profile bio. Opted-out
+content is not indexed, but its links are still followed.
+
+## 4. Ranking
+
+* **BM25** per term, computed at build time.
+* **PageRank** over the contract graph `edges`, 20 iterations of power
+  iteration in plain Rust.
+* **Freshness** decay for peeps.
+
+Final score: `bm25 · (1 + α·pagerank) · freshness(kind, ts)`. The weights live
+in the manifest, so they can be tuned without republishing the UI.
+
+## 5. Published index format
+
+### `signed-shard-contract` (in `~/freenet-shared`)
+
+* **Params:** `publisher_vk: [u8;32] ‖ shard_name: bytes`. A client that
+  knows our public key can work out every shard's key, so there is no
+  directory of keys to fetch.
+* **State:** `[version u64 BE][signature 64B][payload]`. The signature covers
+  `params ‖ version ‖ payload`.
+* **`validate_state`:** checks the signature.
+* **`update_state` / merge:** the higher version wins.
+* **`summarize`:** the version.
+* **`get_state_delta`:** the full state if it is newer, otherwise empty.
+
+The wasm is built reproducibly and committed (the same discipline as
+`website_contract.wasm`), because changing it moves every shard's address.
+
+### Shards
+
+All payloads are CBOR, compressed with zstd.
+
+| Name | Content |
+|---|---|
+| `manifest` | Index generation, tokenizer version, `n_term_shards`, `n_doc_shards`, corpus stats (`N`, `avgdl`), ranking weights, build time |
+| `t/<i>`, i = `xxh3(term) mod n_term_shards` | `term → postings`: up to K = 1000 docs per term, sorted by descending score, each `(doc_id u32 varint-delta, score u8)` |
+| `d/<j>`, j = `doc_id mod n_doc_shards` | `doc_id → {link, title, snippet ≤ 200 chars, kind, ts, author?}` |
+
+* **Shard counts** are powers of two, chosen so that p95 shard size is
+  ≤ 512 KB after compression. A count only grows, and only in a new
+  generation.
+* **Doc ids** are dense and stable across builds: a `doc_key → doc_id` map
+  lives in SQLite, and freed ids are reused only after a full rebuild.
+* **Links:**
+  * pages: `freenet:<site-id>/<path>`
+  * peeps: `freenet:<freebird-webapp-id>/…` (whatever deep-link form Freebird
+    supports; otherwise the author's profile)
+  * rooms: a River invite or room link
+
+**Publishing.**
+
+* The builder writes every shard. The publisher hashes each payload and
+  PUT/UPDATEs only the shards that changed, with `version = build time`.
+* The manifest goes last.
+* A shard is re-published periodically even when unchanged, to keep it
+  resident; the interval is tuned once real eviction behaviour is observed.
+
+**Consistency.** Shards update one by one, not atomically. Each payload
+carries its generation number. If a fetched shard is from a different
+generation than the manifest, the client uses it anyway and marks the result
+"index updating". This is deliberate: updating in place keeps the replication
+each shard has built up, which new keys per generation would throw away.
+
+**Signing key.** A dedicated ed25519 key, stored outside the repo. Its public
+key is compiled into the UI and documented in `FREENET.md`.
+
+### Tantivy: used for building, not as the published format
+
+**Building with tantivy.** The builder uses tantivy as its local index:
+
+* It stores the doc text and computes the corpus statistics and BM25 scores,
+  so we don't write our own.
+* `clover query` runs against it for local testing.
+* To emit term shards, `clover build` walks tantivy's term dictionary and
+  postings and scores each posting with tantivy's BM25 weight.
+* `clover-index` defines the tokenizer, and the builder registers it in
+  tantivy through `tantivy-tokenizer-api`. Builder and UI therefore split text
+  the same way, and the UI doesn't have to link tantivy.
+
+**Why not ship tantivy's on-disk format.** Quickwit and summa serve tantivy
+segments over HTTP range requests, but that doesn't carry over to Freenet:
+
+* **No range reads.** A GET returns a contract's whole state. Segment files
+  would have to be split into ~512 KB chunk contracts, with a custom read-only
+  `Directory` that maps byte ranges to chunk GETs. Tantivy's `Directory` trait
+  is synchronous, while a GET from the browser is async.
+* **Too many round trips.** A single query walks the term dictionary (an FST)
+  and then the postings blocks, which is many scattered reads. Each read would
+  be a Freenet GET, which is slow; Quickwit needs a precomputed hot cache just
+  to make this work over S3. Term shards answer a term with one GET.
+* **Expensive updates.** Segment merges rewrite most files, so nearly every
+  chunk changes on every build. Term-partitioned shards only change where
+  their terms' postings changed.
+* **A large client.** The UI would ship the whole tantivy engine as wasm,
+  where it currently needs only a small decoder and ranker.
+
+## 6. Query path (in `clover-ui`, shared with `clover query`)
+
+1. GET `manifest` (cached by the UI).
+2. Tokenize the query with the same tokenizer as the builder. Terms map to
+   term shard ids; GET the distinct shards in parallel.
+3. Merge postings with a top-k accumulator (WAND isn't worth it at K = 1000)
+   and apply the ranking.
+4. GET the doc shards for the top 20 results and render title, snippet and
+   link.
+
+A typical one-to-three-term query costs 1 + ≤3 + ≤20 GETs. Doc shards are
+grouped so the top 20 usually fall into a few of them.
+
+Tokenizer: Unicode word segmentation (`unicode-segmentation`), lowercasing,
+NFKC, and an English Snowball stemmer only for docs detected as English
+(`whatlang`). Prefix search and fuzzy matching come later.
+
+## 7. Seeds
+
+Every contract id found in the source trees, in `seeds.toml`:
+
+| Id | What | Found in |
+|---|---|---|
+| `E4m5WbaC4cdbpDjL82WfYUnrM9iMnfaaN8Tsn7UHPMjZ` | freenet.org | node home page |
+| `CaK7kGohya2cLhoXQTLgBsrjDVLZKszD6ktexjRSaXCf` | Freenet blog | River official room description |
+| `771DvtPMwt2PumPyrFvsz7fpvU1gogcmb5qtS1yYEEH9` | Atlas (UI); its index contract is resolved through Atlas's pointer record | node home page |
+| `raAqMhMG7KUpXBU2SxgCQ3Vh4PYjttxdSWd9ftV7RLv` | River web container | node home page, River `FREENET.md` |
+| `122f6AR7PyF8d8mhczuNQM4xrLtBf5t8g2iB7PEVT7KC` | Freenet Mail (site only) | node home page |
+| `EqJ5YpEEV3XLqEvKWLQHFhGAac2qXzSUoE6k2zbdnXBr` | Delta | node home page |
+| `DLog47hEsrtuGT4N5XCeMBG45m4n1aWM89tBZXue2E1N` | Ghostkey Identity Vault | node home page, Freebird |
+| `8nXH9SDHE28yPVbudRJDnf3mJi1AFZeV9EYGsqeya1Nv` | Freebird web app | Freebird `common/src/attestation.rs` |
+| `9fGcxYMNAdMET8h9mBsBobCHqHKV2YzxCfAN68rB8JBQ` | Freebird directory (current build) | Freebird `ui/src/keys.rs` |
+| `Lci4MiN15tQ41PKqkzbj2mi9qXMuphQG8vU4tqt5CJG` | Freebird directory (live build) | Freebird `ui/src/keys.rs` |
+| `H95nuEskNdZkteREY4fVRVQyj3cjiG5iNJcQM64pFK8p` | unknown app (🌦️ link) | River official room description |
+| room owner `4uNUKFzZQCnzo4K2ecZ16cMsYEEfoaRS35z6exEsbvm4` | River Official room (name and description only) | River `ui/src/short_handle.rs` |
+
+Pointer records used to resolve current code hashes (not indexed):
+River `Ai4VLoC2jGdhpcB2UU8VPo3efUoxjm1Ju9VKXqRC63Az` (room contract),
+`6qF2H5JRPBxbKC45UtPnzdDzyfsejYFW1UwDLGDU66mu` (chat delegate). Atlas
+publishes its own pointer (see its `FREENET.md`).
+
+`clover seeds add <id|link>` adds more seeds by hand.
+
+## 8. Policy
+
+* Index only public content. Encrypted state is never decrypted or stored.
+* River: room name and description only.
+* Honour the opt-outs in §3.
+* The index is signed with our key, so we are its curator. A `blocklist`
+  table (by contract or author) keeps spam and abuse out, and is applied at
+  build time.
+* Licensing: `freebird-core` is AGPL-3.0 and `river-core` is LGPL-3.0, so the
+  crawler binary is AGPL-3.0. `clover-index` and `clover-ui` don't link
+  either crate and can be licensed separately.
+
+## 9. Build order
+
+1. `clover-index` (format, tokenizer, ranking) with a self-check;
+   `clover-crawl` with the SQLite store and the website extractor;
+   `clover crawl` and `clover query` working locally against our node.
+2. Freebird extractors (directory, feed, inbox).
+3. River room extractor (name and description).
+4. `signed-shard-contract` in `~/freenet-shared`, plus `clover build` and
+   `clover publish`.
+5. `clover-ui`, deployed with `deploy-tool`.
+6. Later: the Delta extractor, Atlas descriptor export, several indexers with
+   a client-side trust list, prefix search.
+
+## 10. Open questions
+
+* Freebird deep links: does the UI route to a single peep? If not, results
+  link to the author's profile.
+* Real GET latency per shard size on the live network decides the shard
+  counts and K. Measure this in step 4.
+* The re-publish interval needed to keep unread shards resident.
