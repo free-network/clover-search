@@ -187,8 +187,11 @@ content is not indexed, but its links are still followed.
   iteration in plain Rust.
 * **Freshness** decay for peeps.
 
-Final score: `bm25 · (1 + α·pagerank) · freshness(kind, ts)`. The weights live
-in the manifest, so they can be tuned without republishing the UI.
+Final score: `bm25 · (1 + α·pagerank) · freshness(kind, ts)`. BM25 is baked
+into the postings at build time. PageRank and freshness are applied **at query
+time** from the factor shards (§5), with the weights read from the manifest.
+That way they can be tuned without rebuilding, and freshness is always
+current.
 
 ## 5. Published index format
 
@@ -209,13 +212,16 @@ The wasm is built reproducibly and committed (the same discipline as
 
 ### Shards
 
-All payloads are CBOR, compressed with zstd.
+All payloads are CBOR, compressed with zstd. The native builder uses the C
+`zstd` crate at a high level for small shards. The wasm UI decodes with
+pure-Rust `ruzstd`. Both use the same format.
 
 | Name | Content |
 |---|---|
 | `manifest` | Index generation, tokenizer version, `n_term_shards`, `n_doc_shards`, corpus stats (`N`, `avgdl`), ranking weights, build time |
 | `t/<i>`, i = `xxh3(term) mod n_term_shards` | `term → postings`: up to K = 1000 docs per term, sorted by descending score, each `(doc_id u32 varint-delta, score u8)` |
-| `d/<j>`, j = `doc_id mod n_doc_shards` | `doc_id → {link, title, snippet ≤ 200 chars, kind, ts, author?}` |
+| `f/<k>`, k = `doc_id mod n_factor_shards` | `doc_id → {pagerank u8 (normalized 0–1, quantized), kind, ts?}`, a few bytes per doc |
+| `d/<j>`, j = `doc_id mod n_doc_shards` | `doc_id → {link, title, snippet ≤ 200 chars, kind, ts, author?, source?, aliases}` |
 
 * **Shard counts** are powers of two, chosen so that p95 shard size is
   ≤ 512 KB after compression. A count only grows, and only in a new
@@ -281,19 +287,23 @@ segments over HTTP range requests, but that doesn't carry over to Freenet:
 2. Tokenize the query with the same tokenizer as the builder. Terms map to
    term shard ids; GET the distinct shards in parallel.
 3. Merge postings with a top-k accumulator (WAND isn't worth it at K = 1000)
-   and apply the ranking.
-4. GET the doc shards for the top 20 results and render title, snippet and
-   link.
+   and keep the top 200 candidates by BM25.
+4. GET the factor shards covering those candidates, apply PageRank and
+   freshness, and re-rank.
+5. GET the doc shards for the top 20 results and render title, snippet, link
+   and source badge.
 
-A typical one-to-three-term query costs 1 + ≤3 + ≤20 GETs. Doc shards are
-grouped so the top 20 usually fall into a few of them.
+A typical one-to-three-term query costs 1 + ≤3 + ≤n_factor_shards + ≤20 GETs.
+Factor shards are tiny, so there are few of them. Fetched shards are cached
+for the session.
 
 **Look.** A reddish palette with clover motifs (logo, accents, result
 bullets), on a background that flows red → white → green.
 
 Tokenizer: Unicode word segmentation (`unicode-segmentation`), lowercasing,
-NFKC, and an English Snowball stemmer only for docs detected as English
-(`whatlang`). Prefix search and fuzzy matching come later.
+NFKC, and the English Snowball stemmer applied to every pure-ASCII token, with
+no language detection. This keeps docs and queries in agreement. Prefix
+search and fuzzy matching come later.
 
 ## 7. Seeds
 
@@ -363,3 +373,71 @@ contracts, but the node doesn't implement it yet.)
 * Real GET latency per shard size on the live network decides the shard
   counts and K. Measure this in step 4.
 * The re-publish interval needed to keep unread shards resident.
+
+## 11. Decisions log
+
+Smaller choices made during implementation and accepted in bulk
+(2026-11-30). Veto any of them and it gets changed.
+
+**Index (`clover-index`)**
+* Score quantization: one log scale for all terms,
+  `q = round(255·ln(1+s)/ln(1+score_max))`, with `score_max` in the manifest.
+* Default weights: α = 1.0; the peep freshness half-life is 30 days.
+* Postings are sorted by score descending, then doc id, and truncated to 1000.
+* `search` skips a term whose shard is missing.
+* Snippets are truncated to 200 chars by the builder; the format doesn't
+  enforce it.
+* `DocKind` lives in `clover-index`; `clover-crawl` re-exports it.
+
+**Website and link extraction**
+* Decompression uses `xz2` with caps of 200 MB per archive and 20 MB per
+  file. Going over the archive cap fails the whole extraction; an oversize
+  file is skipped.
+* `is_webapp` only checks the layout (lengths add up, metadata ≤ 1 KB); it
+  doesn't parse the CBOR.
+* Every file is byte-scanned, HTML included, and attribute values are scanned
+  too after HTML decoding.
+* Text under `head`, `script`, `style`, `template` and `noscript` is not
+  visible text. A page's doc text is the meta description followed by the
+  visible text.
+* Any `Disallow: /` line in a root `robots.txt` opts out the whole site,
+  whatever its user-agent group. `<meta name=robots>` is matched without
+  regard to case, and any `noindex` value counts.
+* An id inside a link pattern must also decode to 32 bytes and sit on a token
+  boundary. If an id is seen both as a link and as a bare literal, the link
+  wins.
+* At most 200 candidates per source contract.
+* Code links are lowercased in full and cut to `owner/repo` (GitLab subgroups
+  become `group/sub`). Subdomains such as `gist.github.com` are skipped, and a
+  fixed list of non-repo paths is excluded.
+* The `repository` field of the root `package.json` is read, including npm
+  shorthands.
+
+**FreeNames**
+* A bare `freenet:name` is accepted, meaning `@`. Names of 32 or more chars
+  are not treated as names in links, so they aren't confused with contract
+  ids. The first segment must be lowercase.
+* Path, query and fragment after `name/sub` are dropped.
+* Targets are checked with FreeNames' loose `is_id`. Signatures are not
+  verified; we only use the names as labels.
+* Two records pointing at the same target give that target both aliases.
+
+**Crawler**
+* Contract statuses: `pending | candidate | ok | failed | dropped`. A
+  candidate that isn't found is marked `dropped`; a real link or
+  `seeds add` revives it.
+* Only candidates are dropped on not-found. Other contracts back off,
+  starting at 10 minutes, doubling, and capped at 7 days.
+* Websites and unknown contracts are re-crawled daily.
+* Node-cache contracts are queued at depth 0, behind the seeds. A failed
+  node-cache query is fatal.
+* Errors fetching or extracting one contract are logged and backed off.
+  Store and index errors are fatal.
+* Doc ids come from `AUTOINCREMENT` and are never reused.
+* Noindex docs get no doc row, but their links and edges are kept.
+* tantivy commits per contract, before SQLite records the fetch.
+* `seeds add` writes to the database; `seeds.toml` is read at the start of
+  every crawl.
+* The blocklist is applied by contract id when crawling, and by author when
+  building.
+* `--once` stops when nothing is due.
