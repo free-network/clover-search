@@ -467,6 +467,28 @@ impl Store {
         }
     }
 
+    /// Start a transaction around many writes (the per-call ones become savepoints in it),
+    /// so a batch of contracts costs one commit. Ended by [`Store::commit_batch`]; dropping
+    /// the store first rolls it back.
+    pub fn begin_batch(&self) -> Result<()> {
+        self.conn.execute_batch("BEGIN")?;
+        Ok(())
+    }
+
+    pub fn commit_batch(&self) -> Result<()> {
+        self.conn.execute_batch("COMMIT")?;
+        Ok(())
+    }
+
+    /// `synchronous = NORMAL` on the processed database: in WAL mode a crash can lose the
+    /// last commits but not corrupt it. Only for rebuilding processed data, which is
+    /// derived and re-done when lost.
+    pub fn relax_processed_sync(&self) -> Result<()> {
+        self.conn
+            .execute_batch(&format!("PRAGMA {PROCESSED_SCHEMA}.synchronous = NORMAL"))?;
+        Ok(())
+    }
+
     /// Both databases in a temporary directory, removed when the store is dropped.
     #[cfg(test)]
     pub fn open_in_memory() -> Result<Self> {
@@ -705,7 +727,7 @@ impl Store {
     /// allocated the first time a `(contract, item key)` is seen and kept from then on, also
     /// across reprocessing.
     pub fn assign_doc_ids(&mut self, contract_id: &str, item_keys: &[String]) -> Result<Vec<u64>> {
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.savepoint()?;
         let ids = {
             // Look up before inserting: an upsert would advance the AUTOINCREMENT counter
             // even when it hits an existing row, leaving holes in the id space.
@@ -738,7 +760,7 @@ impl Store {
     /// `unknown` whose code now belongs to this app are marked for re-processing and made
     /// due at `now`; returns how many.
     pub fn record_processed(&mut self, f: &ProcessedOutcome) -> Result<usize> {
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.savepoint()?;
         tx.execute(
             "INSERT INTO processed
                 (contract_id, kind, state_hash, title, classify_version, extractor_version)
@@ -826,7 +848,7 @@ impl Store {
     /// Forget the processed state hash of these contracts, so their next fetch re-processes
     /// them even when unchanged, and make them due at `now`.
     fn redo(&mut self, ids: &[String], now: i64) -> Result<()> {
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.savepoint()?;
         {
             let mut forget =
                 tx.prepare_cached("UPDATE processed SET state_hash = NULL WHERE contract_id = ?1")?;
@@ -851,7 +873,7 @@ impl Store {
         state_blob: &str,
         code: Option<(&str, &str, &[u8])>,
     ) -> Result<Vec<String>> {
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.savepoint()?;
         let (old_state, old_code): (Option<String>, Option<String>) = tx.query_row(
             "SELECT state_blob, code_blob FROM contracts WHERE id = ?1",
             [id],
@@ -939,7 +961,7 @@ impl Store {
         if found.is_empty() {
             return Ok(());
         }
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.savepoint()?;
         let depth: u32 = tx.query_row("SELECT depth FROM contracts WHERE id = ?1", [src], |r| {
             r.get(0)
         })?;
@@ -1089,7 +1111,7 @@ impl Store {
     /// `(contract_id, author hex)` pairs. The id is derived from the author, so an existing
     /// row is never changed.
     pub fn add_freebird_authors(&mut self, rows: &[(String, String)]) -> Result<()> {
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.savepoint()?;
         {
             let mut ins = tx.prepare_cached(
                 "INSERT INTO freebird_authors VALUES (?1, ?2)
@@ -1117,7 +1139,7 @@ impl Store {
 
     /// `(room_id, owner_vk base58)` pairs.
     pub fn add_river_rooms(&mut self, rows: &[(String, String)]) -> Result<()> {
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.savepoint()?;
         {
             let mut ins = tx.prepare_cached(
                 "INSERT INTO river_rooms VALUES (?1, ?2) ON CONFLICT (room_id) DO NOTHING",
@@ -1190,7 +1212,7 @@ impl Store {
         contract_id: Option<&str>,
         rows: &[Source],
     ) -> Result<BTreeSet<String>> {
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.savepoint()?;
         let mut touched = BTreeSet::new();
         {
             let mut old = tx.prepare_cached(
@@ -1358,6 +1380,16 @@ impl Store {
                 |r| r.get(0),
             )
             .optional()?)
+    }
+
+    /// The doc id registry, `(doc id, contract, item key)` by doc id.
+    #[cfg(test)]
+    pub fn doc_id_registry(&self) -> Result<Vec<(i64, String, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT doc_id, contract_id, item_key FROM doc_ids ORDER BY doc_id")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Attribute a code hash to a site's app, without what `record_processed` does with it.

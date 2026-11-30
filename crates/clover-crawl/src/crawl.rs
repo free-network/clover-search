@@ -220,6 +220,92 @@ fn push_discovered(list: &mut Vec<Discovered>, d: Discovered) {
     }
 }
 
+/// The owner a River room's parameters name.
+fn room_owner_from_params(params: &[u8]) -> Result<[u8; 32]> {
+    let p: river_core::room_state::ChatRoomParametersV1 =
+        ciborium::from_reader(params).context("decoding River room parameters")?;
+    Ok(p.owner.to_bytes())
+}
+
+/// What [`extract_pure`] gives, per kind.
+pub(crate) enum Raw {
+    Plain(Extracted),
+    /// Freebird directories, inboxes and feeds: also the authors they name.
+    Freebird(Extracted, Vec<freebird::Author>),
+    AtlasIndex(atlas::AtlasIndex),
+}
+
+impl Raw {
+    fn plain(self) -> Result<Extracted> {
+        match self {
+            Raw::Plain(ex) => Ok(ex),
+            _ => bail!("internal: extraction result of the wrong shape"),
+        }
+    }
+
+    fn freebird(self) -> Result<(Extracted, Vec<freebird::Author>)> {
+        match self {
+            Raw::Freebird(ex, authors) => Ok((ex, authors)),
+            _ => bail!("internal: extraction result of the wrong shape"),
+        }
+    }
+
+    fn atlas_index(self) -> Result<atlas::AtlasIndex> {
+        match self {
+            Raw::AtlasIndex(index) => Ok(index),
+            _ => bail!("internal: extraction result of the wrong shape"),
+        }
+    }
+}
+
+/// The part of a kind's extraction that needs nothing from the store or the run, so it can
+/// run on any thread (`reprocess` runs it in parallel). `None`: the kind (pointers, zones,
+/// feeds and rooms without parameters) is extracted entirely by `Crawler::extract`, which
+/// also does the rest for the others, in order.
+pub(crate) fn extract_pure(
+    id: &str,
+    kind: &Kind,
+    code_hash: &str,
+    state: &[u8],
+    params: Option<&[u8]>,
+) -> Option<Result<Raw>> {
+    let plain = |r: Result<Extracted>| Some(r.map(Raw::Plain));
+    let freebird = |r: Result<(Extracted, Vec<freebird::Author>)>| {
+        Some(r.map(|(ex, authors)| Raw::Freebird(ex, authors)))
+    };
+    match kind {
+        Kind::RiverPointer | Kind::AtlasPointer | Kind::DeltaPointer | Kind::FreenamesZone => None,
+        Kind::Freebird(FreebirdKind::Directory(_)) => freebird(freebird::extract_directory(state)),
+        Kind::Freebird(FreebirdKind::Inbox(_)) => freebird(freebird::extract_inbox(state)),
+        Kind::Freebird(FreebirdKind::Feed(_)) => {
+            let params = params?;
+            freebird(
+                freebird::author_from_params(params)
+                    .and_then(|author| freebird::extract_feed(id, &author, state)),
+            )
+        }
+        Kind::RiverRoom => {
+            let params = params?;
+            plain(
+                room_owner_from_params(params)
+                    .and_then(|owner| river::extract_room(&owner, id, state)),
+            )
+        }
+        Kind::AtlasIndex => Some(atlas::read_index(state).map(Raw::AtlasIndex)),
+        Kind::Asocial => plain(asocial::extract(id, state, params)),
+        Kind::DeltaSite => plain(delta::extract_site(id, code_hash, state)),
+        Kind::Website => plain(website::extract(id, state)),
+        Kind::Unknown => plain(Ok(unknown::extract(id, state))),
+        Kind::AppOwned { site_id, label } => plain(Ok(generic::extract(id, site_id, label, state))),
+        Kind::FreenamesRegistry => plain(freenames::extract_registry(state).map(|(ex, _)| ex)),
+    }
+}
+
+/// `pure` for a kind [`extract_pure`] always covers.
+fn required(pure: Option<Result<Raw>>, kind: &Kind) -> Result<Raw> {
+    pure.with_context(|| format!("internal: {} has no store-free extraction", kind.name()))?
+}
+
 /// Parsed FreeNames states, keyed by the blob they were read from.
 #[derive(Default)]
 struct NameCache {
@@ -335,6 +421,11 @@ pub(crate) struct Crawler<'a> {
     pub(crate) resolved: Resolved,
     /// Processor versions recorded with the processed data and compared against it.
     pub(crate) versions: Versions,
+    /// Batch mode (`reprocess`): the index is not committed after every contract; the
+    /// caller commits it ([`Crawler::flush_index`]) before committing the databases.
+    pub(crate) batch: bool,
+    /// Index changes not committed yet (batch mode).
+    pending: bool,
 }
 
 struct Applied<'a> {
@@ -384,7 +475,18 @@ impl<'a> Crawler<'a> {
             names: NameCache::default(),
             resolved: Resolved::default(),
             versions: Versions::CURRENT,
+            batch: false,
+            pending: false,
         })
+    }
+
+    /// Commit the index if anything was added to it since its last commit.
+    pub(crate) fn flush_index(&mut self) -> Result<()> {
+        if self.pending {
+            self.writer.commit()?;
+            self.pending = false;
+        }
+        Ok(())
     }
 
     /// Start of a run: enqueue the seeds and Freebird's directories, record the known
@@ -546,6 +648,8 @@ impl<'a> Crawler<'a> {
                     confidence: Confidence::Medium,
                 })
                 .collect();
+            // Re-indexing rewrites committed docs only.
+            self.flush_index()?;
             replace_and_reindex(
                 self.store,
                 self.index,
@@ -631,9 +735,7 @@ impl<'a> Crawler<'a> {
     /// Atlas.
     fn river_owner(&mut self, id: &str, params: Option<&[u8]>) -> Result<[u8; 32]> {
         if let Some(params) = params {
-            let p: river_core::room_state::ChatRoomParametersV1 =
-                ciborium::from_reader(params).context("decoding River room parameters")?;
-            let owner = p.owner.to_bytes();
+            let owner = room_owner_from_params(params)?;
             self.store
                 .add_river_rooms(&[(id.to_owned(), bs58::encode(owner).into_string())])?;
             return Ok(owner);
@@ -719,6 +821,25 @@ impl<'a> Crawler<'a> {
         input: &Input,
         record: impl FnOnce(&Store, &Kind) -> Result<()>,
     ) -> Result<Outcome> {
+        let kind = classify(
+            input.id,
+            input.code_hash,
+            input.state,
+            &self.resolved,
+            || self.store.app_for_code(input.code_hash),
+        )?;
+        self.process_as(input, kind, None, record)
+    }
+
+    /// [`Crawler::process`] with the classification done, and the store-free part of the
+    /// extraction too when `pure` is given ([`extract_pure`], run on another thread).
+    pub(crate) fn process_as(
+        &mut self,
+        input: &Input,
+        kind: Kind,
+        pure: Option<Result<Raw>>,
+        record: impl FnOnce(&Store, &Kind) -> Result<()>,
+    ) -> Result<Outcome> {
         let Input {
             id,
             code_hash,
@@ -726,15 +847,12 @@ impl<'a> Crawler<'a> {
             params,
             now,
         } = *input;
-        let kind = classify(id, code_hash, state, &self.resolved, || {
-            self.store.app_for_code(code_hash)
-        })?;
         if kind == Kind::FreenamesZone
             && let Some(persona) = params.and_then(|p| p.get(..32))
         {
             self.store.set_zone_persona(id, &hex::encode(persona))?;
         }
-        let extracted = match self.extract(id, &kind, code_hash, state, params) {
+        let extracted = match self.extract(id, &kind, code_hash, state, params, pure) {
             Ok(x) => x,
             Err(e) => {
                 return Ok(Outcome::Failed(format!(
@@ -824,7 +942,8 @@ impl<'a> Crawler<'a> {
         Ok(())
     }
 
-    /// `params` are the instance's stored parameters.
+    /// `params` are the instance's stored parameters; `pure` is [`extract_pure`]'s result
+    /// when it was run already (on another thread).
     fn extract(
         &mut self,
         id: &str,
@@ -832,7 +951,9 @@ impl<'a> Crawler<'a> {
         code_hash: &str,
         state: &[u8],
         params: Option<&[u8]>,
+        pure: Option<Result<Raw>>,
     ) -> Result<Extracted> {
+        let pure = pure.or_else(|| extract_pure(id, kind, code_hash, state, params));
         let mut ex = match kind {
             Kind::RiverPointer => {
                 let hash = river::room_code_hash_from_pointer(state)?;
@@ -887,30 +1008,38 @@ impl<'a> Crawler<'a> {
             }
             Kind::Freebird(fb) => {
                 let (ex, authors) = match fb {
-                    FreebirdKind::Directory(_) => freebird::extract_directory(state)?,
-                    FreebirdKind::Inbox(_) => freebird::extract_inbox(state)?,
                     FreebirdKind::Feed(_) => {
+                        // Records the author (from the parameters) or looks it up.
                         let author = self.freebird_author(id, params)?;
-                        freebird::extract_feed(id, &author, state)?
+                        match pure {
+                            Some(raw) => raw?.freebird()?,
+                            None => freebird::extract_feed(id, &author, state)?,
+                        }
                     }
+                    _ => required(pure, kind)?.freebird()?,
                 };
                 self.learn_freebird_authors(&authors)?;
                 ex
             }
-            Kind::Asocial => asocial::extract(id, state, params)?,
             Kind::RiverRoom => {
+                // Records the owner (from the parameters) or looks it up.
                 let owner = self.river_owner(id, params)?;
-                river::extract_room(&owner, id, state)?
+                match pure {
+                    Some(raw) => raw?.plain()?,
+                    None => river::extract_room(&owner, id, state)?,
+                }
             }
             Kind::AtlasIndex => {
                 let current = self.resolved.atlas_index.as_deref() == Some(code_hash);
-                self.atlas_index(id, atlas::read_index(state)?, current)?
+                let index = required(pure, kind)?.atlas_index()?;
+                self.atlas_index(id, index, current)?
             }
-            Kind::DeltaSite => delta::extract_site(id, code_hash, state)?,
-            Kind::Website => website::extract(id, state)?,
-            Kind::Unknown => unknown::extract(id, state),
-            Kind::AppOwned { site_id, label } => generic::extract(id, site_id, label, state),
-            Kind::FreenamesRegistry => freenames::extract_registry(state)?.0,
+            Kind::Asocial
+            | Kind::DeltaSite
+            | Kind::Website
+            | Kind::Unknown
+            | Kind::AppOwned { .. }
+            | Kind::FreenamesRegistry => required(pure, kind)?.plain()?,
             Kind::FreenamesZone => {
                 let mut ex = Extracted::default();
                 for label in self.zone_labels(id)? {
@@ -1144,14 +1273,27 @@ impl<'a> Crawler<'a> {
             .chain(extracted.aliases.iter().map(|x| x.target.clone()))
             .filter(|t| t != a.id)
             .collect();
-        for target in &targets {
-            let after = aliases_after(store, target)?;
-            if after != store.aliases_of(target, None)? {
-                let n = index.set_aliases(writer, target, &after)?;
-                debug!(%target, aliases = ?after, docs = n, "re-indexed with new aliases");
+        let mut realias = Vec::new();
+        for target in targets {
+            let after = aliases_after(store, &target)?;
+            if after != store.aliases_of(&target, None)? {
+                realias.push((target, after));
             }
         }
-        writer.commit()?;
+        // Re-aliasing rewrites committed docs only: in batch mode, commit what is pending
+        // (this contract's docs included; they are not among the targets).
+        if self.batch && !realias.is_empty() {
+            writer.commit()?;
+        }
+        for (target, after) in &realias {
+            let n = index.set_aliases(writer, target, after)?;
+            debug!(%target, aliases = ?after, docs = n, "re-indexed with new aliases");
+        }
+        if self.batch {
+            self.pending = true;
+        } else {
+            writer.commit()?;
+        }
 
         let title = docs
             .iter()
@@ -1753,6 +1895,7 @@ mod tests {
                 &seeds,
                 scope,
                 versions,
+                true,
             )
             .unwrap()
         };
@@ -2493,6 +2636,25 @@ mod tests {
         assert!(stats.processed > 0 && stats.docs_indexed > 0);
         assert_eq!(store.snapshot_processed().unwrap(), before);
         assert_eq!(search_snapshot(&index), hits_before);
+        let parallel_doc_ids = store.doc_id_registry().unwrap();
+        drop((store, index));
+
+        // The same, one contract at a time: the parallel run gives the sequential result.
+        std::fs::remove_dir_all(&processed).unwrap();
+        let (mut store, index) = open();
+        crate::reprocess::reprocess_with(
+            &mut store,
+            &index,
+            &blobs,
+            &seeds,
+            crate::reprocess::Scope::All,
+            Versions::CURRENT,
+            false,
+        )
+        .unwrap();
+        assert_eq!(store.snapshot_processed().unwrap(), before);
+        assert_eq!(search_snapshot(&index), hits_before);
+        assert_eq!(store.doc_id_registry().unwrap(), parallel_doc_ids);
     }
 
     #[test]

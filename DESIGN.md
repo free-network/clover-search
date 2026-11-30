@@ -177,6 +177,24 @@ How it is implemented:
   dir and rebuilds everything. It writes to the crawl database only what
   processing always writes there: contracts it leads to are added to the
   frontier, the Atlas and Delta pointer floors and the Atlas index seed.
+* **Parallel reprocessing.** The steps above are barriers. Within a step, rayon
+  threads read and decompress the blobs, classify, and run the part of
+  extraction that needs nothing from the store (`extract_pure`: every kind but
+  the pointers, zones, and feeds and rooms without stored params). One thread
+  applies the results in the step's order (by contract id) through the same
+  `Crawler::process_as`, so doc ids, edges and the processed data are those of
+  a sequential run (a test runs both and compares). The app map a step
+  classifies with is read before the step; it only changes with websites, an
+  earlier step. Every 512 contracts the index is committed, then the databases
+  (one transaction for the batch); the crawl still commits per contract.
+  `reprocess` sets `synchronous = NORMAL` on `processed.sqlite`. The tantivy
+  writer gets 50 MB per indexing thread (tantivy uses up to 8). The
+  processor-version pass at crawl start uses the same path. On 1210
+  contracts / 566 MB of blobs / 43k docs (16 cores): 3 min 35 s at 32% of one
+  core before, 14 s at 817% after, peak RSS 1.2 GB (was 0.3 GB); processed and
+  crawl data identical. Scores differ in the third decimal: BM25 corpus
+  statistics count replaced doc copies until tantivy merges them, which
+  depends on the commit history.
 * **Order-dependent results.** The crawl can see contracts in any order, and
   some derived values are not revisited when a later contract changes them:
   an app-owned doc's title uses the app's label (alias or site title) as it
@@ -1006,6 +1024,22 @@ Smaller choices made during implementation and accepted in bulk
 * Re-doing the FreeNames registry still marks every zone for re-fetch, and
   re-doing a site still marks the `unknown` contracts its app code covers, as
   processing always has; those follow-ups go through the network.
+
+**Parallel reprocessing** (2026-11-30, awaiting approval; §3)
+* Batches of 512 contracts per commit (index first, then one SQLite
+  transaction over both databases, crawl writes included). A crash loses at
+  most the batch in progress; its contracts have no processed data and are
+  re-done.
+* `synchronous = NORMAL` only on `processed.sqlite`, only in `reprocess`; the
+  crawl database (doc id registry, frontier) keeps the default (FULL).
+* Writer budget 50 MB × min(cores, 8) for every writer, the crawl's too (it
+  is a cap that fills between commits, so it costs the crawl nothing); no
+  free-memory probing. Before, the 50 MB total gave tantivy only 3 threads.
+* rayon's global pool (one thread per core) does the preparing; results wait
+  in memory until their turn, so a step's decompressed states can all be held
+  at once (peak 1.2 GB RSS on the current data).
+* Re-aliasing and source re-indexing rewrite committed docs only, so in batch
+  mode the index is committed first whenever they happen.
 
 **Operations (NixOS module, 2026-11-30, awaiting approval)**
 * System units with a configurable `user`, not user units or home-manager:

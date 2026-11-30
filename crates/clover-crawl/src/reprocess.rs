@@ -19,19 +19,31 @@
 //!
 //! Each step goes by contract id. The `known` sources are set from `seeds.toml` first and
 //! the `code-search` sources re-derived from the cache at the end.
+//!
+//! **Parallelism.** The steps are barriers. Within a step, other threads (rayon) read and
+//! decompress the blobs, classify and run the store-free part of extraction
+//! ([`extract_pure`]); this thread applies the results in the step's order through
+//! [`Crawler::process_as`], so doc ids, edges and the index come out as from a sequential
+//! run. The app map a step's classification needs is read before the step starts (it only
+//! changes when websites are processed, in an earlier step). Every [`BATCH`] contracts the
+//! index is committed, then the databases (one transaction per batch).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
+use rayon::prelude::*;
 use tracing::{info, warn};
 
 use crate::blobs::Blobs;
-use crate::classify::{self, Kind, Versions, classify};
-use crate::crawl::{Crawler, Outcome, POINTERS, unix_now};
+use crate::classify::{self, Kind, Resolved, Versions, classify};
+use crate::crawl::{Crawler, Input, Outcome, POINTERS, Raw, extract_pure, unix_now};
 use crate::extract::delta;
 use crate::extract::freebird::FreebirdKind;
 use crate::seeds::Seeds;
 use crate::sources;
+use crate::store::App;
 use crate::store::{Store, Stored};
 use crate::text_index::TextIndex;
 
@@ -79,10 +91,11 @@ pub fn reprocess(
     seeds: &Seeds,
     scope: Scope,
 ) -> Result<Stats> {
-    reprocess_with(store, index, blobs, seeds, scope, Versions::CURRENT)
+    reprocess_with(store, index, blobs, seeds, scope, Versions::CURRENT, true)
 }
 
-/// [`reprocess`] with the given processor versions (tests bump them).
+/// [`reprocess`] with the given processor versions (tests bump them), in parallel or (tests,
+/// as the reference) one contract at a time.
 pub(crate) fn reprocess_with(
     store: &mut Store,
     index: &TextIndex,
@@ -90,8 +103,11 @@ pub(crate) fn reprocess_with(
     seeds: &Seeds,
     scope: Scope,
     versions: Versions,
+    parallel: bool,
 ) -> Result<Stats> {
     let now = unix_now();
+    // Processed data is derived: a crash may lose its last commits (it is rebuilt).
+    store.relax_processed_sync()?;
     let mut c = Crawler::new(store, index, blobs)?;
     c.versions = versions;
     let mut stats = Stats::default();
@@ -122,7 +138,7 @@ pub(crate) fn reprocess_with(
         Scope::Outdated => outdated(&c)?,
     };
     info!(contracts = work.len(), ?scope, "reprocessing");
-    let (processed, failed) = process_in_order(&mut c, work, now)?;
+    let (processed, failed) = process_in_order(&mut c, work, now, parallel)?;
     stats.processed += processed;
     stats.failed += failed;
     let n = sources::refresh_code_search(c.store, index, &c.writer)?;
@@ -144,7 +160,7 @@ pub(crate) fn redo_outdated(c: &mut Crawler, now: i64) -> Result<(usize, usize)>
         contracts = work.len(),
         "re-doing contracts processed by older processor versions"
     );
-    let (processed, failed) = process_in_order(c, work, now)?;
+    let (processed, failed) = process_in_order(c, work, now, true)?;
     info!(processed, failed, "outdated contracts re-done");
     Ok((processed + failed, failed))
 }
@@ -167,31 +183,165 @@ fn outdated(c: &Crawler) -> Result<Vec<Stored>> {
         .collect())
 }
 
-/// Process stored contracts (no pointers) through [`Crawler::process_stored`], by step (see
-/// the module docs), then by contract id. Returns `(processed, failed)`.
-fn process_in_order(c: &mut Crawler, stored: Vec<Stored>, now: i64) -> Result<(usize, usize)> {
+/// Contracts applied between commits (the index, then the databases). Small in tests, so
+/// they cross batch boundaries.
+const BATCH: usize = if cfg!(test) { 2 } else { 512 };
+
+fn code_hash_of(s: &Stored) -> Result<&str> {
+    s.code_hash
+        .as_deref()
+        .with_context(|| format!("{} has a stored state but no code hash", s.id))
+}
+
+/// Process stored contracts (no pointers) by step (see the module docs), then by contract
+/// id: in parallel as the module docs describe, or (`parallel == false`, tests) one by one
+/// through [`Crawler::process_stored`]. Returns `(processed, failed)`.
+fn process_in_order(
+    c: &mut Crawler,
+    stored: Vec<Stored>,
+    now: i64,
+    parallel: bool,
+) -> Result<(usize, usize)> {
     // Order by step; classifying without the app map is enough for that (the app map only
     // tells app-owned from unknown, which share a step).
-    let mut work = Vec::with_capacity(stored.len());
-    for s in stored {
-        let code_hash = s
-            .code_hash
-            .as_deref()
-            .with_context(|| format!("{} has a stored state but no code hash", s.id))?;
-        let state = c.blobs.get(&s.state_blob)?;
-        let kind = classify(&s.id, code_hash, &state, &c.resolved, || Ok(None))?;
-        work.push((step(&kind), s));
-    }
+    let (blobs, resolved) = (c.blobs, c.resolved.clone());
+    let mut work = stored
+        .into_par_iter()
+        .map(|s| {
+            let state = blobs.get(&s.state_blob)?;
+            let kind = classify(&s.id, code_hash_of(&s)?, &state, &resolved, || Ok(None))?;
+            Ok((step(&kind), s))
+        })
+        .collect::<Result<Vec<_>>>()?;
     work.sort_by(|(a, x), (b, y)| (a, &x.id).cmp(&(b, &y.id)));
+
     let (mut processed, mut failed) = (0, 0);
-    for (_, s) in &work {
-        match c.process_stored(s, now)? {
-            Outcome::Processed => processed += 1,
-            Outcome::Failed(why) => {
-                warn!(id = %s.id, "{why}");
-                failed += 1;
+    let mut count = |id: &str, outcome: Outcome| match outcome {
+        Outcome::Processed => processed += 1,
+        Outcome::Failed(why) => {
+            warn!(%id, "{why}");
+            failed += 1;
+        }
+    };
+    if !parallel {
+        for (_, s) in &work {
+            let outcome = c.process_stored(s, now)?;
+            count(&s.id, outcome);
+        }
+        return Ok((processed, failed));
+    }
+
+    c.batch = true;
+    c.store.begin_batch()?;
+    let mut applied = 0usize;
+    let mut rest = &work[..];
+    while let Some((first, _)) = rest.first() {
+        let n = rest.iter().take_while(|(s, _)| s == first).count();
+        let (stage, next) = rest.split_at(n);
+        rest = next;
+        let stage: Vec<&Stored> = stage.iter().map(|(_, s)| s).collect();
+        run_stage(c, &stage, now, |c, s, outcome| {
+            count(&s.id, outcome);
+            applied += 1;
+            if applied.is_multiple_of(BATCH) {
+                c.flush_index()?;
+                c.store.commit_batch()?;
+                c.store.begin_batch()?;
             }
+            Ok(())
+        })?;
+    }
+    c.flush_index()?;
+    c.store.commit_batch()?;
+    c.batch = false;
+    Ok((processed, failed))
+}
+
+/// What the other threads compute for one contract.
+struct Prepared {
+    kind: Kind,
+    state: Vec<u8>,
+    pure: Option<Result<Raw>>,
+}
+
+fn prepare(
+    s: &Stored,
+    blobs: &Blobs,
+    resolved: &Resolved,
+    apps: &HashMap<String, Option<App>>,
+) -> Result<Prepared> {
+    let code_hash = code_hash_of(s)?;
+    let state = blobs.get(&s.state_blob)?;
+    let kind = classify(&s.id, code_hash, &state, resolved, || {
+        apps.get(code_hash)
+            .cloned()
+            .with_context(|| format!("internal: no app map entry for {code_hash}"))
+    })?;
+    let pure = extract_pure(&s.id, &kind, code_hash, &state, s.params.as_deref());
+    Ok(Prepared { kind, state, pure })
+}
+
+/// One step: prepare its contracts on rayon's threads, apply them here in order, calling
+/// `done` after each.
+fn run_stage(
+    c: &mut Crawler,
+    stage: &[&Stored],
+    now: i64,
+    mut done: impl FnMut(&mut Crawler, &Stored, Outcome) -> Result<()>,
+) -> Result<()> {
+    // The app map as this step's classification sees it (see the module docs).
+    let mut apps: HashMap<String, Option<App>> = HashMap::new();
+    for s in stage {
+        let code_hash = code_hash_of(s)?;
+        if !apps.contains_key(code_hash) {
+            apps.insert(code_hash.to_owned(), c.store.app_for_code(code_hash)?);
         }
     }
-    Ok((processed, failed))
+    let (blobs, resolved) = (c.blobs, c.resolved.clone());
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let (tx, rx) = mpsc::channel::<(usize, Result<Prepared>)>();
+        let (apps, resolved, stop) = (&apps, &resolved, &stop);
+        scope.spawn(move || {
+            stage
+                .par_iter()
+                .enumerate()
+                .for_each_with(tx, |tx, (i, s)| {
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    // The receiver is gone only when applying failed; that error is returned.
+                    let _ = tx.send((i, prepare(s, blobs, resolved, apps)));
+                });
+        });
+        let result = (|| {
+            let mut ready = HashMap::new();
+            for (i, s) in stage.iter().enumerate() {
+                let p = loop {
+                    if let Some(p) = ready.remove(&i) {
+                        break p;
+                    }
+                    let (j, p) = rx
+                        .recv()
+                        .map_err(|_| anyhow!("internal: a preparing thread stopped"))?;
+                    ready.insert(j, p);
+                };
+                let p: Prepared = p?;
+                let input = Input {
+                    id: &s.id,
+                    code_hash: code_hash_of(s)?,
+                    state: &p.state,
+                    params: s.params.as_deref(),
+                    now,
+                };
+                let outcome = c.process_as(&input, p.kind, p.pure, |_, _| Ok(()))?;
+                done(c, s, outcome)?;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            stop.store(true, Ordering::Relaxed);
+        }
+        result
+    })
 }
