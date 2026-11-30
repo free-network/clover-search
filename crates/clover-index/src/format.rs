@@ -208,6 +208,8 @@ pub enum DocKind {
     Peep,
     Profile,
     Room,
+    /// A record from an app-owned contract's state (generic extractor). Not decayed.
+    App,
 }
 
 /// Map a non-negative posting score to a byte on a log scale shared by all terms:

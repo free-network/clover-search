@@ -69,6 +69,7 @@ pub fn doc_kind_str(kind: DocKind) -> &'static str {
         DocKind::Peep => "peep",
         DocKind::Profile => "profile",
         DocKind::Room => "room",
+        DocKind::App => "app",
     }
 }
 

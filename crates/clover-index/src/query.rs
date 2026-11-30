@@ -15,7 +15,8 @@ use crate::format::{
 pub const N_CANDIDATES: usize = 200;
 
 /// Freshness factor: peeps decay with half-life `w.peep_half_life_ms` from `now_ms`;
-/// every other kind (and a peep without a timestamp) gets 1.
+/// every other kind (pages, profiles, rooms, app records) and a peep without a
+/// timestamp gets 1.
 pub fn freshness(kind: DocKind, ts: Option<u64>, now_ms: u64, w: &Weights) -> f32 {
     match (kind, ts) {
         (DocKind::Peep, Some(ts)) => {
