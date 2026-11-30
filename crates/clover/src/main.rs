@@ -141,12 +141,14 @@ enum Command {
         #[arg(long)]
         built: Option<PathBuf>,
     },
-    /// Rebuild the processed dir from the crawl dir, offline (no node needed).
+    /// Bring the processed dir up to date from the crawl dir, offline (no node needed):
+    /// re-classify and re-extract the contracts processed by an older classifier or
+    /// extractor version. An empty or missing processed dir is built from scratch.
     Reprocess {
         /// Seed list: its [[source]] and [[river_room]] entries are applied.
         #[arg(long, default_value = "seeds.toml")]
         seeds: PathBuf,
-        /// Delete a non-empty processed dir first.
+        /// Delete the processed dir and rebuild everything.
         #[arg(long)]
         force: bool,
     },
@@ -292,13 +294,12 @@ fn reprocess(cli: &Cli, seeds_path: &Path, force: bool) -> Result<()> {
             .with_context(|| format!("listing {}", dir.display()))?
             .next()
             .is_some();
-    if non_empty {
-        if !force {
-            bail!(
-                "{} is not empty; `reprocess --force` deletes it and rebuilds it",
-                dir.display()
-            );
-        }
+    let scope = if non_empty && !force {
+        reprocess::Scope::Outdated
+    } else {
+        reprocess::Scope::All
+    };
+    if non_empty && force {
         let processed = dir.canonicalize()?;
         let crawl = cli.crawl_dir().canonicalize()?;
         if crawl.starts_with(&processed) {
@@ -313,7 +314,7 @@ fn reprocess(cli: &Cli, seeds_path: &Path, force: bool) -> Result<()> {
     let seeds = seeds::load(seeds_path)?;
     let mut store = open_store(cli)?;
     let index = open_index(cli)?;
-    let stats = reprocess::reprocess(&mut store, &index, &open_blobs(cli)?, &seeds)?;
+    let stats = reprocess::reprocess(&mut store, &index, &open_blobs(cli)?, &seeds, scope)?;
     println!("{stats:?}");
     Ok(())
 }

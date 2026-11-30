@@ -94,8 +94,9 @@ static CRAWL_MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
 });
 
 static PROCESSED_MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
-    Migrations::new(vec![M::up(
-        "-- Classification of each contract and the state it was last processed at.
+    Migrations::new(vec![
+        M::up(
+            "-- Classification of each contract and the state it was last processed at.
         CREATE TABLE processed (
             contract_id TEXT PRIMARY KEY NOT NULL,
             kind TEXT NOT NULL,
@@ -169,7 +170,14 @@ static PROCESSED_MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
             PRIMARY KEY (contract_id, repo_url, method)
         ) WITHOUT ROWID;
         CREATE INDEX sources_method ON sources (method);",
-    )])
+        ),
+        // Processor versions (DESIGN.md §3): what classified and extracted each contract.
+        // Rows from before this migration get 0, so they are all re-done once.
+        M::up(
+            "ALTER TABLE processed ADD COLUMN classify_version INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE processed ADD COLUMN extractor_version INTEGER NOT NULL DEFAULT 0;",
+        ),
+    ])
 });
 
 /// Schema name `processed.sqlite` is attached under.
@@ -187,22 +195,59 @@ const ENQUEUE: &str = "INSERT INTO contracts (id, depth, found_via, status) VALU
         next_fetch = CASE WHEN excluded.status = 'pending' AND status = 'dropped'
                           THEN NULL ELSE next_fetch END";
 
+/// [`ENQUEUE`] for ids rediscovered by reprocessing stored content: a dropped candidate
+/// found again, even only as a candidate, becomes a candidate due now (the crawl revives
+/// dropped ones on real links only, so repeated literals don't churn).
+const ENQUEUE_REDISCOVERED: &str = "INSERT INTO contracts (id, depth, found_via, status)
+     VALUES (?1, ?2, ?3, ?4)
+     ON CONFLICT (id) DO UPDATE SET
+        depth = min(depth, excluded.depth),
+        status = CASE WHEN excluded.status = 'pending' AND status IN ('candidate', 'dropped')
+                      THEN 'pending'
+                      WHEN status = 'dropped' THEN 'candidate'
+                      ELSE status END,
+        next_fetch = CASE WHEN status = 'dropped' THEN NULL ELSE next_fetch END";
+
+/// How [`Store::enqueue_unlinked`] treats ids already in the frontier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Revive {
+    /// The crawl: only a real link revives a dropped candidate.
+    OnLinks,
+    /// Reprocessing: any rediscovery revives a dropped candidate.
+    Always,
+}
+
+/// What an [`Store::enqueue_unlinked`] call did.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Enqueued {
+    /// Ids not in the frontier before.
+    pub added: usize,
+    /// Dropped candidates made due again.
+    pub revived: usize,
+}
+
 /// How many contracts point at a blob, as state or as code.
 const BLOB_REFS: &str = "SELECT (SELECT count(*) FROM contracts WHERE state_blob = ?1)
      + (SELECT count(*) FROM contracts WHERE code_blob = ?1)";
 
 /// `processed` gives the kind and the state hash last processed.
 const DUE_SELECT: &str = "SELECT c.id, c.code_hash, p.state_hash, p.kind, c.depth, c.status,
-        c.failures, c.state_blob
+        c.failures, c.state_blob, p.classify_version, p.extractor_version
      FROM contracts c LEFT JOIN processed p ON p.contract_id = c.id";
 
 fn due_row(r: &rusqlite::Row) -> rusqlite::Result<Result<Due>> {
     let status: String = r.get(5)?;
+    let kind: Option<String> = r.get(3)?;
+    let versions = match &kind {
+        Some(_) => Some((r.get(8)?, r.get(9)?)),
+        None => None,
+    };
     let due = Due {
         id: r.get(0)?,
         code_hash: r.get(1)?,
         state_hash: r.get(2)?,
-        kind: r.get(3)?,
+        kind,
+        versions,
         depth: r.get(4)?,
         status: Status::Pending,
         failures: r.get(6)?,
@@ -257,6 +302,8 @@ pub struct Due {
     pub state_blob: Option<String>,
     /// As classified when last processed.
     pub kind: Option<String>,
+    /// `(classify, extractor)` versions it was last processed with (with `kind`).
+    pub versions: Option<(u32, u32)>,
     pub depth: u32,
     pub status: Status,
     pub failures: u32,
@@ -288,6 +335,8 @@ pub struct ProcessedOutcome<'a> {
     pub aliases: &'a [Alias],
     pub code_links: &'a [String],
     pub app_code: &'a [AppCode],
+    /// `(classify, extractor)` processor versions (`classify::Versions`).
+    pub versions: (u32, u32),
 }
 
 /// Original data of a fetched contract, as reprocessing reads it.
@@ -447,6 +496,28 @@ impl Store {
             #[cfg(test)]
             _dir: None,
         }
+    }
+
+    /// Start a transaction around many writes (the per-call ones become savepoints in it),
+    /// so a batch of contracts costs one commit. Ended by [`Store::commit_batch`]; dropping
+    /// the store first rolls it back.
+    pub fn begin_batch(&self) -> Result<()> {
+        self.conn.execute_batch("BEGIN")?;
+        Ok(())
+    }
+
+    pub fn commit_batch(&self) -> Result<()> {
+        self.conn.execute_batch("COMMIT")?;
+        Ok(())
+    }
+
+    /// `synchronous = NORMAL` on the processed database: in WAL mode a crash can lose the
+    /// last commits but not corrupt it. Only for rebuilding processed data, which is
+    /// derived and re-done when lost.
+    pub fn relax_processed_sync(&self) -> Result<()> {
+        self.conn
+            .execute_batch(&format!("PRAGMA {PROCESSED_SCHEMA}.synchronous = NORMAL"))?;
+        Ok(())
     }
 
     /// Both databases in a temporary directory, removed when the store is dropped.
@@ -687,7 +758,7 @@ impl Store {
     /// allocated the first time a `(contract, item key)` is seen and kept from then on, also
     /// across reprocessing.
     pub fn assign_doc_ids(&mut self, contract_id: &str, item_keys: &[String]) -> Result<Vec<u64>> {
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.savepoint()?;
         let ids = {
             // Look up before inserting: an upsert would advance the AUTOINCREMENT counter
             // even when it hits an existing row, leaving holes in the id space.
@@ -720,12 +791,23 @@ impl Store {
     /// `unknown` whose code now belongs to this app are marked for re-processing and made
     /// due at `now`; returns how many.
     pub fn record_processed(&mut self, f: &ProcessedOutcome) -> Result<usize> {
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.savepoint()?;
         tx.execute(
-            "INSERT INTO processed (contract_id, kind, state_hash, title) VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO processed
+                (contract_id, kind, state_hash, title, classify_version, extractor_version)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT (contract_id) DO UPDATE SET
-                kind = excluded.kind, state_hash = excluded.state_hash, title = excluded.title",
-            params![f.id, f.kind, f.state_hash, f.title],
+                kind = excluded.kind, state_hash = excluded.state_hash, title = excluded.title,
+                classify_version = excluded.classify_version,
+                extractor_version = excluded.extractor_version",
+            params![
+                f.id,
+                f.kind,
+                f.state_hash,
+                f.title,
+                f.versions.0,
+                f.versions.1
+            ],
         )?;
 
         tx.execute(
@@ -797,7 +879,7 @@ impl Store {
     /// Forget the processed state hash of these contracts, so their next fetch re-processes
     /// them even when unchanged, and make them due at `now`.
     fn redo(&mut self, ids: &[String], now: i64) -> Result<()> {
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.savepoint()?;
         {
             let mut forget =
                 tx.prepare_cached("UPDATE processed SET state_hash = NULL WHERE contract_id = ?1")?;
@@ -822,7 +904,7 @@ impl Store {
         state_blob: &str,
         code: Option<(&str, &str, &[u8])>,
     ) -> Result<Vec<String>> {
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.savepoint()?;
         let (old_state, old_code): (Option<String>, Option<String>) = tx.query_row(
             "SELECT state_blob, code_blob FROM contracts WHERE id = ?1",
             [id],
@@ -906,27 +988,56 @@ impl Store {
     /// Enqueue contracts one level below `src` (or revive them). Edges are recorded
     /// separately, with the processed data; ids found in a contract's code (shared by every
     /// instance) or derived from it (River rooms under a new room code hash) get none.
-    pub fn enqueue_unlinked(&mut self, src: &str, found: &[Discovered]) -> Result<()> {
+    pub fn enqueue_unlinked(
+        &mut self,
+        src: &str,
+        found: &[Discovered],
+        revive: Revive,
+    ) -> Result<Enqueued> {
+        let mut done = Enqueued::default();
         if found.is_empty() {
-            return Ok(());
+            return Ok(done);
         }
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.savepoint()?;
         let depth: u32 = tx.query_row("SELECT depth FROM contracts WHERE id = ?1", [src], |r| {
             r.get(0)
         })?;
         {
-            let mut enqueue = tx.prepare_cached(ENQUEUE)?;
+            let mut enqueue = tx.prepare_cached(match revive {
+                Revive::OnLinks => ENQUEUE,
+                Revive::Always => ENQUEUE_REDISCOVERED,
+            })?;
+            let mut status_of = tx.prepare_cached("SELECT status FROM contracts WHERE id = ?1")?;
             for d in found.iter().filter(|d| d.id != src) {
+                let before: Option<String> =
+                    status_of.query_row([&d.id], |r| r.get(0)).optional()?;
                 let status = if d.candidate {
                     Status::Candidate
                 } else {
                     Status::Pending
                 };
                 enqueue.execute(params![d.id, depth + 1, src, status.as_str()])?;
+                match before.as_deref() {
+                    None => done.added += 1,
+                    Some("dropped") if revive == Revive::Always || !d.candidate => {
+                        done.revived += 1
+                    }
+                    Some(_) => {}
+                }
             }
         }
         tx.commit()?;
-        Ok(())
+        Ok(done)
+    }
+
+    /// Every stored code blob, with the first contract (by id) that has it.
+    pub fn code_blobs(&self) -> Result<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT code_blob, min(id) FROM contracts WHERE code_blob IS NOT NULL
+             GROUP BY code_blob ORDER BY code_blob",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// The app that ships this code hash: the first site by confidence, then id. Its label
@@ -1020,6 +1131,18 @@ impl Store {
         Ok(ids.len())
     }
 
+    /// `(id, kind, classify version, extractor version)` of every processed contract with a
+    /// stored state, by id.
+    pub fn processed_versions(&self) -> Result<Vec<(String, String, u32, u32)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT p.contract_id, p.kind, p.classify_version, p.extractor_version
+             FROM processed p JOIN contracts c ON c.id = p.contract_id
+             WHERE c.state_blob IS NOT NULL ORDER BY p.contract_id",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Pending contract (not a seed) for a pointer record, fetched at the start of every run.
     pub fn add_pointer(&self, id: &str) -> Result<()> {
         self.conn.execute(
@@ -1048,7 +1171,7 @@ impl Store {
     /// `(contract_id, author hex)` pairs. The id is derived from the author, so an existing
     /// row is never changed.
     pub fn add_freebird_authors(&mut self, rows: &[(String, String)]) -> Result<()> {
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.savepoint()?;
         {
             let mut ins = tx.prepare_cached(
                 "INSERT INTO freebird_authors VALUES (?1, ?2)
@@ -1076,7 +1199,7 @@ impl Store {
 
     /// `(room_id, owner_vk base58)` pairs.
     pub fn add_river_rooms(&mut self, rows: &[(String, String)]) -> Result<()> {
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.savepoint()?;
         {
             let mut ins = tx.prepare_cached(
                 "INSERT INTO river_rooms VALUES (?1, ?2) ON CONFLICT (room_id) DO NOTHING",
@@ -1149,7 +1272,7 @@ impl Store {
         contract_id: Option<&str>,
         rows: &[Source],
     ) -> Result<BTreeSet<String>> {
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.savepoint()?;
         let mut touched = BTreeSet::new();
         {
             let mut old = tx.prepare_cached(
@@ -1319,6 +1442,26 @@ impl Store {
             .optional()?)
     }
 
+    /// The doc id registry, `(doc id, contract, item key)` by doc id.
+    #[cfg(test)]
+    pub fn doc_id_registry(&self) -> Result<Vec<(i64, String, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT doc_id, contract_id, item_key FROM doc_ids ORDER BY doc_id")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Attribute a code hash to a site's app, without what `record_processed` does with it.
+    #[cfg(test)]
+    pub fn add_app_code(&self, code_hash: &str, site_id: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO app_code VALUES (?1, ?2, 'test.wasm', 'high')",
+            [code_hash, site_id],
+        )?;
+        Ok(())
+    }
+
     #[cfg(test)]
     pub fn reschedule_all(&self, at: i64) -> Result<()> {
         self.conn
@@ -1367,6 +1510,7 @@ mod tests {
             aliases: &[],
             code_links: &[],
             app_code: &[],
+            versions: (1, 1),
         }
     }
 
@@ -1385,6 +1529,32 @@ mod tests {
     fn migrations_are_valid() {
         CRAWL_MIGRATIONS.validate().unwrap();
         PROCESSED_MIGRATIONS.validate().unwrap();
+    }
+
+    #[test]
+    fn processed_rows_from_before_versions_get_version_0() {
+        let dir = tempfile::tempdir().unwrap();
+        let (crawl, processed) = (dir.path().join("c.sqlite"), dir.path().join("p.sqlite"));
+        {
+            let mut conn = Connection::open(&processed).unwrap();
+            PROCESSED_MIGRATIONS.to_version(&mut conn, 1).unwrap();
+            conn.execute(
+                "INSERT INTO processed (contract_id, kind, state_hash) VALUES ('A', 'website', 'S')",
+                [],
+            )
+            .unwrap();
+        }
+        let s = Store::open(&crawl, &processed).unwrap();
+        s.add_seed("A").unwrap();
+        s.conn
+            .execute("UPDATE contracts SET state_blob = 'B' WHERE id = 'A'", [])
+            .unwrap();
+        assert_eq!(
+            s.processed_versions().unwrap(),
+            [("A".to_string(), "website".to_string(), 0, 0)]
+        );
+        let due = s.due_entry("A").unwrap().unwrap();
+        assert_eq!(due.versions, Some((0, 0)));
     }
 
     #[test]
@@ -1418,8 +1588,12 @@ mod tests {
     fn frontier_order_and_discovery() {
         let mut s = Store::open_in_memory().unwrap();
         s.add_seed("A").unwrap();
-        s.enqueue_unlinked("A", &[discovered("Z", true), discovered("B", false)])
-            .unwrap();
+        s.enqueue_unlinked(
+            "A",
+            &[discovered("Z", true), discovered("B", false)],
+            Revive::OnLinks,
+        )
+        .unwrap();
         s.record_ok("A", 0, 100).unwrap();
         let due: Vec<_> = s.due(0, 10).unwrap().into_iter().map(|d| d.id).collect();
         assert_eq!(due, vec!["B", "Z"]);
@@ -1433,13 +1607,48 @@ mod tests {
         assert_eq!(due, vec!["B", "Z"]);
         assert_eq!(s.next_due_at().unwrap(), Some(50));
         // A real link revives a dropped candidate.
-        s.enqueue_unlinked("A", &[discovered("Z", false)]).unwrap();
+        s.enqueue_unlinked("A", &[discovered("Z", false)], Revive::OnLinks)
+            .unwrap();
         assert_eq!(s.status("Z").unwrap(), Some(Status::Pending));
 
         s.block_contract("B", "test").unwrap();
         let due: Vec<_> = s.due(0, 10).unwrap().into_iter().map(|d| d.id).collect();
         assert_eq!(due, vec!["Z"]);
         assert_eq!(s.due(100, 10).unwrap()[0].id, "A");
+    }
+
+    #[test]
+    fn only_reprocessing_revives_dropped_candidates_found_as_candidates() {
+        let mut s = Store::open_in_memory().unwrap();
+        s.add_seed("A").unwrap();
+        s.enqueue_unlinked("A", &[discovered("Z", true)], Revive::OnLinks)
+            .unwrap();
+        s.drop_candidate("Z", 50).unwrap();
+        let z = [discovered("Z", true)];
+        let done = s.enqueue_unlinked("A", &z, Revive::OnLinks).unwrap();
+        assert_eq!(done, Enqueued::default());
+        assert_eq!(s.status("Z").unwrap(), Some(Status::Dropped));
+        assert!(s.due(0, 10).unwrap().iter().all(|d| d.id != "Z"));
+        let done = s.enqueue_unlinked("A", &z, Revive::Always).unwrap();
+        assert_eq!(
+            done,
+            Enqueued {
+                added: 0,
+                revived: 1
+            }
+        );
+        assert_eq!(s.status("Z").unwrap(), Some(Status::Candidate));
+        assert!(s.due(0, 10).unwrap().iter().any(|d| d.id == "Z"));
+        let done = s
+            .enqueue_unlinked("A", &[discovered("N", true)], Revive::Always)
+            .unwrap();
+        assert_eq!(
+            done,
+            Enqueued {
+                added: 1,
+                revived: 0
+            }
+        );
     }
 
     #[test]
