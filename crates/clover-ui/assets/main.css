@@ -19,7 +19,8 @@
   --card-border: rgba(133, 19, 29, 0.14);
   --field: #ffffff;
   --shadow: 0 1px 2px rgba(80, 10, 16, 0.06), 0 6px 20px rgba(80, 10, 16, 0.07);
-  --focus: #1f6fd6;
+  /* Clover green: >= 4.9:1 on every background of the red -> white -> green flow. */
+  --focus: var(--green);
 }
 
 @media (prefers-color-scheme: dark) {
@@ -41,7 +42,6 @@
     --card-border: rgba(255, 154, 160, 0.16);
     --field: #241b1d;
     --shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 6px 20px rgba(0, 0, 0, 0.25);
-    --focus: #7cb2ff;
   }
 }
 
