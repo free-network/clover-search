@@ -1,4 +1,5 @@
-//! Turning index data into things a browser can open, and the `#q=` URL hash.
+//! Turning index data into things a browser can open, and the `#q=…&idx=…`
+//! URL hash.
 
 /// Where a result's link goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,8 +79,36 @@ pub fn source(repo: &str) -> Option<(String, String)> {
 
 /// The URL hash for a query: `#q=<percent-encoded>`.
 pub fn query_hash(q: &str) -> String {
-    let mut out = String::from("#q=");
-    for b in q.bytes() {
+    format!("#q={}", encode(q))
+}
+
+/// The URL hash for a query and the trust list's `idx=` value (DESIGN §6
+/// "Several indexes"): `#q=…&idx=…`, leaving out an empty part, `#` if both are.
+pub fn state_hash(q: &str, idx: Option<&str>) -> String {
+    let mut hash = if q.is_empty() { "#".to_owned() } else { query_hash(q) };
+    if let Some(idx) = idx {
+        hash += if q.is_empty() { "idx=" } else { "&idx=" };
+        hash += idx;
+    }
+    hash
+}
+
+/// The query in a URL hash written by [`query_hash`] (or by hand: `+` is a
+/// space). `None` if there is no `q=`.
+pub fn hash_query(hash: &str) -> Option<String> {
+    hash_param(hash, "q").map(decode)
+}
+
+/// The raw (still encoded) value of `key=` in a URL hash.
+pub fn hash_param<'a>(hash: &'a str, key: &str) -> Option<&'a str> {
+    let hash = hash.strip_prefix('#').unwrap_or(hash);
+    hash.split('&').find_map(|kv| kv.strip_prefix(key)?.strip_prefix('='))
+}
+
+/// Percent-encode all but ASCII letters, digits and `-_.~`.
+pub fn encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
         if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
             out.push(b as char);
         } else {
@@ -89,11 +118,8 @@ pub fn query_hash(q: &str) -> String {
     out
 }
 
-/// The query in a URL hash written by [`query_hash`] (or by hand: `+` is a
-/// space). `None` if there is no `q=`.
-pub fn hash_query(hash: &str) -> Option<String> {
-    let hash = hash.strip_prefix('#').unwrap_or(hash);
-    let value = hash.split('&').find_map(|kv| kv.strip_prefix("q="))?;
+/// Undo [`encode`]; `+` is a space, a stray `%` stays as it is.
+pub fn decode(value: &str) -> String {
     let mut bytes = Vec::with_capacity(value.len());
     let mut it = value.bytes();
     while let Some(b) = it.next() {
@@ -115,7 +141,7 @@ pub fn hash_query(hash: &str) -> Option<String> {
             _ => bytes.push(b),
         }
     }
-    Some(String::from_utf8_lossy(&bytes).into_owned())
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 /// "3 min ago" for a timestamp `ts` (ms) seen at `now` (ms).
@@ -204,6 +230,19 @@ mod tests {
         assert_eq!(hash_query("#q=100%").as_deref(), Some("100%"));
         assert_eq!(hash_query("#river-processed=1"), None);
         assert_eq!(hash_query(""), None);
+        assert_eq!(hash_query("#qq=a"), None);
+    }
+
+    #[test]
+    fn state_hash_parts() {
+        assert_eq!(state_hash("", None), "#");
+        assert_eq!(state_hash("a b", None), "#q=a%20b");
+        assert_eq!(state_hash("", Some("X,Y")), "#idx=X,Y");
+        let h = state_hash("a&b", Some("X:l%2C"));
+        assert_eq!(h, "#q=a%26b&idx=X:l%2C");
+        assert_eq!(hash_query(&h).as_deref(), Some("a&b"));
+        assert_eq!(hash_param(&h, "idx"), Some("X:l%2C"));
+        assert_eq!(hash_param("#q=1", "idx"), None);
     }
 
     #[test]

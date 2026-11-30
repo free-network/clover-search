@@ -542,7 +542,8 @@ for the session.
 **Failures and staleness.**
 
 * In the UI, a shard that can't be fetched or whose signature or encoding
-  doesn't check out fails the whole search with an error naming the shard.
+  doesn't check out fails that index's search with an error naming the
+  shard. With one index that is the whole search; with several, see below.
 * A shard whose generation differs from the manifest's entry for it is used,
   and the results show "index updating".
 * A manifest of another format version fails the search with "The index has
@@ -553,6 +554,43 @@ for the session.
   `clover-search query --built` on a directory missing some term or factor
   files. The manifest and doc shards are still required there. A candidate
   without factors keeps its approximate score.
+
+**Several indexes (trust list).** Anyone can run the crawler and publish an
+index under their own key with the same shard contract. Shard addresses
+depend only on `code_hash ‖ publisher_vk ‖ shard_name`, so the UI searches
+another publisher's index by knowing nothing but its verifying key.
+
+* *Trust list.* The publisher compiled in (`CLOVER_PUBLISHER_VK`, label
+  "clover-search") is always first and can't be removed. The user adds more
+  in the settings panel (gear icon): a base58 key that must decode to a valid
+  32-byte ed25519 point, and an optional label (≤ 40 chars). A key already on
+  the list is refused. The panel shows each index's generation, document
+  count and build time from its manifest, whether it is updating, and its
+  last error.
+* *Persistence.* The app runs in the node's sandboxed iframe (opaque origin:
+  `localStorage` throws, as River notes; the shell offers no storage bridge),
+  so the list lives in the URL hash next to the query:
+  `#q=…&idx=<vk>[:<label>],…`, the built-in key left out, labels
+  percent-encoded. The shell copies its hash into the iframe on load and
+  mirrors the app's `hash` messages into the address bar, so the list
+  survives reloads and bookmarks, and travels with a shared link. An `idx=`
+  entry that doesn't validate is skipped with a notice naming it.
+* *Querying.* Each index runs the whole pipeline above with its own engine
+  and session cache, all in parallel over one node connection.
+* *Isolation.* Indexes are independent, so an index that fails (fetch,
+  signature, format or tokenizer version) shows a notice naming it, and the
+  other indexes' results still show. Only when every index fails is it
+  "Search failed", listing each error. A stale index gets its own "updating"
+  notice.
+* *Merge.* BM25 scores of different indexes aren't comparable (different
+  `N`, `avgdl`, weights), so each index's scores are divided by that index's
+  top score (its best hit scores 1). Hits are deduplicated by link, compared
+  after resolving (`freenet:X`, `freenet://X/` and `/v1/contract/web/X/` are
+  one), keeping the best normalized score and that index's metadata, and
+  recording every index that found it. Order: normalized score, then the
+  number of indexes that found it, then the rank in the index that gave the
+  score, then trust-list order; the top 20 are shown. With more than one
+  index, each result names the indexes that found it.
 
 **Name.** The product is called **clover-search**: that is the UI wordmark, the page title and the CLI binary. Internal crates keep the `clover-*` names.
 
@@ -639,8 +677,7 @@ contracts, but the node doesn't implement it yet.)
 4. `signed-shard-contract` in `~/freenet-shared`, plus `clover-search build` and
    `clover-search publish`.
 5. `clover-ui`, deployed with `deploy-tool`.
-6. Later: the Delta extractor, Atlas descriptor export, several indexers with
-   a client-side trust list, prefix search.
+6. Later: the Delta extractor, Atlas descriptor export, prefix search.
 
 ## 10. Open questions
 
@@ -798,3 +835,20 @@ Smaller choices made during implementation and accepted in bulk
   stopped by hand.
 * `build` and `publish` share one oneshot unit; a failed build skips the
   publish.
+
+**Several indexes (UI, user decision 2026-11-30 to build it; details awaiting approval)**
+* The built-in publisher is always searched and can't be removed; `idx=`
+  lists only the added ones.
+* Persistence is the URL hash only (no storage works in the sandboxed
+  iframe; a delegate would work but needs its own wasm and deployment).
+* Merge: scores divided by each index's top score; dedupe by resolved link,
+  best score wins; ties by number of indexes, then rank, then list order.
+* A failing index is a per-index notice, not a failed search (an exception
+  to "fail the whole search": the indexes are independent). All failing is a
+  failed search.
+* A bad `idx=` entry (invalid key, duplicate) is skipped with a notice; the
+  next edit in the panel rewrites the hash without it.
+* Labels: optional, ≤ 40 chars, no control characters; without one the key
+  is shown as `abcd…wxyz`. The built-in index is labelled "clover-search".
+* Index status in the panel comes from the last search (the manifest isn't
+  fetched just for opening the panel).

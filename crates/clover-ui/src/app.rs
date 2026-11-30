@@ -1,5 +1,8 @@
-//! The page: search box, results, footer (DESIGN §6 "Look").
+//! The page: search box, results, index settings, footer (DESIGN §6 "Look",
+//! "Several indexes").
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use clover_index::{DocKind, Manifest, tokenize_query};
@@ -10,9 +13,11 @@ use wasm_bindgen::prelude::Closure;
 use wasm_bindgen::JsValue;
 
 use crate::config::{PUBLISHER_VK, SHARD_CODE_HASH};
-use crate::engine::{Engine, Hit, Outcome, SearchError, Stage};
+use crate::engine::{Engine, SearchError, Stage};
 use crate::link::{self, Target};
+use crate::multi::{self, MergedHit, Search};
 use crate::node::Node;
+use crate::trust::{Publisher, TrustList};
 
 const CSS: &str = include_str!("../assets/main.css");
 
@@ -24,24 +29,69 @@ const LEAF: &str = "M50 50C34 40 26 26 32 17C37 10 47 11 50 20C53 11 63 10 68 17
 
 type SharedEngine = Rc<Engine<Rc<Node>>>;
 
+/// One engine per publisher key, kept across trust-list edits so each keeps
+/// its session cache.
+#[derive(Default)]
+struct Engines {
+    node: Rc<Node>,
+    by_vk: RefCell<HashMap<[u8; 32], SharedEngine>>,
+}
+
+impl Engines {
+    fn get(&self, vk: &[u8; 32]) -> SharedEngine {
+        self.by_vk
+            .borrow_mut()
+            .entry(*vk)
+            .or_insert_with(|| {
+                // The built-in key is checked at startup, the others when added.
+                let key = VerifyingKey::from_bytes(vk).expect("trust-list keys are validated");
+                Rc::new(Engine::new(self.node.clone(), key, SHARD_CODE_HASH))
+            })
+            .clone()
+    }
+}
+
+/// What the settings panel shows about an index: from its last search.
+#[derive(Debug, Clone, PartialEq, Default)]
+struct IndexStatus {
+    manifest: Option<Manifest>,
+    error: Option<SearchError>,
+    stale: bool,
+}
+
 #[component]
 pub fn App() -> Element {
-    let engine: SharedEngine = use_hook(|| {
-        let vk = VerifyingKey::from_bytes(&PUBLISHER_VK)
+    let engines: Rc<Engines> = use_hook(|| {
+        VerifyingKey::from_bytes(&PUBLISHER_VK)
             .expect("CLOVER_PUBLISHER_VK is not a valid ed25519 public key");
-        Rc::new(Engine::new(Rc::new(Node::default()), vk, SHARD_CODE_HASH))
+        Rc::new(Engines::default())
     });
 
-    let initial = use_hook(|| current_hash().and_then(|h| link::hash_query(&h)).unwrap_or_default());
+    let initial_hash = use_hook(|| current_hash().unwrap_or_default());
+    let initial = use_hook(|| link::hash_query(&initial_hash).unwrap_or_default());
     let mut draft = use_signal(|| initial.clone());
     let mut query = use_signal(|| initial.clone());
-    let mut progress = use_signal(|| None::<Stage>);
-    let mut manifest = use_signal(|| None::<Manifest>);
+    let (initial_trust, initial_problems) =
+        use_hook(|| TrustList::from_hash(PUBLISHER_VK, &initial_hash));
+    let mut trust = use_signal(|| initial_trust);
+    let mut trust_problems = use_signal(|| initial_problems);
+    let mut settings_open = use_signal(|| false);
+    // Per index, in trust-list order.
+    let mut progress = use_signal(Vec::<Option<Stage>>::new);
+    let mut status = use_signal(HashMap::<[u8; 32], IndexStatus>::new);
 
-    // The query lives in the URL hash: from the node's shell on load and on
-    // back/forward (postMessage), or from our own hash outside a shell.
+    // The query and the trust list live in the URL hash: from the node's
+    // shell on load and on back/forward (postMessage), or from our own hash
+    // outside a shell.
     use_hook(move || {
         listen_for_hash(move |hash| {
+            let (t, problems) = TrustList::from_hash(PUBLISHER_VK, &hash);
+            if *trust.peek() != t {
+                trust.set(t);
+            }
+            if *trust_problems.peek() != problems {
+                trust_problems.set(problems);
+            }
             let q = link::hash_query(&hash).unwrap_or_default();
             if *query.peek() != q {
                 draft.set(q.clone());
@@ -50,28 +100,48 @@ pub fn App() -> Element {
         })
     });
 
-    let search_engine = engine.clone();
     let mut results = use_resource(move || {
-        let engine = search_engine.clone();
+        let engines = engines.clone();
         let q = query();
+        let publishers = trust.read().all();
         async move {
             if q.trim().is_empty() {
                 return None;
             }
-            progress.set(None);
+            let indexes: Vec<(Publisher, SharedEngine)> =
+                publishers.into_iter().map(|p| (p.clone(), engines.get(&p.vk))).collect();
+            progress.set(vec![None; indexes.len()]);
             let now = js_sys::Date::now() as u64;
-            let outcome = engine.search(&q, now, |s| progress.set(Some(s))).await;
-            if let Some(m) = engine.manifest() {
-                manifest.set(Some(m));
-            }
-            Some(outcome)
+            let refs: Vec<_> = indexes.iter().map(|(p, e)| (p.clone(), &**e)).collect();
+            let search = multi::search_all(&refs, &q, now, |i, s| {
+                if let Some(slot) = progress.write().get_mut(i) {
+                    *slot = Some(s);
+                }
+            })
+            .await;
+            status.with_mut(|st| {
+                for (r, (_, engine)) in search.indexes.iter().zip(&indexes) {
+                    let s = match &r.result {
+                        Ok(o) => IndexStatus { manifest: Some(o.manifest.clone()), error: None, stale: o.stale },
+                        Err(e) => IndexStatus { manifest: engine.manifest(), error: Some(e.clone()), stale: false },
+                    };
+                    st.insert(r.publisher.vk, s);
+                }
+            });
+            Some(search)
         }
     });
+
+    let change_trust = move |t: TrustList| {
+        set_hash(&link::state_hash(&query.peek(), t.hash_value().as_deref()));
+        trust_problems.set(vec![]);
+        trust.set(t);
+    };
 
     let submit = move |e: FormEvent| {
         e.prevent_default();
         let q = draft.peek().trim().to_owned();
-        set_hash(&link::query_hash(&q));
+        set_hash(&link::state_hash(&q, trust.peek().hash_value().as_deref()));
         if *query.peek() == q {
             // Searching the same words again retries a failed search.
             results.restart();
@@ -82,6 +152,9 @@ pub fn App() -> Element {
 
     let home = query().trim().is_empty();
     let q = query();
+    let names: Vec<String> = trust.read().all().iter().map(Publisher::name).collect();
+    let n_indexes = names.len();
+    let builtin_manifest = status.read().get(&PUBLISHER_VK).and_then(|s| s.manifest.clone());
 
     rsx! {
         document::Title { if home { "clover-search — search Freenet" } else { "{q} — clover-search" } }
@@ -95,7 +168,7 @@ pub fn App() -> Element {
                     aria_label: "clover home",
                     onclick: move |e| {
                         e.prevent_default();
-                        set_hash("#");
+                        set_hash(&link::state_hash("", trust.peek().hash_value().as_deref()));
                         draft.set(String::new());
                         query.set(String::new());
                     },
@@ -123,20 +196,48 @@ pub fn App() -> Element {
                     }
                     button { class: "button", r#type: "submit", "Search" }
                 }
+                button {
+                    class: "settings-toggle",
+                    r#type: "button",
+                    title: "Indexes searched",
+                    aria_expanded: "{settings_open}",
+                    aria_controls: "settings",
+                    onclick: move |_| settings_open.toggle(),
+                    Gear {}
+                    span { class: "visually-hidden", "Indexes searched" }
+                    if n_indexes > 1 {
+                        span { class: "count", "{n_indexes}" }
+                    }
+                }
+            }
+            if settings_open() {
+                Settings {
+                    trust: trust(),
+                    status: status(),
+                    problems: trust_problems(),
+                    on_change: change_trust,
+                    on_close: move |_| settings_open.set(false),
+                }
+            } else if !trust_problems.read().is_empty() {
+                Problems { problems: trust_problems() }
             }
             main { id: "results",
                 if !home {
                     match &*results.read() {
-                        None => rsx! { Progress { stage: progress() } },
+                        None => rsx! { Progress { stages: progress(), names: names.clone() } },
                         Some(None) => rsx! {},
-                        Some(Some(Err(e))) => rsx! {
-                            Failure { error: e.clone(), retry: move |_| results.restart() }
+                        Some(Some(s)) => match s.all_failed() {
+                            Some(errors) => {
+                                let errors: Vec<(String, SearchError)> =
+                                    errors.into_iter().map(|(p, e)| (p.name(), e.clone())).collect();
+                                rsx! { Failure { errors, retry: move |_| results.restart() } }
+                            }
+                            None => rsx! { Results { search: s.clone(), query: q.clone(), names: names.clone() } },
                         },
-                        Some(Some(Ok(o))) => rsx! { Results { outcome: o.clone(), query: q.clone() } },
                     }
                 }
             }
-            Footer { manifest: manifest() }
+            Footer { manifest: builtin_manifest, others: n_indexes - 1 }
         }
     }
 }
@@ -181,45 +282,89 @@ fn Clover(class: &'static str, stem: bool) -> Element {
     }
 }
 
-#[component]
-fn Progress(stage: Option<Stage>) -> Element {
+fn stage_text(stage: Option<Stage>) -> String {
     let plural = |n: usize| if n == 1 { "" } else { "s" };
-    let text = match stage {
+    match stage {
         None => "Connecting to your Freenet node…".to_owned(),
         Some(Stage::Manifest) => "Fetching the index manifest…".to_owned(),
         Some(Stage::Terms(n)) => format!("Looking up your words in {n} term shard{}…", plural(n)),
         Some(Stage::Factors(n)) => format!("Ranking with {n} factor shard{}…", plural(n)),
         Some(Stage::Docs(n)) => format!("Fetching titles and snippets from {n} doc shard{}…", plural(n)),
-    };
+    }
+}
+
+/// `stages[i]` is where index `names[i]` is.
+#[component]
+fn Progress(stages: Vec<Option<Stage>>, names: Vec<String>) -> Element {
+    if names.len() <= 1 {
+        let text = stage_text(stages.first().copied().flatten());
+        return rsx! {
+            div { class: "status", role: "status", aria_live: "polite",
+                Clover { class: "logo", stem: false }
+                span { "{text}" }
+            }
+        };
+    }
+    let n = names.len();
     rsx! {
         div { class: "status", role: "status", aria_live: "polite",
             Clover { class: "logo", stem: false }
-            span { "{text}" }
+            span { "Searching {n} indexes…" }
+        }
+        ul { class: "index-progress",
+            for (i, name) in names.iter().enumerate() {
+                li { key: "{i}", strong { "{name}: " } {stage_text(stages.get(i).copied().flatten())} }
+            }
         }
     }
 }
 
+/// Every index failed: `(index name, error)`.
 #[component]
-fn Failure(error: SearchError, retry: EventHandler<MouseEvent>) -> Element {
+fn Failure(errors: Vec<(String, SearchError)>, retry: EventHandler<MouseEvent>) -> Element {
     rsx! {
         div { class: "error", role: "alert",
             h2 { "Search failed" }
-            p { "{error}" }
+            if let [(_, error)] = &errors[..] {
+                p { "{error}" }
+            } else {
+                for (name, error) in errors.iter() {
+                    p { key: "{name}", strong { "{name}: " } "{error}" }
+                }
+            }
             button { class: "button", onclick: move |e| retry.call(e), "Try again" }
         }
     }
 }
 
+/// `names` are the indexes' names in trust-list order.
 #[component]
-fn Results(outcome: Outcome, query: String) -> Element {
+fn Results(search: Search, query: String, names: Vec<String>) -> Element {
     let now = js_sys::Date::now() as u64;
     let no_words = tokenize_query(&query).is_empty();
-    let count = outcome.hits.len();
+    let count = search.hits.len();
+    let several = names.len() > 1;
     rsx! {
-        if outcome.stale {
-            div { class: "notice", role: "status",
-                strong { "Index updating. " }
-                "Some shards come from a different index build than the manifest, so a few results may be missing or ranked slightly off."
+        for r in search.indexes.iter() {
+            match &r.result {
+                // Indexes are independent: one failing doesn't fail the search.
+                Err(e) => rsx! {
+                    div { key: "{r.publisher.vk_base58()}", class: "notice index-error", role: "alert",
+                        strong { "Index “{r.publisher.name()}” failed. " }
+                        "Its results are missing: {e}"
+                    }
+                },
+                Ok(o) if o.stale => rsx! {
+                    div { key: "{r.publisher.vk_base58()}", class: "notice", role: "status",
+                        if several {
+                            strong { "Index “{r.publisher.name()}” updating. " }
+                        } else {
+                            strong { "Index updating. " }
+                        }
+                        "Some shards come from a different index build than the manifest, so a few results may be missing or ranked slightly off."
+                    }
+                },
+                Ok(_) => rsx! {},
             }
         }
         if count == 0 {
@@ -233,16 +378,23 @@ fn Results(outcome: Outcome, query: String) -> Element {
         } else {
             h2 { class: "visually-hidden", "{count} results" }
             ol { class: "results",
-                for hit in outcome.hits {
-                    ResultItem { key: "{hit.doc_id}", hit, now }
+                for hit in search.hits {
+                    ResultItem {
+                        key: "{hit.key}",
+                        found_by: if several { hit.found_by.iter().map(|&i| names[i].clone()).collect() } else { vec![] },
+                        hit,
+                        now,
+                    }
                 }
             }
         }
     }
 }
 
+/// `found_by`: the names of the indexes that found it, empty if only one
+/// index is searched.
 #[component]
-fn ResultItem(hit: Hit, now: u64) -> Element {
+fn ResultItem(hit: MergedHit, found_by: Vec<String>, now: u64) -> Element {
     let m = &hit.meta;
     let kind = match m.kind {
         DocKind::Page => "page",
@@ -315,27 +467,194 @@ fn ResultItem(hit: Hit, now: u64) -> Element {
                         },
                         None => rsx! {},
                     }
+                    for name in found_by.iter() {
+                        span { key: "{name}", class: "badge index", title: "Found in this index", "{name}" }
+                    }
                 }
             }
         }
     }
 }
 
+/// The index settings panel: the trust list, each index's status, and a form
+/// to add a publisher. Every change goes to `on_change` (which keeps it in
+/// the URL hash).
 #[component]
-fn Footer(manifest: Option<Manifest>) -> Element {
+fn Settings(
+    trust: TrustList,
+    status: HashMap<[u8; 32], IndexStatus>,
+    problems: Vec<String>,
+    on_change: EventHandler<TrustList>,
+    on_close: EventHandler<MouseEvent>,
+) -> Element {
+    let mut new_vk = use_signal(String::new);
+    let mut new_label = use_signal(String::new);
+    let mut error = use_signal(|| None::<String>);
+    let add_trust = trust.clone();
+    let add = move |e: FormEvent| {
+        e.prevent_default();
+        let mut t = add_trust.clone();
+        let added = t.add(&new_vk.peek(), &new_label.peek());
+        match added {
+            Ok(()) => {
+                error.set(None);
+                new_vk.set(String::new());
+                new_label.set(String::new());
+                on_change.call(t);
+            }
+            Err(e) => error.set(Some(e)),
+        }
+    };
+    rsx! {
+        section { id: "settings", class: "settings", aria_labelledby: "settings-title",
+            div { class: "settings-head",
+                h2 { id: "settings-title", "Indexes searched" }
+                button { class: "link-button", r#type: "button", onclick: move |e| on_close.call(e), "Close" }
+            }
+            p { class: "hint",
+                "Anyone can run a clover-search crawler and publish an index under their own key. "
+                "Results from every index here are merged. The list is kept in the page address: bookmark the page to keep it."
+            }
+            Problems { problems }
+            ul { class: "index-list",
+                for p in trust.all() {
+                    IndexRow {
+                        key: "{p.vk_base58()}",
+                        builtin: trust.is_builtin(&p.vk),
+                        status: status.get(&p.vk).cloned(),
+                        on_remove: {
+                            let trust = trust.clone();
+                            let vk = p.vk;
+                            move |_| {
+                                let mut t = trust.clone();
+                                t.remove(&vk);
+                                on_change.call(t);
+                            }
+                        },
+                        publisher: p,
+                    }
+                }
+            }
+            form { class: "add-index", onsubmit: add,
+                label { r#for: "new-vk", class: "visually-hidden", "Publisher key" }
+                input {
+                    id: "new-vk",
+                    class: "vk",
+                    autocomplete: "off",
+                    spellcheck: false,
+                    placeholder: "Publisher key (base58)",
+                    aria_invalid: if error.read().is_some() { "true" } else { "false" },
+                    aria_describedby: "add-error",
+                    value: "{new_vk}",
+                    oninput: move |e| new_vk.set(e.value()),
+                }
+                label { r#for: "new-label", class: "visually-hidden", "Label (optional)" }
+                input {
+                    id: "new-label",
+                    autocomplete: "off",
+                    placeholder: "Label (optional)",
+                    value: "{new_label}",
+                    oninput: move |e| new_label.set(e.value()),
+                }
+                button { class: "button", r#type: "submit", "Add" }
+            }
+            p { id: "add-error", class: "field-error", role: "alert",
+                if let Some(e) = error() { "Can't add this index: {e}." }
+            }
+        }
+    }
+}
+
+#[component]
+fn IndexRow(
+    publisher: Publisher,
+    builtin: bool,
+    status: Option<IndexStatus>,
+    on_remove: EventHandler<MouseEvent>,
+) -> Element {
+    let name = publisher.name();
+    let vk = publisher.vk_base58();
+    rsx! {
+        li { class: "index-row",
+            div { class: "index-name",
+                strong { "{name}" }
+                if builtin {
+                    span { class: "badge index", "built in" }
+                } else {
+                    button {
+                        class: "link-button",
+                        r#type: "button",
+                        aria_label: "Remove index {name}",
+                        onclick: move |e| on_remove.call(e),
+                        "Remove"
+                    }
+                }
+            }
+            code { class: "index-vk", "{vk}" }
+            div { class: "index-status",
+                match status {
+                    None => rsx! { "Not searched yet." },
+                    Some(s) => rsx! {
+                        if let Some(m) = &s.manifest {
+                            span { {manifest_line(m)} }
+                        }
+                        if s.stale {
+                            span { " · updating" }
+                        }
+                        if let Some(e) = &s.error {
+                            span { class: "field-error", " Last search failed: {e}" }
+                        }
+                    },
+                }
+            }
+        }
+    }
+}
+
+/// Trust-list entries in the URL hash that were skipped.
+#[component]
+fn Problems(problems: Vec<String>) -> Element {
+    rsx! {
+        for p in problems.iter() {
+            div { key: "{p}", class: "notice index-error", role: "alert", "{p}" }
+        }
+    }
+}
+
+/// A small gear (the index settings toggle).
+#[component]
+fn Gear() -> Element {
+    rsx! {
+        svg {
+            class: "gear",
+            view_box: "0 0 24 24",
+            fill: "none",
+            stroke: "currentColor",
+            stroke_width: "2",
+            stroke_linecap: "round",
+            "aria-hidden": "true",
+            "focusable": "false",
+            circle { cx: "12", cy: "12", r: "3" }
+            circle { cx: "12", cy: "12", r: "7" }
+            path { d: "M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1" }
+        }
+    }
+}
+
+fn manifest_line(m: &Manifest) -> String {
+    let built = js_sys::Date::new(&JsValue::from_f64(m.built_at as f64))
+        .to_locale_string("default", &JsValue::UNDEFINED);
+    format!("Index generation {} · built {built} · {} documents", m.generation, m.n_docs)
+}
+
+/// `manifest`: the built-in index's; `others`: how many more are searched.
+#[component]
+fn Footer(manifest: Option<Manifest>, others: usize) -> Element {
     let vk = bs58::encode(PUBLISHER_VK).into_string();
     rsx! {
         footer {
             match manifest {
-                Some(m) => {
-                    let built = js_sys::Date::new(&JsValue::from_f64(m.built_at as f64))
-                        .to_locale_string("default", &JsValue::UNDEFINED);
-                    rsx! {
-                        p {
-                            "Index generation {m.generation} · built {built} · {m.n_docs} documents"
-                        }
-                    }
-                }
+                Some(m) => rsx! { p { {manifest_line(&m)} } },
                 None => rsx! { p { "The index manifest is fetched with your first search." } },
             }
             p { "Shards signed by " code { "{vk}" } }
@@ -346,6 +665,9 @@ fn Footer(manifest: Option<Manifest>) -> Element {
                     rel: "noopener noreferrer",
                     "Source on GitHub"
                 }
+            }
+            if others > 0 {
+                p { {format!("Also searching {others} other index{}.", if others == 1 { "" } else { "es" })} }
             }
         }
     }
