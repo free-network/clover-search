@@ -298,7 +298,7 @@ fn build_then_query_locally() {
     }
     assert!(c.out().join(REPORT_FILE).exists());
 
-    let r = query_built(&c.out(), "Freenet", 10, NOW).unwrap();
+    let r = query_built(&c.out(), "Freenet", 1, NOW).unwrap();
     assert!(!r.stale);
     let links: Vec<&str> = r.hits.iter().map(|h| h.doc.link.as_str()).collect();
     assert_eq!(links, ["freenet:A/search", "freenet:B/blog"]);
@@ -309,15 +309,15 @@ fn build_then_query_locally() {
     assert_eq!(top.aliases, ["alice/search", "bob/search"]);
     // "Freenet" without a trailing space is also a prefix: the prefix shard is read.
     assert_eq!(r.shards_read, ["manifest", "p/0", "t/0", "f/0", "d/0"]);
-    let r = query_built(&c.out(), "Freenet ", 10, NOW).unwrap();
+    let r = query_built(&c.out(), "Freenet ", 1, NOW).unwrap();
     assert_eq!(r.shards_read, ["manifest", "t/0", "f/0", "d/0"]);
 
     // Title terms are indexed too, and stemming matches.
-    let r = query_built(&c.out(), "cooking", 10, NOW).unwrap();
+    let r = query_built(&c.out(), "cooking", 1, NOW).unwrap();
     assert_eq!(r.hits.len(), 1);
     assert_eq!(r.hits[0].doc.link, "freenet:A/cook");
     assert!(
-        query_built(&c.out(), "spammer spam", 10, NOW)
+        query_built(&c.out(), "spammer spam", 1, NOW)
             .unwrap()
             .hits
             .is_empty()
@@ -358,7 +358,7 @@ fn generations_advance_and_counts_never_shrink() {
     );
     // Empty shards are written too, so stale published content gets overwritten.
     assert_eq!(r.shards.len(), 1 + 4 + 2 + 8 + 2);
-    let hits = query_built(&c.out(), "freenet", 10, NOW).unwrap();
+    let hits = query_built(&c.out(), "freenet", 1, NOW).unwrap();
     assert_eq!(hits.hits[0].doc.link, "freenet:A/search");
 }
 
@@ -435,7 +435,7 @@ fn unchanged_shards_keep_generation_and_bytes() {
     assert_eq!(m.shard_generations.factor, [2; 2]);
     assert_eq!(m.shard_generations.doc, [2; 4]);
     assert_eq!(m.shard_generations.prefix, [2; 4]);
-    let r = query_built(&c.out(), "freenet", 10, NOW).unwrap();
+    let r = query_built(&c.out(), "freenet", 1, NOW).unwrap();
     assert!(
         !r.stale,
         "older shard generations that match the manifest are current"
@@ -468,7 +468,7 @@ fn unchanged_shards_keep_generation_and_bytes() {
     expected.sort();
     expected.dedup();
     assert_eq!(changed_in(&third), expected);
-    let r = query_built(&c.out(), "stew", 10, NOW).unwrap();
+    let r = query_built(&c.out(), "stew", 1, NOW).unwrap();
     assert_eq!(r.hits[0].doc.link, "freenet:A/cook");
     assert!(!r.stale);
 }
@@ -479,12 +479,12 @@ fn missing_term_shard_file_is_stale() {
     let state = BuildState::open_in_memory().unwrap();
     run_build(&c, &state, NOW).unwrap();
     std::fs::remove_file(c.out().join("t/0")).unwrap();
-    let r = query_built(&c.out(), "freenet", 10, NOW).unwrap();
+    let r = query_built(&c.out(), "freenet", 1, NOW).unwrap();
     assert!(r.stale);
     assert!(r.hits.is_empty());
     // The manifest and doc shards stay required.
     std::fs::remove_file(c.out().join("manifest")).unwrap();
-    assert!(query_built(&c.out(), "freenet", 10, NOW).is_err());
+    assert!(query_built(&c.out(), "freenet", 1, NOW).is_err());
 }
 
 /// Postings hold no corpus-wide statistics: a new doc whose only term is new changes
@@ -534,12 +534,12 @@ fn new_doc_changes_only_its_terms_shards() {
         }
     }
 
-    let r = query_built(&c.out(), "zebra", 10, NOW).unwrap();
+    let r = query_built(&c.out(), "zebra", 1, NOW).unwrap();
     assert!(!r.stale);
     assert_eq!(r.hits.len(), 1);
     assert_eq!(r.hits[0].doc.link, "freenet:A/zebra");
     // Older term shards are still read with the new manifest's N and avgdl.
-    let r = query_built(&c.out(), "freenet", 10, NOW).unwrap();
+    let r = query_built(&c.out(), "freenet", 1, NOW).unwrap();
     assert!(!r.stale);
     assert_eq!(r.hits[0].doc.link, "freenet:A/search");
 }
@@ -631,7 +631,7 @@ fn prefix_shards_and_prefix_queries() {
 
     // An unfinished word matches by prefix, a finished one does not.
     let links = |q: &str| -> Vec<String> {
-        query_built(&c.out(), q, 10, NOW)
+        query_built(&c.out(), q, 1, NOW)
             .unwrap()
             .hits
             .into_iter()
@@ -642,8 +642,8 @@ fn prefix_shards_and_prefix_queries() {
     assert!(links("freen ").is_empty());
     assert_eq!(links("soup rec"), ["freenet:A/cook"]);
     // A prefix match counts half a typed match.
-    let full = query_built(&c.out(), "cook search", 10, NOW).unwrap();
-    let pre = query_built(&c.out(), "cook sea", 10, NOW).unwrap();
+    let full = query_built(&c.out(), "cook search", 1, NOW).unwrap();
+    let pre = query_built(&c.out(), "cook sea", 1, NOW).unwrap();
     let score =
         |r: &BuiltResults, link: &str| r.hits.iter().find(|h| h.doc.link == link).unwrap().score;
     let (f, p) = (
@@ -654,7 +654,7 @@ fn prefix_shards_and_prefix_queries() {
 
     // A missing prefix shard marks the result stale; the typed terms still match.
     std::fs::remove_file(c.out().join("p/0")).unwrap();
-    let r = query_built(&c.out(), "freenet", 10, NOW).unwrap();
+    let r = query_built(&c.out(), "freenet", 1, NOW).unwrap();
     assert!(r.stale);
     assert_eq!(r.hits.len(), 2);
 }
@@ -759,7 +759,7 @@ fn types_app_table_and_type_queries() {
     );
 
     let links = |q: &str| -> Vec<String> {
-        let r = query_built(&c.out(), q, 10, NOW).unwrap();
+        let r = query_built(&c.out(), q, 1, NOW).unwrap();
         assert!(r.unknown_types.is_empty(), "{q}: {:?}", r.unknown_types);
         r.hits.into_iter().map(|h| h.doc.link).collect()
     };
@@ -781,9 +781,83 @@ fn types_app_table_and_type_queries() {
     assert_eq!(links("type:peep type:bob-search freenet").len(), 2);
     assert!(links("type:river").is_empty(), "known, but no docs");
 
-    let r = query_built(&c.out(), "type:nope freenet", 10, NOW).unwrap();
+    let r = query_built(&c.out(), "type:nope freenet", 1, NOW).unwrap();
     assert!(r.hits.is_empty());
     assert_eq!(r.unknown_types, ["nope"]);
     assert!(r.known_types.contains(&"peep".to_string()));
     assert!(r.known_types.contains(&"bob-search".to_string()));
+}
+
+/// Nothing is cut: a word and a type with more docs than one chunk (and far more than
+/// the old cut of 1000) list every doc across the pages of `query --built`, the chunk
+/// shards are written, published and kept when unchanged.
+#[test]
+fn large_terms_are_chunked_and_fully_paged() {
+    let c = crawl();
+    let n = clover_index::CHUNK_POSTINGS + 50;
+    let docs: Vec<Doc> = (0..n)
+        .map(|i| doc(&format!("H/{i}"), "", &format!("bulk word{i}"), None))
+        .collect();
+    add_contract(&c, "H", "website", &docs);
+    let state = BuildState::open_in_memory().unwrap();
+    let report = run_build(&c, &state, NOW).unwrap();
+    // "bulk", type:page and type:website.
+    assert_eq!(report.n_chunked_terms, 3);
+    assert_eq!(report.chunk_shards.count, 3);
+    let chunks: Vec<String> = report
+        .shards
+        .keys()
+        .filter(|s| s.starts_with("tc/"))
+        .cloned()
+        .collect();
+    assert_eq!(chunks.len(), 3);
+    let bulk = clover_index::chunk_shard_name("bulk", 1);
+    let shard: ChunkShard =
+        clover_index::decode(&std::fs::read(c.out().join(&bulk)).unwrap()).unwrap();
+    assert_eq!(
+        (shard.term.as_str(), shard.k, shard.postings.len()),
+        ("bulk", 1, 50)
+    );
+
+    // Every "bulk" doc scores the same (tf 1, same length, same PageRank), so the exact
+    // order is by doc id, i.e. H/0, H/1, …: page p must hold exactly docs
+    // 20(p−1)..20p. (Reading every page takes minutes in a debug build; the index
+    // crate's tests page through all of a large term.)
+    let page = |q: &str, p: usize| query_built(&c.out(), q, p, NOW).unwrap();
+    let pages = clover_index::page_count(n);
+    for p in [1, 2, pages / 2, pages - 1, pages] {
+        let r = page("bulk", p);
+        assert!(!r.stale);
+        assert_eq!((r.total, r.page, r.pages), (n, p, pages));
+        let links: Vec<String> = r.hits.into_iter().map(|h| h.doc.link).collect();
+        let first = (p - 1) * clover_index::PAGE_SIZE;
+        let want: Vec<String> = (first..n.min(first + clover_index::PAGE_SIZE))
+            .map(|i| format!("freenet:H/{i}"))
+            .collect();
+        assert_eq!(links, want, "page {p}");
+    }
+    // Past the last page: the last page.
+    assert_eq!(page("bulk", 10_000).page, pages);
+    // A type lists every doc of it.
+    let r = page("type:website", 1);
+    assert_eq!(r.total, n + 3, "H's docs and A/search, A/cook, B/blog");
+    let last = page("type:website", r.pages);
+    assert_eq!(
+        last.hits.len(),
+        (n + 3) - (r.pages - 1) * clover_index::PAGE_SIZE
+    );
+
+    // The publisher plans the chunk shards, before the term shards.
+    let key = ed25519_dalek::SigningKey::from_bytes(&[1; 32]);
+    let plan = crate::publish::plan(&state, &c.out(), &key.verifying_key(), None, NOW).unwrap();
+    let names: Vec<&str> = plan.shards.iter().map(|s| s.name.as_str()).collect();
+    let at = |n: &str| names.iter().position(|x| *x == n).unwrap();
+    assert!(at(&bulk) < at("t/0"));
+    assert_eq!(names.len(), report.shards.len());
+
+    // A rebuild with nothing changed keeps every chunk's generation.
+    let again = run_build(&c, &state, NOW + 1).unwrap();
+    for name in &chunks {
+        assert_eq!(again.shards[name].generation, 1, "{name}");
+    }
 }

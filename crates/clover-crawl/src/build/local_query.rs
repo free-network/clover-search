@@ -1,19 +1,21 @@
-//! `clover-search query --built <dir>`: the UI's two-stage query (DESIGN §6) over the shard
-//! files of a build output, reading only the shards each step asks for. Like the UI, an
-//! unfinished last word (no trailing space) is also matched as a prefix, and `type:` /
+//! `clover-search query --built <dir>`: the UI's query (DESIGN §6) over the shard files of
+//! a build output, reading only the shards each step asks for. Like the UI, an
+//! unfinished last word (no trailing space) is also matched as a prefix, `type:` /
 //! `-type:` filter by doc kind or source app (a query of only `type:` filters lists
-//! that type's best docs).
+//! every doc of those types), every matching doc is ranked, and the results come a
+//! page of `clover_index::PAGE_SIZE` at a time.
 
 use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 use clover_index::{
-    DocMeta, DocShard, FactorShard, MANIFEST_SHARD, Manifest, N_CANDIDATES, PrefixShard,
-    TOKENIZER_VERSION, TermShard, candidates_weighted, decode, decode_manifest, doc_shard_name,
-    doc_shard_of, doc_shards, expand, factor_shard_name, factor_shards, known_types, parse_query,
-    prefix_shard, prefix_shard_name, query_prefix, rerank_filtered, term_shard_name, term_shards,
-    tokenize_query, type_candidates, type_shards,
+    ChunkShard, DocMeta, DocShard, FactorShard, MANIFEST_SHARD, Manifest, PrefixShard,
+    TOKENIZER_VERSION, TermShard, candidates_weighted, chunk_shards, decode, decode_manifest,
+    doc_shard_name, doc_shard_of, doc_shards, expand, factor_shard_name, factor_shards,
+    known_types, page_count, page_range, parse_query, prefix_shard, prefix_shard_name,
+    query_prefix, rerank_filtered, term_shard_name, term_shards, tokenize_query, type_candidates,
+    type_shards,
 };
 use serde::de::DeserializeOwned;
 
@@ -26,9 +28,16 @@ pub struct BuiltHit {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct BuiltResults {
+    /// The requested page's hits.
     pub hits: Vec<BuiltHit>,
+    /// Every matching doc (all pages).
+    pub total: usize,
+    /// The page shown (the requested one, clamped to the last), 1-based.
+    pub page: usize,
+    /// Number of pages (at least 1).
+    pub pages: usize,
     /// A shard carries another generation than the manifest lists for it, or a prefix,
-    /// term or factor shard file is missing ("index updating").
+    /// term, chunk or factor shard file is missing ("index updating").
     pub stale: bool,
     /// Shard files read, in order (manifest first).
     pub shards_read: Vec<String>,
@@ -38,13 +47,14 @@ pub struct BuiltResults {
     pub known_types: Vec<String>,
 }
 
-/// Search the build in `dir` for `query`, returning the top `k` at time `now_ms`.
+/// Search the build in `dir` for `query` at time `now_ms`, returning page `page`
+/// (1-based, clamped to the last).
 ///
-/// A missing prefix, term or factor shard file is left out and marks the result stale, as
-/// `clover_index::candidates` / `rerank` do for shards absent from their maps (a
-/// partially copied directory). The manifest and doc shards are required: any other
+/// A missing prefix, term, chunk or factor shard file is left out and marks the result
+/// stale, as `clover_index::candidates` / `rerank` do for shards absent from their maps
+/// (a partially copied directory). The manifest and doc shards are required: any other
 /// read or decode failure is an error.
-pub fn query_built(dir: &Path, query: &str, k: usize, now_ms: u64) -> Result<BuiltResults> {
+pub fn query_built(dir: &Path, query: &str, page: usize, now_ms: u64) -> Result<BuiltResults> {
     let mut read = Vec::new();
     let mut load_opt = |name: String| -> Result<Option<Vec<u8>>> {
         let path = dir.join(&name);
@@ -94,10 +104,15 @@ pub fn query_built(dir: &Path, query: &str, k: usize, now_ms: u64) -> Result<Bui
 
     // Without words, the included types' type terms give the candidates.
     let type_only = expanded.terms.is_empty();
+    let names = if type_only {
+        filter.type_terms()
+    } else {
+        expanded.names()
+    };
     let wanted = if type_only {
         type_shards(&manifest, &filter)
     } else {
-        term_shards(&manifest, &expanded.names())
+        term_shards(&manifest, &names)
     };
     let mut ts: HashMap<u32, TermShard> = HashMap::new();
     for i in wanted {
@@ -106,10 +121,16 @@ pub fn query_built(dir: &Path, query: &str, k: usize, now_ms: u64) -> Result<Bui
             ts.insert(i, parse(&name, &bytes)?);
         }
     }
+    let mut cs: HashMap<String, ChunkShard> = HashMap::new();
+    for name in chunk_shards(&manifest, &names, &ts) {
+        if let Some(bytes) = load_opt(name.clone())? {
+            cs.insert(name.clone(), parse(&name, &bytes)?);
+        }
+    }
     let mut c = if type_only {
-        type_candidates(&manifest, &filter, &ts, N_CANDIDATES)
+        type_candidates(&manifest, &filter, &ts, &cs)
     } else {
-        candidates_weighted(&manifest, &expanded.terms, &ts, N_CANDIDATES)
+        candidates_weighted(&manifest, &expanded.terms, &ts, &cs)
     };
     c.stale |= expanded.stale;
 
@@ -120,17 +141,20 @@ pub fn query_built(dir: &Path, query: &str, k: usize, now_ms: u64) -> Result<Bui
             fs.insert(i, parse(&name, &bytes)?);
         }
     }
-    let ranked = rerank_filtered(&manifest, c, &fs, now_ms, k, &filter);
+    let ranked = rerank_filtered(&manifest, c, &fs, now_ms, &filter);
+    let total = ranked.hits.len();
+    let (range, page) = page_range(total, page);
+    let shown = &ranked.hits[range];
 
     let mut ds: HashMap<u32, DocShard> = HashMap::new();
-    for j in doc_shards(&manifest, &ranked) {
+    for j in doc_shards(&manifest, shown) {
         let name = doc_shard_name(j);
         let bytes = required(dir, &name, load_opt(name.clone())?)?;
         ds.insert(j, parse(&name, &bytes)?);
     }
     let mut stale = ranked.stale;
-    let mut hits = Vec::with_capacity(ranked.hits.len());
-    for (doc_id, score) in ranked.hits {
+    let mut hits = Vec::with_capacity(shown.len());
+    for &(doc_id, score) in shown {
         let j = doc_shard_of(doc_id, manifest.n_doc_shards);
         let shard = &ds[&j];
         stale |= !manifest.doc_current(j, shard.generation);
@@ -143,6 +167,9 @@ pub fn query_built(dir: &Path, query: &str, k: usize, now_ms: u64) -> Result<Bui
     }
     Ok(BuiltResults {
         hits,
+        total,
+        page,
+        pages: page_count(total),
         stale,
         shards_read: read,
         unknown_types: parsed.unknown_types(&manifest),

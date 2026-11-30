@@ -13,7 +13,8 @@
 //! the root or by descending into the child holding most of the data, is split into
 //! one doc per record (`<contract_id>#<index or key>`); everything else in the state
 //! forms one doc keyed by the contract id. All docs link to the app's site and are
-//! [`DocKind::App`]. A doc with no text is dropped.
+//! [`DocKind::App`]. A doc with no text is dropped. Every record becomes a doc, with all
+//! its text (no cap on either).
 
 use std::collections::HashSet;
 
@@ -30,10 +31,6 @@ const TITLE_KEYS: &[&str] = &["title", "subject", "name", "displayname", "slug"]
 const MAX_TITLE: usize = 80;
 /// Tokens longer than this are ids, hashes or blobs, not words.
 const MAX_WORD: usize = 30;
-/// ponytail: at most 5000 docs per contract; further records are dropped (logged).
-const MAX_DOCS: usize = 5000;
-/// Doc text is cut to this many bytes, at a word boundary.
-const MAX_TEXT: usize = 20_000;
 /// An embedded JSON value must start within this many bytes of the string start.
 const MAX_PREFIX: usize = 64;
 /// How many levels to descend through dominant children looking for a record collection.
@@ -64,14 +61,6 @@ pub fn extract(contract_id: &str, app_site_id: &str, app_label: &str, state: &[u
             {
                 if !matches!(rec, Node::Map(_)) {
                     continue; // indexed with the base doc
-                }
-                if docs.len() >= MAX_DOCS {
-                    tracing::warn!(
-                        contract_id,
-                        max = MAX_DOCS,
-                        "app state has more records than the doc cap; rest dropped"
-                    );
-                    break;
                 }
                 let item_key = format!(
                     "{contract_id}#{}",
@@ -327,14 +316,13 @@ impl Collector {
             None => (head.clone(), true),
         };
         // A title that fits is not repeated in the text; a cut one keeps its full string there.
-        let mut text = self
+        let text = self
             .strings
             .iter()
             .filter(|s| !(fits && **s == head))
             .cloned()
             .collect::<Vec<_>>()
             .join(" ");
-        truncate(&mut text, MAX_TEXT);
         Some(Doc {
             item_key,
             kind: DocKind::App,
@@ -377,19 +365,6 @@ fn cut(s: &str, max: usize) -> Option<String> {
     let head = &s[..end];
     let head = head.rfind(' ').map_or(head, |i| &head[..i]);
     Some(format!("{head}…"))
-}
-
-/// Shorten `s` to at most `max` bytes, at the last space if there is one.
-fn truncate(s: &mut String, max: usize) {
-    if s.len() <= max {
-        return;
-    }
-    let mut end = max;
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    let end = s[..end].rfind(' ').unwrap_or(end);
-    s.truncate(end);
 }
 
 #[cfg(test)]
@@ -571,27 +546,26 @@ mod tests {
         );
     }
 
+    /// Every record is a doc and every doc keeps all its text (the old caps were 5000
+    /// docs per contract and 20 KB of text per doc).
     #[test]
-    fn generic_caps() {
-        let recs: Vec<Json> = (0..MAX_DOCS + 10)
+    fn generic_no_caps() {
+        let n = 6000;
+        let recs: Vec<Json> = (0..n)
             .map(|i| json!({ "title": format!("Record {i}") }))
             .collect();
         let out = run_json(&Json::Array(recs));
-        assert_eq!(out.docs.len(), MAX_DOCS);
+        assert_eq!(out.docs.len(), n);
         assert_eq!(
             out.docs.last().unwrap().title,
-            format!("Freefold: Record {}", MAX_DOCS - 1)
+            format!("Freefold: Record {}", n - 1)
         );
 
-        let long = "lorem ipsum ".repeat(5000);
+        let long = format!("{}the very end", "lorem ipsum ".repeat(5000));
         let out = run_json(&json!({ "title": "Long", "body": long }));
         let [d] = &out.docs[..] else { panic!() };
-        assert!(
-            d.text.len() <= MAX_TEXT && d.text.len() > MAX_TEXT - 12,
-            "{}",
-            d.text.len()
-        );
-        assert!(!d.text.ends_with(' '));
+        assert_eq!(d.text, long.trim_end());
+        assert!(d.text.len() > 60_000);
     }
 
     #[test]

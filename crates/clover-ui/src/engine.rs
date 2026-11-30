@@ -1,12 +1,16 @@
 //! The query path of DESIGN §6, over any shard transport.
 //!
-//! manifest → prefix shard (completions of an unfinished last word, OR-ed in at
-//! a lower weight) → term shards → top [`N_CANDIDATES`] by the postings' proxy →
-//! factor shards (doc lengths, PageRank, freshness) → exact BM25 and rerank →
-//! doc shards for the top [`RESULTS`]. `type:` / `-type:` filters are applied
-//! at the rerank; a query of only `type:` filters takes its candidates from the
-//! types' synthetic terms instead of words. Every shard is verified
-//! against the publisher key before it is decoded, and kept for the session.
+//! manifest → prefix shard (every completion of an unfinished last word, OR-ed
+//! in at a lower weight) → term shards → chunk shards (the rest of the
+//! postings of terms in more than [`clover_index::CHUNK_POSTINGS`] docs) →
+//! every matching doc is a candidate → factor shards (doc lengths, PageRank,
+//! freshness) → exact BM25 and rerank of all candidates ([`Engine::rank`]) →
+//! doc shards for the hits of one page ([`Engine::docs`]). `type:` /
+//! `-type:` filters are applied at the rerank; a query of only `type:`
+//! filters takes its candidates from the types' synthetic terms instead of
+//! words. Every shard is verified against the publisher key before it is
+//! decoded, and kept for the session, so turning a page fetches only the doc
+//! shards the new page needs.
 //!
 //! Two kinds of trouble, handled differently:
 //! * A shard that can't be fetched or verified fails the whole search
@@ -22,14 +26,15 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::future::Future;
+use std::hash::Hash;
 
 use clover_index::{
-    DocMeta, DocShard, Expanded, FORMAT_VERSION, FactorShard, MANIFEST_SHARD, Manifest,
-    ManifestError, N_CANDIDATES, PrefixShard, TOKENIZER_VERSION, TermShard, candidates_weighted,
-    completions, decode, decode_manifest, doc_shard_name, doc_shard_of, doc_shards, expand,
-    factor_shard_name, factor_shards, known_types, parse_query, prefix_shard, prefix_shard_name,
-    query_prefix, rerank_filtered, term_shard_name, term_shards, tokenize_query, type_candidates,
-    type_shards,
+    ChunkShard, DocMeta, DocShard, Expanded, FORMAT_VERSION, FactorShard, MANIFEST_SHARD,
+    MAX_COMPLETIONS, Manifest, ManifestError, PAGE_SIZE, PrefixShard, TOKENIZER_VERSION, TermShard,
+    candidates_weighted, chunk_shards, completions, decode, decode_manifest, doc_shard_name,
+    doc_shard_of, doc_shards, expand, factor_shard_name, factor_shards, known_types, parse_query,
+    prefix_shard, prefix_shard_name, query_prefix, rerank_filtered, term_shard_name, term_shards,
+    tokenize_query, type_candidates, type_shards,
 };
 use ed25519_dalek::VerifyingKey;
 use freenet_stdlib::prelude::ContractInstanceId;
@@ -38,8 +43,8 @@ use serde::de::DeserializeOwned;
 
 use crate::shard;
 
-/// Results shown per query.
-pub const RESULTS: usize = 20;
+/// Results shown per page.
+pub const RESULTS: usize = PAGE_SIZE;
 
 /// Fetches a contract's current state.
 pub trait Fetch {
@@ -59,6 +64,8 @@ pub enum Stage {
     /// The completions of the unfinished last word.
     Prefix,
     Terms(usize),
+    /// The rest of the postings of terms in many docs.
+    Chunks(usize),
     Factors(usize),
     Docs(usize),
 }
@@ -99,9 +106,26 @@ pub struct Hit {
     pub meta: DocMeta,
 }
 
+/// Every doc matching a query, ranked, before any doc shard is fetched.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ranked {
+    /// `(doc_id, score)`, best first: all of them.
+    pub hits: Vec<(u32, f32)>,
+    /// Some shard carries another generation than expected, or a candidate's
+    /// ranking factors were missing.
+    pub stale: bool,
+    pub manifest: Manifest,
+    /// The query's `type:` values this index doesn't know.
+    pub unknown_types: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Outcome {
+    /// The hits whose docs were fetched: one page, or with several indexes
+    /// (which merge by link) all of them.
     pub hits: Vec<Hit>,
+    /// Every doc matching the query (all pages).
+    pub total: usize,
     /// Some shard carries another generation than the manifest lists for it,
     /// or a hit's ranking factors or metadata were missing: show "index
     /// updating".
@@ -115,6 +139,7 @@ pub struct Outcome {
 struct Cache {
     manifest: Option<Manifest>,
     terms: HashMap<u32, TermShard>,
+    chunks: HashMap<String, ChunkShard>,
     factors: HashMap<u32, FactorShard>,
     docs: HashMap<u32, DocShard>,
     prefixes: HashMap<u32, PrefixShard>,
@@ -142,14 +167,40 @@ impl<F: Fetch> Engine<F> {
         self.cache.borrow().manifest.clone()
     }
 
-    /// Run `query`. `progress` is told about each round trip before it starts;
-    /// one answered from the session cache is not reported.
+    /// Run `query` and fetch the docs of page `page` (1-based, clamped to the
+    /// last). `progress` is told about each round trip before it starts; one
+    /// answered from the session cache is not reported. (The app goes through
+    /// [`crate::multi::search_all`], which runs [`Self::rank`] and
+    /// [`Self::docs`] itself.)
+    #[cfg(test)]
     pub async fn search(
         &self,
         query: &str,
         now_ms: u64,
+        page: usize,
         mut progress: impl FnMut(Stage),
     ) -> Result<Outcome, SearchError> {
+        let r = self.rank(query, now_ms, &mut progress).await?;
+        let (range, _) = clover_index::page_range(r.hits.len(), page);
+        let (hits, stale) = self
+            .docs(&r.manifest, &r.hits[range], &mut progress)
+            .await?;
+        Ok(Outcome {
+            hits,
+            total: r.hits.len(),
+            stale: r.stale || stale,
+            manifest: r.manifest,
+            unknown_types: r.unknown_types,
+        })
+    }
+
+    /// Rank every doc matching `query` (no doc shards yet).
+    pub async fn rank(
+        &self,
+        query: &str,
+        now_ms: u64,
+        mut progress: impl FnMut(Stage),
+    ) -> Result<Ranked, SearchError> {
         let manifest = match self.manifest() {
             Some(m) => m,
             None => {
@@ -168,35 +219,44 @@ impl<F: Fetch> Engine<F> {
             .await?;
         // Without words, the included types' type terms give the candidates.
         let type_only = expanded.terms.is_empty();
-        let ids = if type_only {
-            type_shards(&manifest, &filter)
+        let (names, ids) = if type_only {
+            (filter.type_terms(), type_shards(&manifest, &filter))
         } else {
-            term_shards(&manifest, &expanded.names())
+            let names = expanded.names();
+            let ids = term_shards(&manifest, &names);
+            (names, ids)
         };
         self.load_all(
             ids,
-            term_shard_name,
+            |&i| term_shard_name(i),
             |c| &mut c.terms,
             Stage::Terms,
             &mut progress,
         )
         .await?;
-        let mut cands = if type_only {
-            type_candidates(&manifest, &filter, &self.cache.borrow().terms, N_CANDIDATES)
-        } else {
-            candidates_weighted(
-                &manifest,
-                &expanded.terms,
-                &self.cache.borrow().terms,
-                N_CANDIDATES,
-            )
+        let chunks = chunk_shards(&manifest, &names, &self.cache.borrow().terms);
+        self.load_all(
+            chunks,
+            String::clone,
+            |c| &mut c.chunks,
+            Stage::Chunks,
+            &mut progress,
+        )
+        .await?;
+        let mut cands = {
+            let cache = self.cache.borrow();
+            if type_only {
+                type_candidates(&manifest, &filter, &cache.terms, &cache.chunks)
+            } else {
+                candidates_weighted(&manifest, &expanded.terms, &cache.terms, &cache.chunks)
+            }
         };
         cands.stale |= expanded.stale;
 
         let ids = factor_shards(&manifest, &cands);
         self.load_all(
             ids,
-            factor_shard_name,
+            |&i| factor_shard_name(i),
             |c| &mut c.factors,
             Stage::Factors,
             &mut progress,
@@ -207,14 +267,30 @@ impl<F: Fetch> Engine<F> {
             cands,
             &self.cache.borrow().factors,
             now_ms,
-            RESULTS,
             &filter,
         );
+        Ok(Ranked {
+            hits: ranked.hits,
+            stale: ranked.stale,
+            manifest,
+            unknown_types,
+        })
+    }
 
-        let ids = doc_shards(&manifest, &ranked);
+    /// The docs of `hits` (from [`Self::rank`] of the index with `manifest`),
+    /// in order, fetching the doc shards they need. A hit missing from its
+    /// doc shard (from another build than its postings) is left out, and the
+    /// result (`.1`) marked stale, as is a doc shard of another generation.
+    pub async fn docs(
+        &self,
+        manifest: &Manifest,
+        hits: &[(u32, f32)],
+        mut progress: impl FnMut(Stage),
+    ) -> Result<(Vec<Hit>, bool), SearchError> {
+        let ids = doc_shards(manifest, hits);
         self.load_all(
             ids,
-            doc_shard_name,
+            |&j| doc_shard_name(j),
             |c| &mut c.docs,
             Stage::Docs,
             &mut progress,
@@ -222,14 +298,14 @@ impl<F: Fetch> Engine<F> {
         .await?;
 
         let cache = self.cache.borrow();
-        let mut stale = ranked.stale;
-        let mut hits = Vec::with_capacity(ranked.hits.len());
-        for (doc_id, score) in ranked.hits {
+        let mut stale = false;
+        let mut out = Vec::with_capacity(hits.len());
+        for &(doc_id, score) in hits {
             let j = doc_shard_of(doc_id, manifest.n_doc_shards);
             let shard = &cache.docs[&j];
             stale |= !manifest.doc_current(j, shard.generation);
             match shard.docs.get(&doc_id) {
-                Some(meta) => hits.push(Hit {
+                Some(meta) => out.push(Hit {
                     doc_id,
                     score,
                     meta: meta.clone(),
@@ -238,12 +314,7 @@ impl<F: Fetch> Engine<F> {
                 None => stale = true,
             }
         }
-        Ok(Outcome {
-            hits,
-            stale,
-            manifest,
-            unknown_types,
-        })
+        Ok((out, stale))
     }
 
     /// The manifest, fetched unless cached.
@@ -262,20 +333,22 @@ impl<F: Fetch> Engine<F> {
         Ok(known_types(&self.manifest_or_load().await?))
     }
 
-    /// Completions of `query`'s unfinished last word (none after a trailing
-    /// space), most frequent first, for the autocomplete list. Fetches the
-    /// manifest and one prefix shard unless cached. `type:` filters are not
-    /// words: they are left out first.
+    /// The [`MAX_COMPLETIONS`] most frequent completions of `query`'s
+    /// unfinished last word (none after a trailing space), for the
+    /// autocomplete list. Fetches the manifest and one prefix shard unless
+    /// cached. `type:` filters are not words: they are left out first.
     pub async fn complete(&self, query: &str) -> Result<Vec<String>, SearchError> {
         let Some(prefix) = query_prefix(&parse_query(query).text) else {
             return Ok(vec![]);
         };
         let manifest = self.manifest_or_load().await?;
         self.load_prefix(&manifest, &prefix, &mut |_| {}).await?;
-        Ok(completions(&manifest, &prefix, &self.cache.borrow().prefixes).terms)
+        let mut terms = completions(&manifest, &prefix, &self.cache.borrow().prefixes).terms;
+        terms.truncate(MAX_COMPLETIONS);
+        Ok(terms)
     }
 
-    /// `query`'s terms, plus the completions of its unfinished last word.
+    /// `query`'s terms, plus every completion of its unfinished last word.
     async fn expand_query(
         &self,
         manifest: &Manifest,
@@ -305,7 +378,7 @@ impl<F: Fetch> Engine<F> {
         let ids = prefix_shard(manifest, prefix).into_iter().collect();
         self.load_all(
             ids,
-            prefix_shard_name,
+            |&i| prefix_shard_name(i),
             |c| &mut c.prefixes,
             |_| Stage::Prefix,
             progress,
@@ -314,15 +387,15 @@ impl<F: Fetch> Engine<F> {
     }
 
     /// Fetch, in parallel, the shards among `ids` not cached yet.
-    async fn load_all<T: DeserializeOwned>(
+    async fn load_all<K: Eq + Hash + Clone, T: DeserializeOwned>(
         &self,
-        ids: Vec<u32>,
-        name: fn(u32) -> String,
-        slot: fn(&mut Cache) -> &mut HashMap<u32, T>,
+        ids: Vec<K>,
+        name: impl Fn(&K) -> String,
+        slot: fn(&mut Cache) -> &mut HashMap<K, T>,
         stage: fn(usize) -> Stage,
         progress: &mut impl FnMut(Stage),
     ) -> Result<(), SearchError> {
-        let missing: Vec<u32> = {
+        let missing: Vec<K> = {
             let mut cache = self.cache.borrow_mut();
             let have = slot(&mut cache);
             ids.into_iter().filter(|i| !have.contains_key(i)).collect()
@@ -331,7 +404,7 @@ impl<F: Fetch> Engine<F> {
             return Ok(());
         }
         progress(stage(missing.len()));
-        let loaded = try_join_all(missing.iter().map(|&i| self.load::<T>(name(i)))).await?;
+        let loaded = try_join_all(missing.iter().map(|i| self.load::<T>(name(i)))).await?;
         slot(&mut self.cache.borrow_mut()).extend(missing.into_iter().zip(loaded));
         Ok(())
     }
@@ -398,9 +471,9 @@ pub(crate) mod tests {
     use std::collections::BTreeMap;
 
     use clover_index::{
-        DocKind, Factors, Posting, Postings, ShardGenerations, TermEntry, Weights,
-        completion_table, encode, factor_shard_of, prefix_shard_of, proxy, quantize_pagerank,
-        quantize_proxy, term_shard_of, tokenize,
+        CHUNK_POSTINGS, DocKind, Factors, Posting, Postings, ShardGenerations, Weights,
+        chunk_shard_name, completion_table, encode, factor_shard_of, prefix_shard_of, proxy,
+        quantize_pagerank, quantize_proxy, split_term, term_shard_of, tokenize,
     };
     use ed25519_dalek::SigningKey;
     use futures::executor::block_on;
@@ -560,10 +633,10 @@ pub(crate) mod tests {
             mem.put(&prefix_shard_name(i), &s);
         }
         for (t, p) in terms {
-            let entry = TermEntry {
-                df: p.len() as u32,
-                postings: Postings::new(p),
-            };
+            let (entry, chunks) = split_term(&t, Postings::new(p), generation);
+            for c in chunks {
+                mem.put(&chunk_shard_name(&t, c.k), &c);
+            }
             shards
                 .get_mut(&term_shard_of(&t, 4))
                 .unwrap()
@@ -600,7 +673,7 @@ pub(crate) mod tests {
         );
         let engine = Engine::new(&mem, sk().verifying_key(), CODE);
         let mut stages = vec![];
-        let o = block_on(engine.search("Freenet ", NOW, |s| stages.push(s))).unwrap();
+        let o = block_on(engine.search("Freenet ", NOW, 1, |s| stages.push(s))).unwrap();
         // BM25 (avgdl 2.25): tf 1 in 2 tokens doubled by pagerank 1 beats tf 2 in 3,
         // which beats tf 1 in 2.
         assert_eq!(
@@ -616,14 +689,14 @@ pub(crate) mod tests {
         // Same query again: everything from the session cache.
         let before = mem.gets.borrow().len();
         let mut stages = vec![];
-        let again = block_on(engine.search("freenet ", NOW, |s| stages.push(s))).unwrap();
+        let again = block_on(engine.search("freenet ", NOW, 1, |s| stages.push(s))).unwrap();
         assert_eq!(again, o);
         assert!(stages.is_empty());
         assert_eq!(mem.gets.borrow().len(), before);
 
-        let none = block_on(engine.search("absent", NOW, |_| {})).unwrap();
+        let none = block_on(engine.search("absent", NOW, 1, |_| {})).unwrap();
         assert!(none.hits.is_empty());
-        let none = block_on(engine.search("!!!", NOW, |_| {})).unwrap();
+        let none = block_on(engine.search("!!!", NOW, 1, |_| {})).unwrap();
         assert!(none.hits.is_empty());
     }
 
@@ -636,7 +709,7 @@ pub(crate) mod tests {
     #[test]
     fn stale_generation_is_flagged() {
         let search = |mem: &Mem| {
-            block_on(Engine::new(mem, sk().verifying_key(), CODE).search("freenet", NOW, |_| {}))
+            block_on(Engine::new(mem, sk().verifying_key(), CODE).search("freenet", NOW, 1, |_| {}))
         };
         let mut mem = publish(&[("freenet", 0.0)], 1);
 
@@ -675,7 +748,7 @@ pub(crate) mod tests {
     #[test]
     fn other_format_versions_are_rejected() {
         let search = |mem: &Mem| {
-            block_on(Engine::new(mem, sk().verifying_key(), CODE).search("freenet", NOW, |_| {}))
+            block_on(Engine::new(mem, sk().verifying_key(), CODE).search("freenet", NOW, 1, |_| {}))
         };
         let mut mem = publish(&[("freenet", 0.0)], 1);
         let mut m = manifest_of(&mem);
@@ -724,7 +797,7 @@ pub(crate) mod tests {
         mem.states
             .remove(&shard::instance_id(&CODE, &sk().verifying_key(), &t));
         let engine = Engine::new(&mem, sk().verifying_key(), CODE);
-        let err = block_on(engine.search("freenet", NOW, |_| {})).unwrap_err();
+        let err = block_on(engine.search("freenet", NOW, 1, |_| {})).unwrap_err();
         assert_eq!(
             err,
             SearchError::Fetch {
@@ -743,7 +816,7 @@ pub(crate) mod tests {
         let engine = Engine::new(&mem, other, CODE);
         // Different key, different addresses: nothing is found under it.
         assert!(matches!(
-            block_on(engine.search("x", NOW, |_| {})),
+            block_on(engine.search("x", NOW, 1, |_| {})),
             Err(SearchError::Fetch { .. })
         ));
 
@@ -753,7 +826,7 @@ pub(crate) mod tests {
         let forged = shard::sign(&SigningKey::from_bytes(&[4; 32]), MANIFEST_SHARD, NOW, b"x");
         mem.states.insert(id, forged);
         let engine = Engine::new(&mem, sk().verifying_key(), CODE);
-        let err = block_on(engine.search("x", NOW, |_| {})).unwrap_err();
+        let err = block_on(engine.search("x", NOW, 1, |_| {})).unwrap_err();
         assert!(matches!(err, SearchError::Invalid { .. }), "{err}");
     }
 
@@ -793,7 +866,7 @@ pub(crate) mod tests {
 
         // The search reuses the cached prefix shard; the completions are OR-ed in.
         let mut stages = vec![];
-        let o = block_on(engine.search("fre", NOW, |s| stages.push(s))).unwrap();
+        let o = block_on(engine.search("fre", NOW, 1, |s| stages.push(s))).unwrap();
         assert!(!stages.contains(&Stage::Prefix));
         let mut found = titles(&o);
         found.sort();
@@ -804,20 +877,20 @@ pub(crate) mod tests {
 
         // With a trailing space the word is complete: no prefix matches.
         assert!(
-            block_on(engine.search("fre ", NOW, |_| {}))
+            block_on(engine.search("fre ", NOW, 1, |_| {}))
                 .unwrap()
                 .hits
                 .is_empty()
         );
 
         // A typed word outranks a completion of the same df.
-        let o = block_on(engine.search("fighters freen", NOW, |_| {})).unwrap();
+        let o = block_on(engine.search("fighters freen", NOW, 1, |_| {})).unwrap();
         assert_eq!(titles(&o)[0], "freedom fighters");
 
         // A fresh engine reports the prefix round trip.
         let engine = Engine::new(&mem, sk().verifying_key(), CODE);
         let mut stages = vec![];
-        block_on(engine.search("cook", NOW, |s| stages.push(s))).unwrap();
+        block_on(engine.search("cook", NOW, 1, |s| stages.push(s))).unwrap();
         assert_eq!(
             stages[..3],
             [Stage::Manifest, Stage::Prefix, Stage::Terms(1)]
@@ -832,7 +905,7 @@ pub(crate) mod tests {
         m.shard_generations.prefix[prefix_shard_of("fre", 2) as usize] = 0;
         mem.put(MANIFEST_SHARD, &m);
         let engine = Engine::new(&mem, sk().verifying_key(), CODE);
-        let o = block_on(engine.search("fre", NOW, |_| {})).unwrap();
+        let o = block_on(engine.search("fre", NOW, 1, |_| {})).unwrap();
         assert!(o.stale, "prefix shard of another generation");
         assert_eq!(titles(&o), ["freenet"]);
 
@@ -845,14 +918,48 @@ pub(crate) mod tests {
         };
         assert_eq!(block_on(engine.complete("fre")).unwrap_err(), fetch_err);
         assert_eq!(
-            block_on(engine.search("fre", NOW, |_| {})).unwrap_err(),
+            block_on(engine.search("fre", NOW, 1, |_| {})).unwrap_err(),
             fetch_err
         );
         // A finished word needs no prefix shard.
         assert_eq!(
-            titles(&block_on(engine.search("freenet ", NOW, |_| {})).unwrap()),
+            titles(&block_on(engine.search("freenet ", NOW, 1, |_| {})).unwrap()),
             ["freenet"]
         );
+    }
+
+    /// A term in more docs than fit its entry: its chunk shards are fetched,
+    /// every doc is ranked, and each page fetches only its doc shards.
+    #[test]
+    fn chunked_terms_and_pages() {
+        let n = CHUNK_POSTINGS + 18; // 10 on the last page
+        let texts: Vec<String> = (0..n).map(|i| format!("bulk doc{i}")).collect();
+        let docs: Vec<(&str, f32)> = texts.iter().map(|t| (t.as_str(), 0.0)).collect();
+        let mem = publish(&docs, 1);
+        let engine = Engine::new(&mem, sk().verifying_key(), CODE);
+        let mut stages = vec![];
+        let o = block_on(engine.search("bulk ", NOW, 1, |s| stages.push(s))).unwrap();
+        assert!(!o.stale);
+        assert_eq!((o.total, o.hits.len()), (n, RESULTS));
+        assert!(stages.contains(&Stage::Chunks(1)), "{stages:?}");
+        assert!(mem.gets.borrow().contains(&chunk_shard_name("bulk", 1)));
+        // Same scores: doc id order, so the last page holds the last docs.
+        let last = clover_index::page_count(n);
+        let mut stages = vec![];
+        let o = block_on(engine.search("bulk ", NOW, last, |s| stages.push(s))).unwrap();
+        assert_eq!(o.hits.len(), 10);
+        assert_eq!(o.hits[9].meta.title, format!("bulk doc{}", n - 1));
+        assert!(stages.is_empty(), "all from the session cache: {stages:?}");
+        // A missing chunk fails the search, naming it.
+        let mut mem = mem;
+        mem.states.remove(&shard::instance_id(
+            &CODE,
+            &sk().verifying_key(),
+            &chunk_shard_name("bulk", 1),
+        ));
+        let engine = Engine::new(&mem, sk().verifying_key(), CODE);
+        let err = block_on(engine.search("bulk ", NOW, 1, |_| {})).unwrap_err();
+        assert!(matches!(err, SearchError::Fetch { ref shard, .. } if shard.starts_with("tc/")));
     }
 
     #[test]
@@ -866,7 +973,7 @@ pub(crate) mod tests {
             1,
         );
         let engine = Engine::new(&mem, sk().verifying_key(), CODE);
-        let search = |q: &str| block_on(engine.search(q, NOW, |_| {})).unwrap();
+        let search = |q: &str| block_on(engine.search(q, NOW, 1, |_| {})).unwrap();
         assert_eq!(
             titles(&search("type:page freenet")),
             ["freenet node", "freenet search"]

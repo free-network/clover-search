@@ -1,6 +1,6 @@
 //! `type:` search (DESIGN §5, §6): the doc types a query can filter by, the parsing
 //! of `type:` / `-type:` tokens, the filter applied at rerank, and the synthetic
-//! type terms that list a type's best docs when a query has no words.
+//! type terms that list all of a type's docs when a query has no words.
 //!
 //! A doc has two types: its kind ([`DocKind::name`]: `page`, `peep`, `profile`,
 //! `room`, `app`) and its source app ([`crate::Manifest::apps`]: `website`,
@@ -9,8 +9,10 @@
 
 use std::collections::HashMap;
 
-use crate::format::{DocKind, Factors, Manifest, TermShard, dequantize_proxy, term_shard_of};
-use crate::query::{Candidate, Candidates};
+use crate::format::{
+    ChunkShard, DocKind, Factors, Manifest, TermShard, dequantize_proxy, term_shard_of,
+};
+use crate::query::{Candidate, Candidates, term_postings};
 
 /// Start of every synthetic type term. U+0001 is not a word character, so the
 /// tokenizer (UAX #29 words) never produces it from text, and no text term can
@@ -18,8 +20,8 @@ use crate::query::{Candidate, Candidates};
 pub const TYPE_TERM_PREFIX: &str = "\u{1}type:";
 
 /// The synthetic term listing the docs of type `ty`: `"\u{1}type:" + ty`. Its postings
-/// hold up to [`crate::MAX_POSTINGS`] docs of that type, best (PageRank and freshness
-/// at build time) first, with `tf` 0; its `df` counts every doc of the type.
+/// (with its chunks) hold every doc of that type, with `tf` 0 and their quality
+/// (PageRank and freshness at build time) as the proxy; its `df` counts them.
 pub fn type_term(ty: &str) -> String {
     format!("{TYPE_TERM_PREFIX}{ty}")
 }
@@ -164,6 +166,11 @@ impl TypeFilter {
         self.include.is_empty() && self.exclude.is_empty()
     }
 
+    /// The type terms of the included types (for a query without words).
+    pub fn type_terms(&self) -> Vec<String> {
+        self.include.iter().map(|t| type_term(t)).collect()
+    }
+
     /// Does a doc with these factors pass? Its types are its kind and its app (an app
     /// index outside the table counts as no app). A type the index doesn't know matches
     /// no doc, so `type:unknown` alone keeps nothing.
@@ -191,32 +198,25 @@ pub fn type_shards(manifest: &Manifest, filter: &TypeFilter) -> Vec<u32> {
 }
 
 /// Candidates for a query without words: the union of the included types' type-term
-/// postings, best `n` by their stored quality (a doc in several types counts once, with
-/// its best). They carry no term matches, which tells [`crate::rerank_filtered`] to
-/// score them by PageRank and freshness alone. A missing term shard marks the result
-/// stale, a shard of another generation too, as in [`crate::candidates`].
+/// postings (with their chunks, [`crate::chunk_shards`] of [`TypeFilter::type_terms`]),
+/// every doc of those types, by their stored quality (a doc in several types counts
+/// once, with its best). They carry no term matches, which tells
+/// [`crate::rerank_filtered`] to score them by PageRank and freshness alone. A missing
+/// term or chunk shard marks the result stale, a shard of another generation too, as in
+/// [`crate::candidates`].
 pub fn type_candidates(
     manifest: &Manifest,
     filter: &TypeFilter,
     shards: &HashMap<u32, TermShard>,
-    n: usize,
+    chunks: &HashMap<String, ChunkShard>,
 ) -> Candidates {
     let mut best: HashMap<u32, f32> = HashMap::new();
     let mut stale = false;
-    for t in &filter.include {
-        let term = type_term(t);
-        let i = term_shard_of(&term, manifest.n_term_shards);
-        let Some(shard) = shards.get(&i) else {
-            stale = true;
-            continue;
-        };
-        stale |= !manifest.term_current(i, shard.generation);
-        for p in shard
-            .terms
-            .get(&term)
-            .into_iter()
-            .flat_map(|e| e.postings.as_slice())
-        {
+    for term in filter.type_terms() {
+        let postings = term_postings(manifest, &term, shards, chunks, &mut stale)
+            .map(|(_, p)| p)
+            .unwrap_or_default();
+        for p in postings {
             let q = dequantize_proxy(p.proxy);
             let e = best.entry(p.doc).or_insert(q);
             *e = e.max(q);
@@ -231,7 +231,6 @@ pub fn type_candidates(
         })
         .collect();
     hits.sort_unstable_by(|a, b| b.approx.total_cmp(&a.approx).then(a.doc.cmp(&b.doc)));
-    hits.truncate(n);
     Candidates { hits, stale }
 }
 

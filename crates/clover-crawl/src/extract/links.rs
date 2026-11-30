@@ -3,7 +3,7 @@
 //! Link patterns (`freenet:<id>`, `freenet://<id>`, `/v1/contract/web/<id>`,
 //! `/v2/contract/web/<id>`, `freenet.org/open#<id>`) yield confirmed links.
 //! Bare base58 strings that decode to exactly 32 bytes, and 64-char hex strings
-//! (re-encoded as base58), yield candidates.
+//! (re-encoded as base58), yield candidates, every one of them (no cap per source).
 //! FreeNames links (`freenet:<name>[/sub]`, `freenet://<name>[/sub]`, `fn:<name>[/sub]`)
 //! are collected as found, one per `(name, sub)`, for the crawler to resolve.
 //! Code-host URLs (GitHub, GitLab, Codeberg) are collected as repo roots.
@@ -18,10 +18,6 @@ use std::sync::LazyLock;
 use regex::bytes::{Captures, Regex};
 
 use super::{Discovered, Extracted, delta, freenames};
-
-/// ponytail: at most this many candidates per source contract, so a minified
-/// bundle full of random keys can't flood the frontier.
-pub const MAX_CANDIDATES: usize = 200;
 
 static LINK: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -83,7 +79,6 @@ pub struct LinkSet {
     own_id: String,
     index: HashMap<String, usize>,
     found: Vec<Discovered>,
-    candidates: usize,
     code_links: Vec<String>,
     code_seen: HashSet<String>,
     name_links: Vec<String>,
@@ -98,7 +93,6 @@ impl LinkSet {
             own_id: own_id.to_owned(),
             index: HashMap::new(),
             found: Vec::new(),
-            candidates: 0,
             code_links: Vec::new(),
             code_seen: HashSet::new(),
             name_links: Vec::new(),
@@ -184,15 +178,8 @@ impl LinkSet {
             // A confirmed link upgrades an earlier candidate.
             if !candidate && self.found[i].candidate {
                 self.found[i].candidate = false;
-                self.candidates -= 1;
             }
             return;
-        }
-        if candidate {
-            if self.candidates >= MAX_CANDIDATES {
-                return;
-            }
-            self.candidates += 1;
         }
         self.index.insert(id.to_owned(), self.found.len());
         self.found.push(Discovered {
@@ -374,15 +361,15 @@ mod tests {
                 .is_empty()
         );
 
-        // Candidates are capped per source.
-        let many: String = (0..MAX_CANDIDATES as u32 + 10)
+        // Every candidate is kept (the old cap was 200 per source).
+        let many: String = (0..1000u32)
             .map(|i| {
                 let mut k = [9u8; 32];
                 k[..4].copy_from_slice(&i.to_be_bytes());
                 bs58::encode(k).into_string() + " "
             })
             .collect();
-        assert_eq!(scan(OWN, many.as_bytes()).discovered.len(), MAX_CANDIDATES);
+        assert_eq!(scan(OWN, many.as_bytes()).discovered.len(), 1000);
     }
 
     #[test]
@@ -410,17 +397,17 @@ mod tests {
         ] {
             assert!(scan(OWN, bad.as_bytes()).discovered.is_empty(), "{bad}");
         }
-        // Own id in hex is excluded; hex candidates share the cap with base58 ones.
+        // Own id in hex is excluded; every hex candidate is kept.
         let own = hex::encode(bs58::decode(OWN).into_vec().unwrap());
         assert!(scan(OWN, own.as_bytes()).discovered.is_empty());
-        let many: String = (0..MAX_CANDIDATES as u32 + 10)
+        let many: String = (0..1000u32)
             .map(|i| {
                 let mut k = [9u8; 32];
                 k[..4].copy_from_slice(&i.to_be_bytes());
                 hex::encode(k) + " "
             })
             .collect();
-        assert_eq!(scan(OWN, many.as_bytes()).discovered.len(), MAX_CANDIDATES);
+        assert_eq!(scan(OWN, many.as_bytes()).discovered.len(), 1000);
     }
 
     #[test]

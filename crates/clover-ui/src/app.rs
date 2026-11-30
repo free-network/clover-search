@@ -1,6 +1,6 @@
-//! The page: search box with autocomplete, results, index settings, footer
-//! (DESIGN §6 "Look", "Several indexes", "Prefix search", "Types"), and the
-//! search tips page (`#help`). Every index in the trust list is searched (each
+//! The page: search box with autocomplete, results with numbered pages, index
+//! settings, footer (DESIGN §6 "Look", "Several indexes", "Prefix search",
+//! "Types", "Paging"), and the search tips page (`#help`). Every index in the trust list is searched (each
 //! expands the last word with its own prefix shards and filters `type:` with
 //! its own app table); word suggestions come from the built-in index only.
 
@@ -23,6 +23,7 @@ use crate::engine::{Engine, SearchError, Stage};
 use crate::link::{self, Target};
 use crate::multi::{self, MergedHit, Search};
 use crate::node::Node;
+use crate::pager::page_items;
 use crate::suggest::{
     DEBOUNCE_MS, KeyOutcome, LISTBOX_ID, Nav, Suggestions, apply_choice, option_id,
     split_completion, type_suggestions,
@@ -82,6 +83,8 @@ pub fn App() -> Element {
     let initial = use_hook(|| link::hash_query(&initial_hash).unwrap_or_default());
     let mut draft = use_signal(|| initial.clone());
     let mut query = use_signal(|| initial.clone());
+    // The results page, 1-based (`&p=` in the hash).
+    let mut page = use_signal(|| link::hash_page(&initial_hash));
     let (initial_trust, initial_problems) =
         use_hook(|| TrustList::from_hash(PUBLISHER_VK, &initial_hash));
     let mut trust = use_signal(|| initial_trust);
@@ -118,6 +121,10 @@ pub fn App() -> Element {
                 return;
             }
             let q = link::hash_query(&hash).unwrap_or_default();
+            let p = link::hash_page(&hash);
+            if *page.peek() != p {
+                page.set(p);
+            }
             if *query.peek() != q {
                 draft.set(q.clone());
                 query.set(q);
@@ -132,6 +139,7 @@ pub fn App() -> Element {
     let mut results = use_resource(move || {
         let engines = engines.clone();
         let q = query();
+        let p = page();
         let publishers = trust.read().all();
         async move {
             if q.trim().is_empty() {
@@ -144,7 +152,7 @@ pub fn App() -> Element {
             progress.set(vec![None; indexes.len()]);
             let now = js_sys::Date::now() as u64;
             let refs: Vec<_> = indexes.iter().map(|(p, e)| (p.clone(), &**e)).collect();
-            let search = multi::search_all(&refs, &q, now, |i, s| {
+            let search = multi::search_all(&refs, &q, now, p, |i, s| {
                 if let Some(slot) = progress.write().get_mut(i) {
                     *slot = Some(s);
                 }
@@ -172,24 +180,46 @@ pub fn App() -> Element {
     });
 
     let change_trust = move |t: TrustList| {
-        set_hash(&link::state_hash(&query.peek(), t.hash_value().as_deref()));
+        set_hash(&link::state_hash(
+            &query.peek(),
+            *page.peek(),
+            t.hash_value().as_deref(),
+        ));
         trust_problems.set(vec![]);
         trust.set(t);
     };
 
     // A trailing space is kept: it marks the last word as finished, so it is
-    // not also matched as a prefix.
+    // not also matched as a prefix. A search starts on page 1.
     let mut run = move |q: String| {
         let q = q.trim_start().to_owned();
         typed += 1;
         suggestions.write().close();
         help.set(false);
-        set_hash(&link::state_hash(&q, trust.peek().hash_value().as_deref()));
-        if *query.peek() == q {
+        set_hash(&link::state_hash(
+            &q,
+            1,
+            trust.peek().hash_value().as_deref(),
+        ));
+        if *query.peek() == q && *page.peek() == 1 {
             // Searching the same words again retries a failed search.
             results.restart();
         } else {
+            page.set(1);
             query.set(q);
+        }
+    };
+    // Another page of the same results: its doc shards are fetched (the rest
+    // comes from the session cache).
+    let go_page = move |p: usize| {
+        set_hash(&link::state_hash(
+            &query.peek(),
+            p,
+            trust.peek().hash_value().as_deref(),
+        ));
+        page.set(p);
+        if let Some(w) = web_sys::window() {
+            w.scroll_to_with_x_and_y(0.0, 0.0);
         }
     };
     let submit = move |e: FormEvent| {
@@ -332,7 +362,7 @@ pub fn App() -> Element {
                     onclick: move |e| {
                         e.prevent_default();
                         help.set(false);
-                        set_hash(&link::state_hash("", trust.peek().hash_value().as_deref()));
+                        set_hash(&link::state_hash("", 1, trust.peek().hash_value().as_deref()));
                         typed += 1;
                         suggestions.write().close();
                         draft.set(String::new());
@@ -427,7 +457,15 @@ pub fn App() -> Element {
                                     errors.into_iter().map(|(p, e)| (p.name(), e.clone())).collect();
                                 rsx! { Failure { errors, retry: move |_| results.restart() } }
                             }
-                            None => rsx! { Results { search: s.clone(), query: q.clone(), names: names.clone() } },
+                            None => rsx! {
+                                Results {
+                                    search: s.clone(),
+                                    query: q.clone(),
+                                    names: names.clone(),
+                                    idx: trust.read().hash_value(),
+                                    on_page: go_page,
+                                }
+                            },
                         },
                     }
                 }
@@ -489,6 +527,10 @@ fn stage_text(stage: Option<Stage>) -> String {
         Some(Stage::Manifest) => "Fetching the index manifest…".to_owned(),
         Some(Stage::Prefix) => "Completing your last word…".to_owned(),
         Some(Stage::Terms(n)) => format!("Looking up your words in {n} term shard{}…", plural(n)),
+        Some(Stage::Chunks(n)) => format!(
+            "Fetching {n} more posting chunk{} of common words…",
+            plural(n)
+        ),
         Some(Stage::Factors(n)) => format!("Ranking with {n} factor shard{}…", plural(n)),
         Some(Stage::Docs(n)) => format!(
             "Fetching titles and snippets from {n} doc shard{}…",
@@ -578,14 +620,27 @@ fn Failure(errors: Vec<(String, SearchError)>, retry: EventHandler<MouseEvent>) 
     }
 }
 
-/// `names` are the indexes' names in trust-list order.
+/// `names` are the indexes' names in trust-list order; `idx` the trust list's
+/// hash value (for the page links); `on_page` shows another page.
 #[component]
-fn Results(search: Search, query: String, names: Vec<String>) -> Element {
+fn Results(
+    search: Search,
+    query: String,
+    names: Vec<String>,
+    idx: Option<String>,
+    on_page: EventHandler<usize>,
+) -> Element {
     let now = js_sys::Date::now() as u64;
     let parsed = parse_query(&query);
     let no_words = tokenize_query(&parsed.text).is_empty();
     let (unknown, valid) = search.unknown_types();
     let count = search.hits.len();
+    let total = search.total;
+    let count_text = match (total, search.pages) {
+        (1, _) => "1 result".to_owned(),
+        (t, 1) => format!("{t} results"),
+        (t, pages) => format!("{t} results · page {} of {pages}", search.page),
+    };
     let several = names.len() > 1;
     rsx! {
         for r in search.indexes.iter() {
@@ -635,8 +690,8 @@ fn Results(search: Search, query: String, names: Vec<String>) -> Element {
                 }
             }
         } else {
-            h2 { class: "visually-hidden", "{count} results" }
-            ol { class: "results",
+            h2 { class: "result-count", "{count_text}" }
+            ol { class: "results", start: "{(search.page - 1) * crate::engine::RESULTS + 1}",
                 for hit in search.hits {
                     ResultItem {
                         key: "{hit.key}",
@@ -645,6 +700,70 @@ fn Results(search: Search, query: String, names: Vec<String>) -> Element {
                         now,
                     }
                 }
+            }
+            Pager { page: search.page, pages: search.pages, query, idx, on_page }
+        }
+    }
+}
+
+/// The page links under the results: Prev, the page numbers (with ellipses
+/// for long ranges), Next. Nothing for a single page.
+#[component]
+fn Pager(
+    page: usize,
+    pages: usize,
+    query: String,
+    idx: Option<String>,
+    on_page: EventHandler<usize>,
+) -> Element {
+    let items = page_items(page, pages);
+    if items.is_empty() {
+        return rsx! {};
+    }
+    let href = |p: usize| link::state_hash(&query, p, idx.as_deref());
+    let step = |p: usize, label: &'static str, rel: &'static str, enabled: bool| {
+        if enabled {
+            rsx! {
+                a {
+                    href: href(p),
+                    rel,
+                    onclick: move |e: MouseEvent| {
+                        e.prevent_default();
+                        on_page.call(p);
+                    },
+                    "{label}"
+                }
+            }
+        } else {
+            rsx! { span { class: "disabled", aria_disabled: "true", "{label}" } }
+        }
+    };
+    rsx! {
+        nav { class: "pager", aria_label: "Pagination",
+            ul {
+                li { {step(page.saturating_sub(1), "‹ Prev", "prev", page > 1)} }
+                for (i, item) in items.into_iter().enumerate() {
+                    li { key: "{i}",
+                        match item {
+                            Some(p) if p == page => rsx! {
+                                span { class: "current", aria_current: "page", "{p}" }
+                            },
+                            Some(p) => rsx! {
+                                a {
+                                    href: href(p),
+                                    aria_label: "Page {p}",
+                                    onclick: move |e: MouseEvent| {
+                                        e.prevent_default();
+                                        on_page.call(p);
+                                    },
+                                    "{p}"
+                                }
+                            },
+                            None => rsx! { span { class: "gap", "aria-hidden": "true", "…" } },
+                        }
+                    }
+                }
+                li { {step(page + 1, "Next ›", "next", page < pages)} }
             }
         }
     }
@@ -977,7 +1096,7 @@ fn TypeChips(query: String, on_change: EventHandler<String>) -> Element {
 /// An example query on the tips page: a link that runs it.
 #[component]
 fn Example(q: &'static str, idx: Option<String>, run_query: EventHandler<String>) -> Element {
-    let href = link::state_hash(q, idx.as_deref());
+    let href = link::state_hash(q, 1, idx.as_deref());
     rsx! {
         a {
             class: "example",
@@ -1079,7 +1198,7 @@ fn Help(
                 for a in apps.iter() {
                     {
                         let q = format!("type:{a}");
-                        let href = link::state_hash(&q, idx.as_deref());
+                        let href = link::state_hash(&q, 1, idx.as_deref());
                         rsx! {
                             a {
                                 key: "{a}",

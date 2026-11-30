@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use clover_index::{
-    MANIFEST_SHARD, Manifest, decode, doc_shard_name, factor_shard_name, prefix_shard_name,
-    term_shard_name,
+    MANIFEST_SHARD, Manifest, TermShard, chunk_shard_name, decode, doc_shard_name,
+    factor_shard_name, prefix_shard_name, term_shard_name,
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use freenet_stdlib::client_api::{
@@ -104,15 +104,27 @@ pub struct Plan {
     pub unchanged: usize,
 }
 
-/// Every shard name of the build in `dir`, manifest last.
-fn shard_names(m: &Manifest) -> Vec<String> {
-    (0..m.n_term_shards)
-        .map(term_shard_name)
+/// Every shard name of the build, manifest last: the numbered shards the manifest
+/// counts, and before the term shards the chunk shards their entries list (read with
+/// `read`).
+fn shard_names(m: &Manifest, read: impl Fn(&str) -> Result<Vec<u8>>) -> Result<Vec<String>> {
+    let mut chunks = Vec::new();
+    for i in 0..m.n_term_shards {
+        let name = term_shard_name(i);
+        let shard: TermShard =
+            decode(&read(&name)?).with_context(|| format!("decoding term shard {name}"))?;
+        for (term, entry) in &shard.terms {
+            chunks.extend((1..=entry.chunks.len() as u32).map(|k| chunk_shard_name(term, k)));
+        }
+    }
+    Ok(chunks
+        .into_iter()
+        .chain((0..m.n_term_shards).map(term_shard_name))
         .chain((0..m.n_factor_shards).map(factor_shard_name))
         .chain((0..m.n_doc_shards).map(doc_shard_name))
         .chain((0..m.n_prefix_shards).map(prefix_shard_name))
         .chain([MANIFEST_SHARD.to_string()])
-        .collect()
+        .collect())
 }
 
 /// Decide what to publish from the build in `dir`: new and changed shards with
@@ -132,7 +144,7 @@ pub fn plan(
     let publisher = vk_base58(publisher);
     let mut shards = Vec::new();
     let mut unchanged = 0;
-    for name in shard_names(&manifest) {
+    for name in shard_names(&manifest, read)? {
         let payload = read(&name)?;
         let hash = payload_hash(&payload);
         let (action, version) = match state.published(&publisher, &name)? {

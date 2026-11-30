@@ -1,15 +1,17 @@
 //! `clover-search build`: turn the processed data (`processed.sqlite`, with
 //! `crawl.sqlite` attached for contracts and the blocklist, and the tantivy index) into
-//! the published shard payloads of DESIGN §5 — `manifest`, `t/<i>`, `f/<k>`, `d/<j>`,
-//! `p/<i>` — plus a JSON build report.
+//! the published shard payloads of DESIGN §5 — `manifest`, `t/<i>`, `tc/<hash>/<k>`,
+//! `f/<k>`, `d/<j>`, `p/<i>` — plus a JSON build report.
 //!
 //! * Term shards are read straight from tantivy's term dictionaries and postings. A
 //!   term's posting for a doc holds its weighted term frequency (the raw frequency in
 //!   each clover-tokenized field times the field's [`FIELD_WEIGHTS`] entry, summed) and
-//!   the doc-local `clover_index::proxy` that orders the postings. Nothing in a term
-//!   shard depends on corpus-wide statistics: BM25 is computed at query time.
-//! * Prefix shards hold, for every 2- to 4-char prefix of the terms, the most frequent
-//!   terms (by `df`) starting with it (`clover_index::completion_table`).
+//!   the doc-local `clover_index::proxy`. Nothing in a term shard depends on corpus-wide
+//!   statistics: BM25 is computed at query time. Every posting is kept: a term's entry
+//!   holds the first `clover_index::CHUNK_POSTINGS` (by doc id), and chunk shards
+//!   `tc/<hash>/<k>` the rest.
+//! * Prefix shards hold, for every 2- to 4-char prefix of the terms, every term
+//!   starting with it, most frequent (by `df`) first (`clover_index::completion_table`).
 //! * PageRank and the weighted doc length (the sum of all its weighted term
 //!   frequencies, i.e. its token counts times the field weights) go into the factor
 //!   shards; `n_docs` and `avgdl` over the indexed docs into the manifest.
@@ -20,8 +22,8 @@
 //! * Every doc gets two `type:` types: its kind and its source app (from the
 //!   `processed` kind of its contract, or for an app-owned contract its app's label as
 //!   a `clover_index::app_slug`). The manifest lists the apps, the factor shards each
-//!   doc's app, and a synthetic term per type (`clover_index::type_term`) lists the
-//!   type's best docs by PageRank and freshness at build time.
+//!   doc's app, and a synthetic term per type (`clover_index::type_term`) lists all the
+//!   type's docs, with their PageRank and freshness at build time as the proxy.
 //! * Docs are excluded when their contract or author is blocklisted, or when the store
 //!   has no doc row for them (noindex docs never get one).
 
@@ -36,12 +38,12 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use clover_index::{
-    BUILTIN_APPS, DocKind, DocMeta, DocShard, FORMAT_VERSION, FactorShard, Factors, MANIFEST_SHARD,
-    Manifest, Posting, Postings, PrefixShard, ShardGenerations, TOKENIZER_VERSION,
-    TYPE_TERM_PREFIX, TermEntry, TermShard, Weights, app_slug, completion_table,
+    BUILTIN_APPS, ChunkShard, DocKind, DocMeta, DocShard, FORMAT_VERSION, FactorShard, Factors,
+    MANIFEST_SHARD, Manifest, Posting, Postings, PrefixShard, ShardGenerations, TOKENIZER_VERSION,
+    TYPE_TERM_PREFIX, TermEntry, TermShard, Weights, app_slug, chunk_shard_name, completion_table,
     dequantize_pagerank, doc_shard_name, doc_shard_of, encode, factor_shard_name, factor_shard_of,
     freshness, prefix_shard_name, prefix_shard_of, proxy, quantize_pagerank, quantize_proxy,
-    term_shard_name, term_shard_of, type_term,
+    split_term, term_shard_name, term_shard_of, type_term,
 };
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -89,6 +91,9 @@ pub struct Report {
     pub n_terms: u64,
     /// Synthetic type terms (one per kind and app with docs).
     pub n_type_terms: u64,
+    /// Terms (text and type) with more postings than fit their entry, continued in
+    /// chunk shards.
+    pub n_chunked_terms: u64,
     /// The manifest's app table.
     pub apps: Vec<String>,
     /// Docs of app-owned contracts whose app is no longer known (no app, kind only).
@@ -98,6 +103,8 @@ pub struct Report {
     pub avgdl: f32,
     pub excluded: Excluded,
     pub term_shards: KindReport,
+    /// Continuation chunks of large terms' postings (`tc/<hash>/<k>`).
+    pub chunk_shards: KindReport,
     pub factor_shards: KindReport,
     pub doc_shards: KindReport,
     pub prefix_shards: KindReport,
@@ -623,6 +630,12 @@ impl Generational for TermShard {
     }
 }
 
+impl Generational for ChunkShard {
+    fn set_generation(&mut self, generation: u64) {
+        self.generation = generation;
+    }
+}
+
 impl Generational for FactorShard {
     fn set_generation(&mut self, generation: u64) {
         self.generation = generation;
@@ -661,16 +674,28 @@ fn encode_shards<T: Generational>(
     prev: &HashMap<String, ShardContent>,
     generation: u64,
 ) -> Result<Vec<Encoded>> {
-    shards
+    let named = shards
         .into_iter()
         .enumerate()
-        .map(|(i, mut shard)| {
+        .map(|(i, s)| (name(i as u32), s));
+    encode_named(named, prev, generation)
+}
+
+/// [`encode_shards`] for shards with their names.
+fn encode_named<T: Generational>(
+    shards: impl IntoIterator<Item = (String, T)>,
+    prev: &HashMap<String, ShardContent>,
+    generation: u64,
+) -> Result<Vec<Encoded>> {
+    shards
+        .into_iter()
+        .map(|(name, mut shard)| {
             // Hash the CBOR with the generation zeroed: the content alone.
             shard.set_generation(0);
             let mut cbor = Vec::new();
             ciborium::into_writer(&shard, &mut cbor).context("CBOR of a shard")?;
             let content_hash = payload_hash(&cbor);
-            let g = match prev.get(&name(i as u32)) {
+            let g = match prev.get(&name) {
                 Some(p) if p.content_hash == content_hash => p.generation,
                 _ => generation,
             };
@@ -687,6 +712,14 @@ fn encode_shards<T: Generational>(
 }
 
 fn kind_report(shards: &[Encoded], generation: u64) -> KindReport {
+    kind_report_of(shards, generation)
+}
+
+fn kind_report_of<'a>(
+    shards: impl IntoIterator<Item = &'a Encoded>,
+    generation: u64,
+) -> KindReport {
+    let shards: Vec<&Encoded> = shards.into_iter().collect();
     let sizes: Vec<usize> = shards.iter().map(|s| s.payload.len()).collect();
     KindReport {
         count: shards.len() as u32,
@@ -719,11 +752,10 @@ pub fn build(state: &BuildState, opts: &Options) -> Result<Report> {
     let prev = last.map(|l| l.counts).unwrap_or_default();
     let prev_contents = state.shard_contents()?;
 
-    let terms: BTreeMap<String, TermEntry> = corpus
+    let postings: BTreeMap<String, Postings> = corpus
         .tfs
         .into_iter()
         .map(|(term, docs)| {
-            let df = u32::try_from(docs.len()).expect("doc ids are u32, so df fits");
             let p = docs
                 .into_iter()
                 .map(|(doc, tf)| {
@@ -736,26 +768,58 @@ pub fn build(state: &BuildState, opts: &Options) -> Result<Report> {
                     }
                 })
                 .collect();
-            (
-                term,
-                TermEntry {
-                    df,
-                    postings: Postings::new(p),
-                },
-            )
+            (term, Postings::new(p))
         })
         .collect();
 
-    let n_text_terms = terms.len() as u64;
+    let n_text_terms = postings.len() as u64;
     let type_terms = type_terms(&corpus.docs, &corpus.apps, opts.now_ms);
     let n_type_terms = type_terms.len() as u64;
-    let mut terms = terms;
-    for (term, entry) in type_terms {
+    let mut postings = postings;
+    for (term, p) in type_terms {
         ensure!(
-            !terms.contains_key(&term),
+            !postings.contains_key(&term),
             "type term {term:?} collides with a text term"
         );
+        postings.insert(term, p);
+    }
+
+    // Every posting is kept: a term's entry holds the first CHUNK_POSTINGS, chunk shards
+    // the rest. Each chunk keeps its previous generation if its content is unchanged, and
+    // the entry records the generation of each of its chunks.
+    let mut terms: BTreeMap<String, TermEntry> = BTreeMap::new();
+    let mut chunks: Vec<(String, ChunkShard)> = Vec::new();
+    for (term, p) in postings {
+        let (entry, more) = split_term(&term, p, generation);
+        chunks.extend(more.into_iter().map(|c| (term.clone(), c)));
         terms.insert(term, entry);
+    }
+    let mut chunk_names: HashMap<String, &str> = HashMap::new();
+    for (term, c) in &chunks {
+        if let Some(other) = chunk_names.insert(chunk_shard_name(term, c.k), term) {
+            bail!("terms {other:?} and {term:?} hash to the same chunk shard names");
+        }
+    }
+    let n_chunked_terms = terms.values().filter(|e| !e.chunks.is_empty()).count() as u64;
+    let chunk_terms: Vec<(String, u32)> = chunks.iter().map(|(t, c)| (t.clone(), c.k)).collect();
+    let chunk_shards = encode_named(
+        chunks
+            .into_iter()
+            .map(|(term, c)| (chunk_shard_name(&term, c.k), c)),
+        &prev_contents,
+        generation,
+    )?;
+    let mut chunk_files: Vec<(String, Encoded)> = Vec::with_capacity(chunk_shards.len());
+    for ((term, k), e) in chunk_terms.into_iter().zip(chunk_shards) {
+        ensure!(
+            e.payload.len() <= sizing::MAX_SHARD_BYTES,
+            "chunk {k} of term {term:?} is {} bytes, more than {}",
+            e.payload.len(),
+            sizing::MAX_SHARD_BYTES
+        );
+        terms.get_mut(&term).expect("chunks come from terms").chunks[k as usize - 1] =
+            e.content.generation;
+        chunk_files.push((chunk_shard_name(&term, k), e));
     }
 
     let (n_term, term_shards) = sizing::choose_count(prev.term, sizing::P95_LIMIT, |n| {
@@ -851,12 +915,14 @@ pub fn build(state: &BuildState, opts: &Options) -> Result<Report> {
         n_docs: manifest.n_docs,
         n_terms: n_text_terms,
         n_type_terms,
+        n_chunked_terms,
         apps: corpus.apps,
         docs_without_app: corpus.docs_without_app,
         n_prefixes: prefixes.len() as u64,
         avgdl: manifest.avgdl,
         excluded: corpus.excluded,
         term_shards: kind_report(&term_shards, generation),
+        chunk_shards: kind_report_of(chunk_files.iter().map(|(_, e)| e), generation),
         factor_shards: kind_report(&factor_shards, generation),
         doc_shards: kind_report(&doc_shards, generation),
         prefix_shards: kind_report(&prefix_shards, generation),
@@ -864,6 +930,10 @@ pub fn build(state: &BuildState, opts: &Options) -> Result<Report> {
     };
     files.push((MANIFEST_SHARD.to_string(), encode(&manifest), generation));
     let mut contents: Vec<(String, ShardContent)> = Vec::new();
+    for (name, s) in chunk_files {
+        files.push((name.clone(), s.payload, s.content.generation));
+        contents.push((name, s.content));
+    }
     for (shards, name) in [
         (term_shards, term_shard_name as fn(u32) -> String),
         (factor_shards, factor_shard_name),
@@ -910,15 +980,15 @@ pub fn build(state: &BuildState, opts: &Options) -> Result<Report> {
     Ok(report)
 }
 
-/// The synthetic type terms (`clover_index::type_term`): for each kind and app with
-/// docs, the docs of that type with `tf` 0, ordered (and cut to `MAX_POSTINGS`) by
-/// `(1 + α·pagerank) · freshness` at `now_ms`, scaled by `1/(1 + α)` into the proxy.
-/// `df` counts every doc of the type. A kind and an app of the same name are one type.
+/// The postings of the synthetic type terms (`clover_index::type_term`): for each kind
+/// and app with docs, every doc of that type with `tf` 0 and `(1 + α·pagerank) ·
+/// freshness` at `now_ms`, scaled by `1/(1 + α)`, as the proxy. A kind and an app of the
+/// same name are one type.
 fn type_terms(
     docs: &BTreeMap<u32, (DocMeta, Factors)>,
     apps: &[String],
     now_ms: u64,
-) -> BTreeMap<String, TermEntry> {
+) -> BTreeMap<String, Postings> {
     let w = Weights::default();
     let mut by_type: BTreeMap<&str, BTreeMap<u32, u16>> = BTreeMap::new();
     for (&id, (_, f)) in docs {
@@ -934,18 +1004,11 @@ fn type_terms(
     by_type
         .into_iter()
         .map(|(ty, docs)| {
-            let df = docs.len() as u32;
             let postings = docs
                 .into_iter()
                 .map(|(doc, proxy)| Posting { doc, tf: 0, proxy })
                 .collect();
-            (
-                type_term(ty),
-                TermEntry {
-                    df,
-                    postings: Postings::new(postings),
-                },
-            )
+            (type_term(ty), Postings::new(postings))
         })
         .collect()
 }
