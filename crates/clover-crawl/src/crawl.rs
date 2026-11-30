@@ -16,13 +16,14 @@ use tracing::{debug, info, warn};
 use freenet_migrate::pointer::PointerFloor;
 
 use crate::blobs::{self, Blobs};
-use crate::classify::{self, Kind, Resolved, classify};
+use crate::classify::{self, Kind, Resolved, Versions, classify};
 use crate::extract::freebird::{self, FreebirdKind};
 use crate::extract::{
     Alias, Discovered, Doc, Extracted, asocial, atlas, delta, freenames, generic, links, river,
     unknown, website,
 };
 use crate::node::{Fetched, Node, is_unavailable};
+use crate::reprocess;
 use crate::seeds::{Seeds, parse_id};
 use crate::sources::{self, replace_and_reindex, site_link_sources};
 use crate::store::{
@@ -141,6 +142,10 @@ pub struct Stats {
     pub unchanged: usize,
     pub failed: usize,
     pub dropped: usize,
+    /// Re-done from the stored state at the start of the run (outdated processor versions).
+    pub redone: usize,
+    /// Of those, the ones whose extractor failed (logged; their old processed data stays).
+    pub redo_failed: usize,
     pub docs_indexed: usize,
     pub docs_removed: usize,
 }
@@ -155,8 +160,9 @@ pub(crate) fn unix_now() -> i64 {
 fn recrawl_interval(kind: &str) -> Result<i64> {
     use classify::*;
     Ok(match kind {
-        WEBSITE | APP_OWNED | UNKNOWN | FREEBIRD_INBOX | RIVER_ROOM | ATLAS_INDEX
-        | DELTA_SITE => DAY,
+        WEBSITE | APP_OWNED | UNKNOWN | FREEBIRD_INBOX | RIVER_ROOM | ATLAS_INDEX | DELTA_SITE => {
+            DAY
+        }
         // Also re-resolved at the start of every run.
         RIVER_POINTER | ATLAS_POINTER | DELTA_POINTER => DAY,
         FREENAMES_REGISTRY | FREENAMES_ZONE | FREEBIRD_FEED | FREEBIRD_DIRECTORY => HOUR,
@@ -230,10 +236,23 @@ pub async fn crawl<F: Fetcher>(
     fetcher: &F,
     opts: &Options,
 ) -> Result<Stats> {
+    crawl_with(store, index, blobs, fetcher, opts, Versions::CURRENT).await
+}
+
+/// [`crawl`] with the given processor versions (tests bump them).
+pub(crate) async fn crawl_with<F: Fetcher>(
+    store: &mut Store,
+    index: &TextIndex,
+    blobs: &Blobs,
+    fetcher: &F,
+    opts: &Options,
+    versions: Versions,
+) -> Result<Stats> {
     if opts.concurrency == 0 {
         bail!("concurrency must be at least 1");
     }
     let mut c = Crawler::new(store, index, blobs)?;
+    c.versions = versions;
     c.start(fetcher, &opts.seeds).await?;
     let mut started = 0usize;
     let mut in_flight = FuturesUnordered::new();
@@ -314,6 +333,8 @@ pub(crate) struct Crawler<'a> {
     names: NameCache,
     /// Code hashes the pointers named this run.
     pub(crate) resolved: Resolved,
+    /// Processor versions recorded with the processed data and compared against it.
+    pub(crate) versions: Versions,
 }
 
 struct Applied<'a> {
@@ -362,6 +383,7 @@ impl<'a> Crawler<'a> {
             stats: Stats::default(),
             names: NameCache::default(),
             resolved: Resolved::default(),
+            versions: Versions::CURRENT,
         })
     }
 
@@ -396,7 +418,12 @@ impl<'a> Crawler<'a> {
             self.handle(due, result)?;
         }
         self.check_resolved()?;
-        self.seed_river_rooms(seeds)
+        self.seed_river_rooms(seeds)?;
+        // Contracts processed by an older classifier or extractor, from their stored state.
+        let (redone, failed) = reprocess::redo_outdated(self, unix_now())?;
+        self.stats.redone += redone;
+        self.stats.redo_failed += failed;
+        Ok(())
     }
 
     /// Replace the `known` sources with the `[[source]]` entries of `seeds.toml`.
@@ -635,9 +662,15 @@ impl<'a> Crawler<'a> {
         self.stats.fetched += 1;
 
         let state_hash = blobs::hash(&fetched.state);
-        // Pointers are always re-read: their resolution lives in memory for the run.
+        // Pointers are always re-read: their resolution lives in memory for the run. Data
+        // from an older classifier or extractor is re-done from this (unchanged) state.
+        let outdated = match (&due.kind, due.versions) {
+            (Some(kind), Some((cv, ev))) => self.versions.outdated(kind, cv, ev)?,
+            _ => true,
+        };
         if due.state_hash.as_deref() == Some(state_hash.as_str())
             && classify::pointer_kind(id).is_none()
+            && !outdated
         {
             let kind = due
                 .kind
@@ -1033,6 +1066,10 @@ impl<'a> Crawler<'a> {
     /// Index the extracted docs (noindex ones are skipped) with the contract's aliases,
     /// re-index the targets whose aliases changed, and store the processed data.
     fn apply(&mut self, a: Applied, extracted: &Extracted) -> Result<()> {
+        let versions = (
+            self.versions.classify,
+            (self.versions.extractor)(a.kind.name())?,
+        );
         let (store, index, writer) = (&mut *self.store, self.index, &mut self.writer);
         let docs: Vec<&Doc> = extracted.docs.iter().filter(|d| !d.noindex).collect();
         let keys: Vec<String> = docs.iter().map(|d| d.item_key.clone()).collect();
@@ -1132,6 +1169,7 @@ impl<'a> Crawler<'a> {
             aliases: &extracted.aliases,
             code_links: &extracted.code_links,
             app_code: &extracted.app_code,
+            versions,
         })?;
         if reclassified > 0 {
             info!(
@@ -1606,6 +1644,167 @@ mod tests {
         assert_eq!(
             e.store.app_for_code("CODE").unwrap().unwrap().label,
             "title of index.html"
+        );
+    }
+
+    /// `(kind, classify version, extractor version)` recorded for `id`.
+    fn versions_of(e: &Env, id: &str) -> (String, u32, u32) {
+        let (_, kind, cv, ev) = e
+            .store
+            .processed_versions()
+            .unwrap()
+            .into_iter()
+            .find(|(i, ..)| i == id)
+            .unwrap();
+        (kind, cv, ev)
+    }
+
+    /// The current versions with the `unknown` extractor bumped.
+    const UNKNOWN_BUMPED: Versions = Versions {
+        classify: classify::CLASSIFY_VERSION,
+        extractor: |kind| {
+            Ok(match kind {
+                classify::UNKNOWN => classify::UNKNOWN_VERSION + 1,
+                other => classify::extractor_version(other)?,
+            })
+        },
+    };
+
+    /// An unknown contract and an app-owned one, crawled at the current versions.
+    async fn unknown_and_app_owned(e: &mut Env, node: &mut FakeNode) -> (String, String) {
+        let (site, u, a) = (id(1), id(2), id(3));
+        let ex = Extracted {
+            docs: vec![doc("index.html", "freefold", false)],
+            app_code: vec![AppCode {
+                code_hash: "APP".into(),
+                file: "shard.wasm".into(),
+            }],
+            ..Default::default()
+        };
+        e.store.add_seed(&site).unwrap();
+        apply(e, &site, Kind::Website, "S", &ex);
+        for x in [&u, &a] {
+            e.store.add_seed(x).unwrap();
+        }
+        node.states
+            .insert(u.clone(), Some(b"{\"post\": \"hello\"}".to_vec()));
+        node.states
+            .insert(a.clone(), Some(b"{\"post\": \"world\"}".to_vec()));
+        node.code_hashes.insert(a.clone(), "APP".into());
+        e.crawl(node).await;
+        assert_eq!(versions_of(e, &u), ("unknown".into(), 1, 1));
+        assert_eq!(versions_of(e, &a), ("app-owned".into(), 1, 1));
+        (u, a)
+    }
+
+    #[tokio::test]
+    async fn outdated_extractor_is_redone_offline_at_crawl_start() {
+        let mut e = env();
+        let mut node = fake_node();
+        let (u, a) = unknown_and_app_owned(&mut e, &mut node).await;
+
+        // Nothing is due; only the unknown contract is re-done, from its stored state.
+        node.calls.borrow_mut().clear();
+        let stats = crawl_with(
+            &mut e.store,
+            &e.index,
+            &e.blobs,
+            &node,
+            &opts(),
+            UNKNOWN_BUMPED,
+        )
+        .await
+        .unwrap();
+        assert_eq!((stats.redone, stats.redo_failed), (1, 0));
+        assert_eq!(versions_of(&e, &u), ("unknown".into(), 1, 2));
+        assert_eq!(versions_of(&e, &a), ("app-owned".into(), 1, 1));
+        let calls = node.calls.borrow().clone();
+        assert!(
+            calls.iter().all(|(i, _)| POINTERS.contains(&i.as_str())),
+            "{calls:?}"
+        );
+
+        // Up to date now: nothing is re-done again.
+        let stats = crawl_with(
+            &mut e.store,
+            &e.index,
+            &e.blobs,
+            &node,
+            &opts(),
+            UNKNOWN_BUMPED,
+        )
+        .await
+        .unwrap();
+        assert_eq!(stats.redone, 0);
+    }
+
+    #[tokio::test]
+    async fn reprocess_redoes_only_outdated_contracts() {
+        let mut e = env();
+        let mut node = fake_node();
+        let (u, a) = unknown_and_app_owned(&mut e, &mut node).await;
+        let seeds = Seeds::default();
+        let scope = crate::reprocess::Scope::Outdated;
+        let run = |e: &mut Env, versions| {
+            crate::reprocess::reprocess_with(
+                &mut e.store,
+                &e.index,
+                &e.blobs,
+                &seeds,
+                scope,
+                versions,
+            )
+            .unwrap()
+        };
+        // Up to date: only the pointers (always processed).
+        assert_eq!(run(&mut e, Versions::CURRENT).processed, POINTER_GETS);
+        assert_eq!(run(&mut e, UNKNOWN_BUMPED).processed, POINTER_GETS + 1);
+        assert_eq!(versions_of(&e, &u), ("unknown".into(), 1, 2));
+        assert_eq!(versions_of(&e, &a), ("app-owned".into(), 1, 1));
+    }
+
+    #[tokio::test]
+    async fn unchanged_state_is_reextracted_when_outdated() {
+        let mut e = env();
+        let mut node = fake_node();
+        let (u, _) = unknown_and_app_owned(&mut e, &mut node).await;
+        let due = e.store.due_entry(&u).unwrap().unwrap();
+        let mut c = Crawler::new(&mut e.store, &e.index, &e.blobs).unwrap();
+        c.versions = UNKNOWN_BUMPED;
+        let fetched = Fetched {
+            state: b"{\"post\": \"hello\"}".to_vec(),
+            code: None,
+        };
+        c.handle(due, Ok(Some(fetched))).unwrap();
+        assert_eq!((c.stats.fetched, c.stats.unchanged), (1, 0));
+        assert_eq!(versions_of(&e, &u), ("unknown".into(), 1, 2));
+    }
+
+    #[tokio::test]
+    async fn classify_version_bump_reclassifies_unknown_offline() {
+        let mut e = env();
+        let mut node = fake_node();
+        let (u, a) = unknown_and_app_owned(&mut e, &mut node).await;
+        // A classifier change that recognizes u's code (here: through the app map, written
+        // without the re-fetch the app map's own trigger would schedule).
+        e.store.add_app_code("CODE", &id(1)).unwrap();
+        let bumped = Versions {
+            classify: classify::CLASSIFY_VERSION + 1,
+            ..Versions::CURRENT
+        };
+        node.calls.borrow_mut().clear();
+        let stats = crawl_with(&mut e.store, &e.index, &e.blobs, &node, &opts(), bumped)
+            .await
+            .unwrap();
+        // Every contract is re-classified (u and a; the site has no stored state).
+        assert_eq!(stats.redone, 2);
+        assert_eq!(versions_of(&e, &u), ("app-owned".into(), 2, 1));
+        assert_eq!(versions_of(&e, &a), ("app-owned".into(), 2, 1));
+        assert!(
+            node.calls
+                .borrow()
+                .iter()
+                .all(|(i, _)| POINTERS.contains(&i.as_str()))
         );
     }
 
@@ -2282,7 +2481,14 @@ mod tests {
         std::fs::remove_dir_all(&processed).unwrap();
         let calls = node.calls.borrow().len();
         let (mut store, index) = open();
-        let stats = crate::reprocess::reprocess(&mut store, &index, &blobs, &seeds).unwrap();
+        let stats = crate::reprocess::reprocess(
+            &mut store,
+            &index,
+            &blobs,
+            &seeds,
+            crate::reprocess::Scope::All,
+        )
+        .unwrap();
         assert_eq!(node.calls.borrow().len(), calls);
         assert!(stats.processed > 0 && stats.docs_indexed > 0);
         assert_eq!(store.snapshot_processed().unwrap(), before);

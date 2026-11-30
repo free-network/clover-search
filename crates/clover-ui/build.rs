@@ -27,7 +27,10 @@ fn main() {
     if values.iter().all(Option::is_some) {
         for (var, value) in VARS.iter().zip(&values) {
             let bytes = decode32(var, value.as_deref().unwrap());
-            code += &format!("pub const {}: [u8; 32] = {bytes:?};\n", &var["CLOVER_".len()..]);
+            code += &format!(
+                "pub const {}: [u8; 32] = {bytes:?};\n",
+                &var["CLOVER_".len()..]
+            );
         }
         println!("cargo::rustc-cfg=clover_config");
     } else if wasm {

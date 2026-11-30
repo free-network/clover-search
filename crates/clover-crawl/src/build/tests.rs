@@ -136,6 +136,7 @@ pub(crate) fn crawl() -> Crawl {
                 aliases: &[],
                 code_links: &[],
                 app_code: &[],
+                versions: (1, 1),
             })
             .unwrap();
         for (doc_id, d) in ids.iter().zip(docs) {

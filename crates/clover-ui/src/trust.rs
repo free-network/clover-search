@@ -46,7 +46,9 @@ pub fn parse_vk(s: &str) -> Result<[u8; 32], String> {
     if s.is_empty() {
         return Err("enter the publisher's key".into());
     }
-    let bytes = bs58::decode(s).into_vec().map_err(|e| format!("not base58: {e}"))?;
+    let bytes = bs58::decode(s)
+        .into_vec()
+        .map_err(|e| format!("not base58: {e}"))?;
     let vk: [u8; 32] = bytes
         .try_into()
         .map_err(|b: Vec<u8>| format!("decodes to {} bytes, not 32", b.len()))?;
@@ -77,13 +79,22 @@ pub struct TrustList {
 
 impl TrustList {
     pub fn new(builtin_vk: [u8; 32]) -> Self {
-        let builtin = Publisher { vk: builtin_vk, label: Some(BUILTIN_LABEL.into()) };
-        Self { builtin, extra: vec![] }
+        let builtin = Publisher {
+            vk: builtin_vk,
+            label: Some(BUILTIN_LABEL.into()),
+        };
+        Self {
+            builtin,
+            extra: vec![],
+        }
     }
 
     /// Every publisher, the built-in one first.
     pub fn all(&self) -> Vec<Publisher> {
-        std::iter::once(&self.builtin).chain(&self.extra).cloned().collect()
+        std::iter::once(&self.builtin)
+            .chain(&self.extra)
+            .cloned()
+            .collect()
     }
 
     pub fn is_builtin(&self, vk: &[u8; 32]) -> bool {
@@ -95,7 +106,10 @@ impl TrustList {
         let vk = parse_vk(vk)?;
         let label = parse_label(label)?;
         if let Some(p) = self.all().iter().find(|p| p.vk == vk) {
-            return Err(format!("this index is already on the list, as “{}”", p.name()));
+            return Err(format!(
+                "this index is already on the list, as “{}”",
+                p.name()
+            ));
         }
         self.extra.push(Publisher { vk, label });
         Ok(())
@@ -133,7 +147,10 @@ impl TrustList {
         for entry in value.split(',').filter(|e| !e.is_empty()) {
             let (vk, label) = entry.split_once(':').unwrap_or((entry, ""));
             if let Err(e) = list.add(vk, &link::decode(label)) {
-                problems.push(format!("Index {:?} in the address was skipped: {e}", link::decode(entry)));
+                problems.push(format!(
+                    "Index {:?} in the address was skipped: {e}",
+                    link::decode(entry)
+                ));
             }
         }
         (list, problems)
@@ -147,7 +164,9 @@ mod tests {
     use super::*;
 
     fn vk(seed: u8) -> [u8; 32] {
-        SigningKey::from_bytes(&[seed; 32]).verifying_key().to_bytes()
+        SigningKey::from_bytes(&[seed; 32])
+            .verifying_key()
+            .to_bytes()
     }
 
     fn b58(seed: u8) -> String {
@@ -172,9 +191,15 @@ mod tests {
     #[test]
     fn labels_are_validated() {
         assert_eq!(parse_label("  "), Ok(None));
-        assert_eq!(parse_label(" Alice's index "), Ok(Some("Alice's index".into())));
+        assert_eq!(
+            parse_label(" Alice's index "),
+            Ok(Some("Alice's index".into()))
+        );
         assert!(parse_label(&"x".repeat(MAX_LABEL + 1)).is_err());
-        assert_eq!(parse_label(&"ż".repeat(MAX_LABEL)), Ok(Some("ż".repeat(MAX_LABEL))));
+        assert_eq!(
+            parse_label(&"ż".repeat(MAX_LABEL)),
+            Ok(Some("ż".repeat(MAX_LABEL)))
+        );
         assert!(parse_label("a\nb").is_err());
     }
 

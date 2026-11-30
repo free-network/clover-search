@@ -94,8 +94,9 @@ static CRAWL_MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
 });
 
 static PROCESSED_MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
-    Migrations::new(vec![M::up(
-        "-- Classification of each contract and the state it was last processed at.
+    Migrations::new(vec![
+        M::up(
+            "-- Classification of each contract and the state it was last processed at.
         CREATE TABLE processed (
             contract_id TEXT PRIMARY KEY NOT NULL,
             kind TEXT NOT NULL,
@@ -169,7 +170,14 @@ static PROCESSED_MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
             PRIMARY KEY (contract_id, repo_url, method)
         ) WITHOUT ROWID;
         CREATE INDEX sources_method ON sources (method);",
-    )])
+        ),
+        // Processor versions (DESIGN.md §3): what classified and extracted each contract.
+        // Rows from before this migration get 0, so they are all re-done once.
+        M::up(
+            "ALTER TABLE processed ADD COLUMN classify_version INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE processed ADD COLUMN extractor_version INTEGER NOT NULL DEFAULT 0;",
+        ),
+    ])
 });
 
 /// Schema name `processed.sqlite` is attached under.
@@ -193,16 +201,22 @@ const BLOB_REFS: &str = "SELECT (SELECT count(*) FROM contracts WHERE state_blob
 
 /// `processed` gives the kind and the state hash last processed.
 const DUE_SELECT: &str = "SELECT c.id, c.code_hash, p.state_hash, p.kind, c.depth, c.status,
-        c.failures, c.state_blob
+        c.failures, c.state_blob, p.classify_version, p.extractor_version
      FROM contracts c LEFT JOIN processed p ON p.contract_id = c.id";
 
 fn due_row(r: &rusqlite::Row) -> rusqlite::Result<Result<Due>> {
     let status: String = r.get(5)?;
+    let kind: Option<String> = r.get(3)?;
+    let versions = match &kind {
+        Some(_) => Some((r.get(8)?, r.get(9)?)),
+        None => None,
+    };
     let due = Due {
         id: r.get(0)?,
         code_hash: r.get(1)?,
         state_hash: r.get(2)?,
-        kind: r.get(3)?,
+        kind,
+        versions,
         depth: r.get(4)?,
         status: Status::Pending,
         failures: r.get(6)?,
@@ -257,6 +271,8 @@ pub struct Due {
     pub state_blob: Option<String>,
     /// As classified when last processed.
     pub kind: Option<String>,
+    /// `(classify, extractor)` versions it was last processed with (with `kind`).
+    pub versions: Option<(u32, u32)>,
     pub depth: u32,
     pub status: Status,
     pub failures: u32,
@@ -288,6 +304,8 @@ pub struct ProcessedOutcome<'a> {
     pub aliases: &'a [Alias],
     pub code_links: &'a [String],
     pub app_code: &'a [AppCode],
+    /// `(classify, extractor)` processor versions (`classify::Versions`).
+    pub versions: (u32, u32),
 }
 
 /// Original data of a fetched contract, as reprocessing reads it.
@@ -722,10 +740,21 @@ impl Store {
     pub fn record_processed(&mut self, f: &ProcessedOutcome) -> Result<usize> {
         let tx = self.conn.transaction()?;
         tx.execute(
-            "INSERT INTO processed (contract_id, kind, state_hash, title) VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO processed
+                (contract_id, kind, state_hash, title, classify_version, extractor_version)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT (contract_id) DO UPDATE SET
-                kind = excluded.kind, state_hash = excluded.state_hash, title = excluded.title",
-            params![f.id, f.kind, f.state_hash, f.title],
+                kind = excluded.kind, state_hash = excluded.state_hash, title = excluded.title,
+                classify_version = excluded.classify_version,
+                extractor_version = excluded.extractor_version",
+            params![
+                f.id,
+                f.kind,
+                f.state_hash,
+                f.title,
+                f.versions.0,
+                f.versions.1
+            ],
         )?;
 
         tx.execute(
@@ -1018,6 +1047,18 @@ impl Store {
         };
         self.redo(&ids, now)?;
         Ok(ids.len())
+    }
+
+    /// `(id, kind, classify version, extractor version)` of every processed contract with a
+    /// stored state, by id.
+    pub fn processed_versions(&self) -> Result<Vec<(String, String, u32, u32)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT p.contract_id, p.kind, p.classify_version, p.extractor_version
+             FROM processed p JOIN contracts c ON c.id = p.contract_id
+             WHERE c.state_blob IS NOT NULL ORDER BY p.contract_id",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Pending contract (not a seed) for a pointer record, fetched at the start of every run.
@@ -1319,6 +1360,16 @@ impl Store {
             .optional()?)
     }
 
+    /// Attribute a code hash to a site's app, without what `record_processed` does with it.
+    #[cfg(test)]
+    pub fn add_app_code(&self, code_hash: &str, site_id: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO app_code VALUES (?1, ?2, 'test.wasm', 'high')",
+            [code_hash, site_id],
+        )?;
+        Ok(())
+    }
+
     #[cfg(test)]
     pub fn reschedule_all(&self, at: i64) -> Result<()> {
         self.conn
@@ -1367,6 +1418,7 @@ mod tests {
             aliases: &[],
             code_links: &[],
             app_code: &[],
+            versions: (1, 1),
         }
     }
 
@@ -1385,6 +1437,32 @@ mod tests {
     fn migrations_are_valid() {
         CRAWL_MIGRATIONS.validate().unwrap();
         PROCESSED_MIGRATIONS.validate().unwrap();
+    }
+
+    #[test]
+    fn processed_rows_from_before_versions_get_version_0() {
+        let dir = tempfile::tempdir().unwrap();
+        let (crawl, processed) = (dir.path().join("c.sqlite"), dir.path().join("p.sqlite"));
+        {
+            let mut conn = Connection::open(&processed).unwrap();
+            PROCESSED_MIGRATIONS.to_version(&mut conn, 1).unwrap();
+            conn.execute(
+                "INSERT INTO processed (contract_id, kind, state_hash) VALUES ('A', 'website', 'S')",
+                [],
+            )
+            .unwrap();
+        }
+        let s = Store::open(&crawl, &processed).unwrap();
+        s.add_seed("A").unwrap();
+        s.conn
+            .execute("UPDATE contracts SET state_blob = 'B' WHERE id = 'A'", [])
+            .unwrap();
+        assert_eq!(
+            s.processed_versions().unwrap(),
+            [("A".to_string(), "website".to_string(), 0, 0)]
+        );
+        let due = s.due_entry("A").unwrap().unwrap();
+        assert_eq!(due.versions, Some((0, 0)));
     }
 
     #[test]

@@ -69,9 +69,16 @@ pub async fn search_all<F: Fetch>(
 ) -> Search {
     let progress = RefCell::new(progress);
     let progress = &progress;
-    let results = join_all(indexes.iter().enumerate().map(|(i, (_, engine))| async move {
-        engine.search(query, now_ms, |s| (progress.borrow_mut())(i, s)).await
-    }))
+    let results = join_all(
+        indexes
+            .iter()
+            .enumerate()
+            .map(|(i, (_, engine))| async move {
+                engine
+                    .search(query, now_ms, |s| (progress.borrow_mut())(i, s))
+                    .await
+            }),
+    )
     .await;
     let per_index: Vec<&[Hit]> = results
         .iter()
@@ -81,7 +88,10 @@ pub async fn search_all<F: Fetch>(
     let indexes = indexes
         .iter()
         .zip(results)
-        .map(|((publisher, _), result)| IndexResult { publisher: publisher.clone(), result })
+        .map(|((publisher, _), result)| IndexResult {
+            publisher: publisher.clone(),
+            result,
+        })
         .collect();
     Search { hits, indexes }
 }
@@ -98,7 +108,11 @@ pub fn merge(per_index: &[&[Hit]], limit: usize) -> Vec<MergedHit> {
     for (i, hits) in per_index.iter().enumerate() {
         let top = hits.iter().map(|h| h.score).fold(0.0f32, f32::max);
         for (rank, h) in hits.iter().enumerate() {
-            let score = if top > 0.0 && top.is_finite() { h.score / top } else { 0.0 };
+            let score = if top > 0.0 && top.is_finite() {
+                h.score / top
+            } else {
+                0.0
+            };
             let key = link_key(&h.meta.link);
             match by_key.get(&key) {
                 Some(&e) => {
@@ -114,7 +128,12 @@ pub fn merge(per_index: &[&[Hit]], limit: usize) -> Vec<MergedHit> {
                 }
                 None => {
                     by_key.insert(key.clone(), entries.len());
-                    let hit = MergedHit { key, meta: h.meta.clone(), score, found_by: vec![i] };
+                    let hit = MergedHit {
+                        key,
+                        meta: h.meta.clone(),
+                        score,
+                        found_by: vec![i],
+                    };
                     entries.push(Entry { hit, rank });
                 }
             }
@@ -167,16 +186,26 @@ mod tests {
     }
 
     fn view(m: &[MergedHit]) -> Vec<(&str, f32, Vec<usize>)> {
-        m.iter().map(|h| (h.meta.title.as_str(), h.score, h.found_by.clone())).collect()
+        m.iter()
+            .map(|h| (h.meta.title.as_str(), h.score, h.found_by.clone()))
+            .collect()
     }
 
     #[test]
     fn one_index_keeps_its_order() {
-        let a = [hit("https://a", "a", 8.0), hit("https://b", "b", 4.0), hit("https://c", "c", 4.0)];
+        let a = [
+            hit("https://a", "a", 8.0),
+            hit("https://b", "b", 4.0),
+            hit("https://c", "c", 4.0),
+        ];
         let m = merge(&[&a], 20);
         assert_eq!(
             view(&m),
-            [("a", 1.0, vec![0]), ("b", 0.5, vec![0]), ("c", 0.5, vec![0])]
+            [
+                ("a", 1.0, vec![0]),
+                ("b", 0.5, vec![0]),
+                ("c", 0.5, vec![0])
+            ]
         );
         assert_eq!(merge(&[&a], 2).len(), 2);
     }
@@ -190,14 +219,25 @@ mod tests {
         let m = merge(&[&i0, &i1], 20);
         assert_eq!(
             view(&m),
-            [("a", 1.0, vec![0]), ("x", 1.0, vec![1]), ("y", 0.8, vec![1]), ("b", 0.5, vec![0])]
+            [
+                ("a", 1.0, vec![0]),
+                ("x", 1.0, vec![1]),
+                ("y", 0.8, vec![1]),
+                ("b", 0.5, vec![0])
+            ]
         );
     }
 
     #[test]
     fn same_link_is_one_result_with_every_index() {
-        let i0 = [hit("https://top", "top", 10.0), hit(&format!("freenet:{A}"), "a from 0", 5.0)];
-        let i1 = [hit(&format!("freenet://{A}/"), "a from 1", 9.0), hit("https://z", "z", 3.0)];
+        let i0 = [
+            hit("https://top", "top", 10.0),
+            hit(&format!("freenet:{A}"), "a from 0", 5.0),
+        ];
+        let i1 = [
+            hit(&format!("freenet://{A}/"), "a from 1", 9.0),
+            hit("https://z", "z", 3.0),
+        ];
         let i2 = [hit(&format!("/v1/contract/web/{A}/"), "a from 2", 1.0)];
         let m = merge(&[&i0, &i1, &i2], 20);
         // "a" is index 1's best (1.0, its metadata), found by all three, so it
@@ -227,17 +267,29 @@ mod tests {
         // Nothing is published under this key: its manifest GET fails.
         let stranger = SigningKey::from_bytes(&[5; 32]).verifying_key();
         let e_broken = Engine::new(&good, stranger, CODE);
-        let p = |n: u8, label: &str| Publisher { vk: [n; 32], label: Some(label.into()) };
-        let indexes = [(p(0, "good"), &e_good), (p(1, "broken"), &e_broken), (p(2, "other"), &e_other)];
+        let p = |n: u8, label: &str| Publisher {
+            vk: [n; 32],
+            label: Some(label.into()),
+        };
+        let indexes = [
+            (p(0, "good"), &e_good),
+            (p(1, "broken"), &e_broken),
+            (p(2, "other"), &e_other),
+        ];
 
         let mut seen = vec![];
-        let s = block_on(search_all(&indexes, "freenet", NOW, |i, st| seen.push((i, st))));
+        let s = block_on(search_all(&indexes, "freenet", NOW, |i, st| {
+            seen.push((i, st))
+        }));
         assert!(seen.contains(&(0, Stage::Manifest)) && seen.contains(&(1, Stage::Manifest)));
         assert!(seen.contains(&(2, Stage::Terms(1))));
         assert!(s.all_failed().is_none());
         assert_eq!(s.indexes.len(), 3);
         assert_eq!(s.indexes[1].publisher.name(), "broken");
-        assert!(matches!(s.indexes[1].result, Err(SearchError::Fetch { .. })));
+        assert!(matches!(
+            s.indexes[1].result,
+            Err(SearchError::Fetch { .. })
+        ));
         assert_eq!(s.indexes[2].result.as_ref().unwrap().manifest.generation, 7);
         // Every doc in the test index links to the same page, so all of them
         // are one result, found by both working indexes.
@@ -265,7 +317,10 @@ mod tests {
         let b = publish(&[("freenet node", 0.0), ("baking", 0.0)], 2);
         let e_a = Engine::new(&a, sk().verifying_key(), CODE);
         let e_b = Engine::new(&b, sk().verifying_key(), CODE);
-        let p = |n: u8, label: &str| Publisher { vk: [n; 32], label: Some(label.into()) };
+        let p = |n: u8, label: &str| Publisher {
+            vk: [n; 32],
+            label: Some(label.into()),
+        };
         let indexes = [(p(0, "a"), &e_a), (p(1, "b"), &e_b)];
 
         let mut seen = vec![];

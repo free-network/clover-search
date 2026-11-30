@@ -807,6 +807,7 @@ mod tests {
                 aliases: &[],
                 code_links: &[],
                 app_code: &[],
+                versions: (1, 1),
             })
             .unwrap();
         assert!(index.query("freenet/web", 10).unwrap().is_empty());
@@ -986,6 +987,7 @@ mod tests {
                     title: None,
                     aliases: &[],
                     code_links,
+                    versions: (1, 1),
                     app_code: &[],
                 })
                 .unwrap();

@@ -98,8 +98,10 @@ is replaced and no other contract references it.
   — filled only by `migrate-layout` (see below)
 
 `processed.sqlite`:
-* `processed(contract_id, kind, state_hash, title)` — the classification and the
-  state hash the contract's processed data comes from
+* `processed(contract_id, kind, state_hash, title, classify_version,
+  extractor_version)` — the classification, the state hash the contract's
+  processed data comes from, and the processor versions that made it (see
+  "Processor versions" below)
 * `docs(doc_id, contract_id, item_key, kind, hash)` — change detection; the text itself lives in tantivy (§5)
 * `edges(src_contract, dst_contract)` — the link graph, used for PageRank
 * `aliases`, `code_links`, `app_code` — see the extractors and "Apps without source"
@@ -170,8 +172,9 @@ How it is implemented:
   from invites anywhere). Each step goes by contract id. The `known` sources
   come from `seeds.toml` first; the `code-search` sources are derived from the
   cache at the end. Contracts whose extractor fails are logged and counted,
-  as in the crawl. `reprocess` refuses a non-empty processed dir unless given
-  `--force`, which deletes it. It writes to the crawl database only what
+  as in the crawl. On a non-empty processed dir, `reprocess` re-does only the
+  outdated contracts (see "Processor versions" below); `--force` deletes the
+  dir and rebuilds everything. It writes to the crawl database only what
   processing always writes there: contracts it leads to are added to the
   frontier, the Atlas and Delta pointer floors and the Atlas index seed.
 * **Order-dependent results.** The crawl can see contracts in any order, and
@@ -204,6 +207,39 @@ code changes. At crawl start and in `reprocess`, any contract with an outdated
 version is re-classified and re-extracted from its stored blobs and params,
 with no network GET. So adding an extractor (asocial, Delta, …) re-detects
 already-crawled contracts on the next run (user decision, 2026-11-30).
+
+How it is implemented:
+* The constants are in `classify.rs`: `CLASSIFY_VERSION` and one
+  `<KIND>_VERSION` per kind name (the three pointers, website, app-owned,
+  the FreeNames registry and zone, the Freebird directory, feed and inbox,
+  asocial store, River room, Atlas index, Delta site, unknown), each marked
+  "bump when this extractor's output changes". A change to code shared by
+  several extractors (`links.rs`, the link resolution in `Crawler::extract`)
+  means bumping each kind it affects.
+* `processed` has `classify_version` and `extractor_version` (the version of
+  the extractor of the kind it was classified as), written with the rest of
+  the processed data. The migration that added them gives existing rows 0, so
+  after the upgrade every contract is re-done once, offline, at the next crawl
+  start or `reprocess`.
+* A contract is outdated when its classify version is not the current one, or
+  its extractor version is not the current one for its recorded kind (a
+  classify bump re-classifies, so the kind may change, e.g. `unknown` →
+  `app-owned`). Pointers are never in the list: they are re-processed every run.
+* At crawl start, once the pointers are resolved, the outdated contracts go
+  through the same ordered pass as `reprocess` (`reprocess::redo_outdated`,
+  same steps, same `Crawler::process`), from stored state and params. The crawl
+  stats count them as `redone` / `redo_failed`.
+* The crawl's unchanged-state skip also requires current versions; an
+  outdated contract whose fetched state equals the stored one is processed
+  from that state anyway.
+* `clover-search reprocess` without `--force` brings a non-empty processed dir
+  up to date: the pointers, then the outdated contracts in step order, then the
+  code-search sources. An empty or missing processed dir is rebuilt in full;
+  `--force` deletes it and rebuilds in full, as before.
+* A contract whose re-extraction fails keeps its old processed data and stays
+  outdated, so it is retried (and logged) at every crawl start. Contracts
+  with a stored state but no processed row (their extractor always failed)
+  have no recorded version and are not re-done; their next fetch retries them.
 
 **Fetching.**
 
@@ -953,6 +989,23 @@ Smaller choices made during implementation and accepted in bulk
 * The blocklist is applied by contract id when crawling, and by author when
   building.
 * `--once` stops when nothing is due.
+
+**Processor versions** (2026-11-30, awaiting approval; §3)
+* All versions start at 1; rows from before the migration have 0, so the
+  first run after the upgrade re-does every contract once (offline).
+* The version constants live together in `classify.rs`, keyed by kind name,
+  not in each extractor module. Pointer kinds have versions too, but are
+  re-processed every run regardless.
+* Only contracts with a processed row are checked. A stored contract without
+  one (its extractor always failed) is retried by its next fetch, not by the
+  version pass.
+* A failed re-extraction keeps the old processed data and the old version, so
+  it is retried at every crawl start until it succeeds (one warning per run).
+* `reprocess` without `--force` on an empty or missing processed dir does the
+  full rebuild (it used to; with no rows nothing would be outdated).
+* Re-doing the FreeNames registry still marks every zone for re-fetch, and
+  re-doing a site still marks the `unknown` contracts its app code covers, as
+  processing always has; those follow-ups go through the network.
 
 **Operations (NixOS module, 2026-11-30, awaiting approval)**
 * System units with a configurable `user`, not user units or home-manager:

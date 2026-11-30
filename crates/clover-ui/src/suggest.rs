@@ -50,7 +50,12 @@ pub struct Suggestions {
 impl Suggestions {
     /// Completions for `prefix` arrived: show them, nothing highlighted.
     pub fn show(prefix: String, items: Vec<String>) -> Self {
-        Self { open: !items.is_empty(), prefix, items, active: None }
+        Self {
+            open: !items.is_empty(),
+            prefix,
+            items,
+            active: None,
+        }
     }
 
     /// The list is visible (`aria-expanded`).
@@ -131,7 +136,10 @@ mod tests {
     use super::*;
 
     fn list() -> Suggestions {
-        Suggestions::show("fr".into(), vec!["free".into(), "freenet".into(), "from".into()])
+        Suggestions::show(
+            "fr".into(),
+            vec!["free".into(), "freenet".into(), "from".into()],
+        )
     }
 
     #[test]
@@ -163,7 +171,11 @@ mod tests {
 
         let mut s = list();
         s.key(Nav::Up);
-        assert_eq!(s.active, Some(2), "↑ with nothing active starts at the bottom");
+        assert_eq!(
+            s.active,
+            Some(2),
+            "↑ with nothing active starts at the bottom"
+        );
     }
 
     #[test]
@@ -205,7 +217,11 @@ mod tests {
         assert_eq!(s.key(Nav::Escape), KeyOutcome::Handled);
         assert!(!s.is_open());
         assert_eq!(s.active_id(), None);
-        assert_eq!(s.key(Nav::Escape), KeyOutcome::Ignored, "the browser's own Escape");
+        assert_eq!(
+            s.key(Nav::Escape),
+            KeyOutcome::Ignored,
+            "the browser's own Escape"
+        );
     }
 
     #[test]
@@ -218,7 +234,10 @@ mod tests {
 
     #[test]
     fn replaces_the_last_word() {
-        assert_eq!(complete_last_word("freenet sea", "search"), "freenet search ");
+        assert_eq!(
+            complete_last_word("freenet sea", "search"),
+            "freenet search "
+        );
         assert_eq!(complete_last_word("Fre", "freenet"), "freenet ");
         assert_eq!(complete_last_word("a-gr", "größe"), "a-größe ");
         assert_eq!(complete_last_word("", "x"), "x ");

@@ -85,7 +85,11 @@ pub fn query_hash(q: &str) -> String {
 /// The URL hash for a query and the trust list's `idx=` value (DESIGN §6
 /// "Several indexes"): `#q=…&idx=…`, leaving out an empty part, `#` if both are.
 pub fn state_hash(q: &str, idx: Option<&str>) -> String {
-    let mut hash = if q.is_empty() { "#".to_owned() } else { query_hash(q) };
+    let mut hash = if q.is_empty() {
+        "#".to_owned()
+    } else {
+        query_hash(q)
+    };
     if let Some(idx) = idx {
         hash += if q.is_empty() { "idx=" } else { "&idx=" };
         hash += idx;
@@ -102,7 +106,8 @@ pub fn hash_query(hash: &str) -> Option<String> {
 /// The raw (still encoded) value of `key=` in a URL hash.
 pub fn hash_param<'a>(hash: &'a str, key: &str) -> Option<&'a str> {
     let hash = hash.strip_prefix('#').unwrap_or(hash);
-    hash.split('&').find_map(|kv| kv.strip_prefix(key)?.strip_prefix('='))
+    hash.split('&')
+        .find_map(|kv| kv.strip_prefix(key)?.strip_prefix('='))
 }
 
 /// Percent-encode all but ASCII letters, digits and `-_.~`.
@@ -130,7 +135,8 @@ pub fn decode(value: &str) -> String {
                 match hex {
                     [Some(h), Some(l)] if h.is_ascii_hexdigit() && l.is_ascii_hexdigit() => {
                         let s = [h, l];
-                        bytes.push(u8::from_str_radix(std::str::from_utf8(&s).unwrap(), 16).unwrap())
+                        bytes
+                            .push(u8::from_str_radix(std::str::from_utf8(&s).unwrap(), 16).unwrap())
                     }
                     _ => {
                         bytes.push(b'%');
@@ -175,8 +181,14 @@ mod tests {
             resolve(&format!("freenet:{ID}/news/index.html")),
             node(&format!("/v1/contract/web/{ID}/news/index.html"))
         );
-        assert_eq!(resolve(&format!("freenet:{ID}")), node(&format!("/v1/contract/web/{ID}/")));
-        assert_eq!(resolve(&format!("freenet:{ID}/")), node(&format!("/v1/contract/web/{ID}/")));
+        assert_eq!(
+            resolve(&format!("freenet:{ID}")),
+            node(&format!("/v1/contract/web/{ID}/"))
+        );
+        assert_eq!(
+            resolve(&format!("freenet:{ID}/")),
+            node(&format!("/v1/contract/web/{ID}/"))
+        );
         assert_eq!(
             resolve(&format!("freenet://{ID}/a.html?x=1#top")),
             node(&format!("/v1/contract/web/{ID}/a.html?x=1#top"))
@@ -195,7 +207,10 @@ mod tests {
 
     #[test]
     fn bad_links_are_errors() {
-        assert!(resolve("freenet:alice/blog").is_err(), "a FreeNames name is not an id");
+        assert!(
+            resolve("freenet:alice/blog").is_err(),
+            "a FreeNames name is not an id"
+        );
         assert!(resolve("freenet:0OIl/x").is_err(), "not base58");
         assert!(resolve("/v1/contract/web/abc/").is_err());
         assert!(resolve("javascript:alert(1)").is_err());
@@ -207,11 +222,17 @@ mod tests {
     fn source_badge() {
         assert_eq!(
             source("https://github.com/freenet/river"),
-            Some(("https://github.com/freenet/river".into(), "freenet/river".into()))
+            Some((
+                "https://github.com/freenet/river".into(),
+                "freenet/river".into()
+            ))
         );
         assert_eq!(
             source("gitlab.com/group/sub/repo/"),
-            Some(("https://gitlab.com/group/sub/repo".into(), "group/sub/repo".into()))
+            Some((
+                "https://gitlab.com/group/sub/repo".into(),
+                "group/sub/repo".into()
+            ))
         );
         assert_eq!(source("javascript:alert(1)//x"), None);
         assert_eq!(source("github.com"), None);
@@ -222,7 +243,11 @@ mod tests {
     fn query_hash_roundtrip() {
         for q in ["freenet", "hello world", "a&b=c#d%e+f", "zürich 自由", ""] {
             let h = query_hash(q);
-            assert!(h[3..].bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.~%".contains(&b)));
+            assert!(
+                h[3..]
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.~%".contains(&b))
+            );
             assert_eq!(hash_query(&h).as_deref(), Some(q));
         }
         assert_eq!(hash_query("#q=hello+world").as_deref(), Some("hello world"));

@@ -80,7 +80,9 @@ pub struct ResolvedSite {
 
 fn author_vk() -> VerifyingKey {
     let mut bytes = [0u8; 32];
-    bs58::decode(AUTHOR_VK).onto(&mut bytes).expect("Delta author key is base58");
+    bs58::decode(AUTHOR_VK)
+        .onto(&mut bytes)
+        .expect("Delta author key is base58");
     VerifyingKey::from_bytes(&bytes).expect("Delta author key is an ed25519 key")
 }
 
@@ -91,7 +93,9 @@ fn resolver(floor: PointerFloor) -> PointerResolver {
 
 /// Pointer contract id derived from the author key and app id.
 pub fn site_pointer_id() -> String {
-    resolver(PointerFloor::never_resolved()).pointer_id().to_string()
+    resolver(PointerFloor::never_resolved())
+        .pointer_id()
+        .to_string()
 }
 
 /// Verifies the pointer contract's state against Delta's author key and `floor` and
@@ -109,9 +113,10 @@ pub fn resolve_site_pointer(pointer_state: &[u8], floor: PointerFloor) -> Result
         .ok_or_else(|| anyhow!("Delta pointer resolver produced no outcome"))?
         .map_err(|e| anyhow!("Delta site pointer {id}: {e}"))?;
     match &outcome {
-        PointerOutcome::Resolved(p) | PointerOutcome::Unchanged(p) => {
-            Ok(ResolvedSite { version: p.version(), code_hash: p.code_hash() })
-        }
+        PointerOutcome::Resolved(p) | PointerOutcome::Unchanged(p) => Ok(ResolvedSite {
+            version: p.version(),
+            code_hash: p.code_hash(),
+        }),
         other => bail!("Delta site pointer {id} did not resolve: {other:?}"),
     }
 }
@@ -128,11 +133,18 @@ pub fn site_id(prefix: &str, code_hash: &str) -> Result<String> {
         bail!("{prefix:?} is not a Delta site prefix");
     }
     let mut params = Vec::new();
-    ciborium::ser::into_writer(&SiteParameters { prefix: prefix.to_owned() }, &mut params)
-        .context("encoding Delta site params")?;
-    Ok(contract_id_from_code_hash_b58(code_hash, &Parameters::from(params))
-        .with_context(|| format!("code hash {code_hash:?} is not 32 bytes of base58"))?
-        .to_string())
+    ciborium::ser::into_writer(
+        &SiteParameters {
+            prefix: prefix.to_owned(),
+        },
+        &mut params,
+    )
+    .context("encoding Delta site params")?;
+    Ok(
+        contract_id_from_code_hash_b58(code_hash, &Parameters::from(params))
+            .with_context(|| format!("code hash {code_hash:?} is not 32 bytes of base58"))?
+            .to_string(),
+    )
 }
 
 /// The site prefix of a Delta hash route `#<prefix>[/<page id>[/<slug>]]` (Delta
@@ -166,7 +178,10 @@ pub fn scan_site_links(bytes: &[u8]) -> impl Iterator<Item = &str> {
 /// Delta's share link for a page: `freenet:<container>/#<prefix>/<page id>/<slug>`, the
 /// route Delta's UI builds (`ui/src/state.rs` `build_hash_route`).
 pub fn page_link(prefix: &str, page_id: PageId, title: &str) -> String {
-    format!("freenet:{CONTAINER_ID}/#{prefix}/{page_id}/{}", slugify(title))
+    format!(
+        "freenet:{CONTAINER_ID}/#{prefix}/{page_id}/{}",
+        slugify(title)
+    )
 }
 
 /// Delta's `ui/src/components/page_view.rs` `slugify` (LGPL-3.0).
@@ -197,8 +212,10 @@ pub fn extract_site(id: &str, code_hash: &str, state: &[u8]) -> Result<Extracted
     if derived != id {
         bail!("Delta site owner prefix {prefix} gives id {derived}, not {id}");
     }
-    st.verify(&SiteParameters { prefix: prefix.clone() })
-        .map_err(|e| anyhow!("Delta site state does not verify: {e}"))?;
+    st.verify(&SiteParameters {
+        prefix: prefix.clone(),
+    })
+    .map_err(|e| anyhow!("Delta site state does not verify: {e}"))?;
 
     let mut links = LinkSet::new(id);
     let mut sites = Vec::new();
@@ -210,7 +227,11 @@ pub fn extract_site(id: &str, code_hash: &str, state: &[u8]) -> Result<Extracted
         let (text, hash_routes) = markdown_text(&content);
         sites.extend(hash_routes);
         let title = normalize(&page.title);
-        let title = if title.is_empty() { normalize(&st.config.config.name) } else { title };
+        let title = if title.is_empty() {
+            normalize(&st.config.config.name)
+        } else {
+            title
+        };
         docs.push(Doc {
             item_key: page_id.to_string(),
             kind: DocKind::Page,
@@ -222,7 +243,10 @@ pub fn extract_site(id: &str, code_hash: &str, state: &[u8]) -> Result<Extracted
             noindex: false,
         });
     }
-    let mut ex = Extracted { docs, ..links.into_extracted() };
+    let mut ex = Extracted {
+        docs,
+        ..links.into_extracted()
+    };
     for p in sites {
         if !ex.delta_sites.contains(&p) {
             ex.delta_sites.push(p);
@@ -246,7 +270,11 @@ fn resolve_wiki_links(content: &str, st: &SiteState) -> String {
             }
             let inner = inner.trim();
             match inner.parse::<PageId>() {
-                Ok(id) => st.pages.get(&id).map(|p| p.title.clone()).unwrap_or_default(),
+                Ok(id) => st
+                    .pages
+                    .get(&id)
+                    .map(|p| p.title.clone())
+                    .unwrap_or_default(),
                 Err(_) => inner.to_owned(),
             }
         })
@@ -338,11 +366,22 @@ pub(crate) mod tests {
         let hash = current_hash();
         let params = {
             let mut b = Vec::new();
-            ciborium::ser::into_writer(&SiteParameters { prefix: "CRAJo2T4Hr".into() }, &mut b).unwrap();
+            ciborium::ser::into_writer(
+                &SiteParameters {
+                    prefix: "CRAJo2T4Hr".into(),
+                },
+                &mut b,
+            )
+            .unwrap();
             b
         };
-        let key = freenet_stdlib::prelude::ContractKey::from_params(&hash, Parameters::from(params)).unwrap();
-        assert_eq!(site_id("CRAJo2T4Hr", &hash).unwrap(), key.encoded_contract_id());
+        let key =
+            freenet_stdlib::prelude::ContractKey::from_params(&hash, Parameters::from(params))
+                .unwrap();
+        assert_eq!(
+            site_id("CRAJo2T4Hr", &hash).unwrap(),
+            key.encoded_contract_id()
+        );
         assert_ne!(
             site_id("CRAJo2T4Hr", &KNOWN_SITE_CODE_HASHES_B58[1]).unwrap(),
             key.encoded_contract_id()
@@ -373,8 +412,15 @@ pub(crate) mod tests {
     }
 
     /// A site signed like Delta's UI signs one, and its id under the current hash.
-    pub(crate) fn site_fixture(owner: &SigningKey, pages: &[(PageId, &str, &str)]) -> (String, Vec<u8>) {
-        let config = SiteConfig { version: 1, name: "Clover Garden".into(), description: "seeds".into() };
+    pub(crate) fn site_fixture(
+        owner: &SigningKey,
+        pages: &[(PageId, &str, &str)],
+    ) -> (String, Vec<u8>) {
+        let config = SiteConfig {
+            version: 1,
+            name: "Clover Garden".into(),
+            description: "seeds".into(),
+        };
         let mut st = SiteState::new(config, owner);
         for &(id, title, content) in pages {
             let page = Page::new(id, title.into(), content.into(), 1_700_000_000 + id, owner);
@@ -400,15 +446,26 @@ pub(crate) mod tests {
              [mail](freenet:{CONTAINER_ID}/#AmcVD92D3U) and freenet:{river}. \
              Code at https://github.com/Owner/Garden."
         );
-        let (id, state) = site_fixture(&owner, &[(1, "Home", &home), (2, "Plans", "Plant *tulips*.")]);
+        let (id, state) = site_fixture(
+            &owner,
+            &[(1, "Home", &home), (2, "Plans", "Plant *tulips*.")],
+        );
         let ex = extract_site(&id, &current_hash(), &state).unwrap();
 
         assert_eq!(ex.docs.len(), 2);
         let d = &ex.docs[0];
-        assert_eq!((d.item_key.as_str(), d.title.as_str(), d.kind), ("1", "Home", DocKind::Page));
+        assert_eq!(
+            (d.item_key.as_str(), d.title.as_str(), d.kind),
+            ("1", "Home", DocKind::Page)
+        );
         assert_eq!(d.link, format!("freenet:{CONTAINER_ID}/#{prefix}/1/home"));
         assert_eq!(d.ts, Some(1_700_000_001_000));
-        assert!(d.text.starts_with("Welcome See our plans and Plans or Missing Title."), "{}", d.text);
+        assert!(
+            d.text
+                .starts_with("Welcome See our plans and Plans or Missing Title."),
+            "{}",
+            d.text
+        );
         assert!(d.text.contains("a b cell two"), "{}", d.text);
         assert!(!d.text.contains("raw html"), "{}", d.text);
         assert!(!d.text.contains("[["), "{}", d.text);
@@ -416,7 +473,11 @@ pub(crate) mod tests {
 
         // Container links (scanned first), then relative `#<prefix>` links; never its own.
         assert_eq!(ex.delta_sites, ["AmcVD92D3U".to_owned(), other_prefix]);
-        let ids: Vec<_> = ex.discovered.iter().map(|d| (d.id.as_str(), d.candidate)).collect();
+        let ids: Vec<_> = ex
+            .discovered
+            .iter()
+            .map(|d| (d.id.as_str(), d.candidate))
+            .collect();
         assert_eq!(ids, [(CONTAINER_ID, false), (river, false)]);
         assert_eq!(ex.code_links, ["https://github.com/owner/garden"]);
 
@@ -434,14 +495,30 @@ pub(crate) mod tests {
 
         // A deleted page is gone; an empty or unclaimed state gives nothing.
         let mut st: SiteState = ciborium::de::from_reader(state.as_slice()).unwrap();
-        st.delete_page(&SignedPageDeletion::new(2, 1, &owner), &owner.verifying_key()).unwrap();
+        st.delete_page(
+            &SignedPageDeletion::new(2, 1, &owner),
+            &owner.verifying_key(),
+        )
+        .unwrap();
         let mut deleted = Vec::new();
         ciborium::ser::into_writer(&st, &mut deleted).unwrap();
-        assert_eq!(extract_site(&id, &current_hash(), &deleted).unwrap().docs.len(), 1);
-        assert_eq!(extract_site(&id, &current_hash(), &[]).unwrap(), Extracted::default());
+        assert_eq!(
+            extract_site(&id, &current_hash(), &deleted)
+                .unwrap()
+                .docs
+                .len(),
+            1
+        );
+        assert_eq!(
+            extract_site(&id, &current_hash(), &[]).unwrap(),
+            Extracted::default()
+        );
         let mut empty = Vec::new();
         ciborium::ser::into_writer(&SiteState::default(), &mut empty).unwrap();
-        assert_eq!(extract_site(&id, &current_hash(), &empty).unwrap(), Extracted::default());
+        assert_eq!(
+            extract_site(&id, &current_hash(), &empty).unwrap(),
+            Extracted::default()
+        );
     }
 
     /// Live: resolve Delta's pointer, find a Delta site through Atlas (pointer + index),
@@ -451,12 +528,21 @@ pub(crate) mod tests {
     #[ignore]
     async fn delta_live() {
         use crate::extract::atlas;
-        let node = crate::node::Node::new(crate::node::DEFAULT_URL, 1, std::time::Duration::from_secs(60));
+        let node = crate::node::Node::new(
+            crate::node::DEFAULT_URL,
+            1,
+            std::time::Duration::from_secs(60),
+        );
         let hash = match node.get(SITE_POINTER_ID, false).await.unwrap() {
             Some(pointer) => {
-                let r = resolve_site_pointer(&pointer.state, PointerFloor::never_resolved()).unwrap();
+                let r =
+                    resolve_site_pointer(&pointer.state, PointerFloor::never_resolved()).unwrap();
                 let hash = bs58::encode(r.code_hash).into_string();
-                println!("pointer v{} -> site code hash {hash} (known: {})", r.version, KNOWN_SITE_CODE_HASHES_B58.contains(&hash));
+                println!(
+                    "pointer v{} -> site code hash {hash} (known: {})",
+                    r.version,
+                    KNOWN_SITE_CODE_HASHES_B58.contains(&hash)
+                );
                 hash
             }
             None => {
@@ -465,15 +551,37 @@ pub(crate) mod tests {
             }
         };
 
-        let ap = node.get(atlas::INDEX_POINTER_ID, false).await.unwrap().expect("Atlas pointer not found");
-        let index_id = atlas::resolve_index_pointer(&ap.state, PointerFloor::never_resolved()).unwrap().index_id;
-        let index = node.get(&index_id, false).await.unwrap().expect("Atlas index not found").state;
+        let ap = node
+            .get(atlas::INDEX_POINTER_ID, false)
+            .await
+            .unwrap()
+            .expect("Atlas pointer not found");
+        let index_id = atlas::resolve_index_pointer(&ap.state, PointerFloor::never_resolved())
+            .unwrap()
+            .index_id;
+        let index = node
+            .get(&index_id, false)
+            .await
+            .unwrap()
+            .expect("Atlas index not found")
+            .state;
         let index = atlas::read_index(&index).unwrap();
-        println!("Atlas lists {} Delta sites: {:?}", index.delta_sites.len(), index.delta_sites);
-        let prefix = index.delta_sites.first().expect("Atlas lists no Delta site");
+        println!(
+            "Atlas lists {} Delta sites: {:?}",
+            index.delta_sites.len(),
+            index.delta_sites
+        );
+        let prefix = index
+            .delta_sites
+            .first()
+            .expect("Atlas lists no Delta site");
 
         let id = site_id(prefix, &hash).unwrap();
-        let fetched = node.get(&id, false).await.unwrap().expect("Delta site not found under the current hash");
+        let fetched = node
+            .get(&id, false)
+            .await
+            .unwrap()
+            .expect("Delta site not found under the current hash");
         let ex = extract_site(&id, &hash, &fetched.state).unwrap();
         let st: SiteState = ciborium::de::from_reader(fetched.state.as_slice()).unwrap();
         println!(
