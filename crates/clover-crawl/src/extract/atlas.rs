@@ -4,7 +4,8 @@
 //! descriptions and are not ours to republish. Every entry's contract id is followed,
 //! `app:<slug>/<resource>` locators are resolved to the app's container through the
 //! root-signed app registry in the same state, River rooms are handed to the River
-//! extractor as owner keys, and code-host URLs carried by an entry become sources.
+//! extractor as owner keys, Delta sites to the Delta extractor as site prefixes, and
+//! code-host URLs carried by an entry become sources.
 //!
 //! The index contract re-keys on every change to Atlas's `common/` or contract, so its
 //! id is never pinned: it is resolved through Atlas's signed pointer record
@@ -19,7 +20,7 @@ use freenet_migrate::pointer::{PointerFloor, PointerOutcome, PointerResolver};
 use freenet_stdlib::prelude::Parameters;
 
 use super::links::{is_contract_id, normalize_code_url};
-use super::{Discovered, Extracted};
+use super::{Discovered, Extracted, delta};
 
 /// Atlas's root verifying key (hex), the trust anchor for the pointer, the index's
 /// `key_auth` and its app registry. From Atlas's `FREENET.md`; it is also the owner key
@@ -78,6 +79,8 @@ pub struct AtlasIndex {
     pub sources: Vec<AtlasSource>,
     pub app_resources: Vec<AppResource>,
     pub rooms: Vec<RiverRoom>,
+    /// Prefixes of the Delta sites listed (`app:delta/<prefix>`).
+    pub delta_sites: Vec<String>,
 }
 
 /// The index contract named by a verified pointer record.
@@ -177,6 +180,7 @@ fn read_index_for(state: &[u8], params: &IndexParams) -> Result<AtlasIndex> {
     let mut sources = Vec::new();
     let mut app_resources = Vec::new();
     let mut rooms = Vec::new();
+    let mut delta_sites = Vec::new();
     for entry in st.live_entries() {
         let subject = entry.subject_id.as_str();
         match &entry.locator {
@@ -211,6 +215,14 @@ fn read_index_for(state: &[u8], params: &IndexParams) -> Result<AtlasIndex> {
                         rooms.push(room);
                     }
                 }
+                if app == delta::ATLAS_APP {
+                    if !delta::is_prefix(resource) {
+                        bail!("Atlas entry {subject}: Delta resource {resource:?} is not a site prefix");
+                    }
+                    if !delta_sites.contains(resource) {
+                        delta_sites.push(resource.clone());
+                    }
+                }
                 app_resources.push(AppResource {
                     app: app.clone(),
                     resource: resource.clone(),
@@ -224,6 +236,7 @@ fn read_index_for(state: &[u8], params: &IndexParams) -> Result<AtlasIndex> {
     out.sources = sources;
     out.app_resources = app_resources;
     out.rooms = rooms;
+    out.delta_sites = delta_sites;
     Ok(out)
 }
 
@@ -349,6 +362,7 @@ mod tests {
             [AtlasSource { contract_id: SITE.to_owned(), repo_url: "https://github.com/owner/repo".to_owned() }]
         );
         assert_eq!(index.rooms, [RiverRoom { owner_vk: OWNER.to_owned() }]);
+        assert_eq!(index.delta_sites, ["CRAJo2T4Hr"]);
         let river_suffix = format!("/?room={OWNER}");
         let mapped: Vec<_> = index
             .app_resources
@@ -394,6 +408,7 @@ mod tests {
             index.app_resources.iter().filter(|r| r.container_id.is_none()).count(),
             index.rooms.len()
         );
+        println!("  {} Delta sites", index.delta_sites.len());
         for d in index.extracted.discovered.iter().take(5) {
             println!("  discovered {}", d.id);
         }

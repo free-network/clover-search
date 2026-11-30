@@ -68,8 +68,8 @@ what = "River Official room (name and description only)"
 found_in = "River ui/src/short_handle.rs"
 
 # Pointer records that resolve current code hashes (not indexed). The crawler fetches the
-# River room pointer and the Atlas index pointer at the start of every run (the ids are
-# pinned in the extractors; a test checks they match these).
+# River room pointer, the Atlas index pointer and the Delta site pointer at the start of
+# every run (the ids are pinned in the extractors; a test checks they match these).
 [[pointer]]
 id = "Ai4VLoC2jGdhpcB2UU8VPo3efUoxjm1Ju9VKXqRC63Az"
 what = "River room contract"
@@ -81,6 +81,10 @@ what = "River chat delegate (not used by the crawler)"
 [[pointer]]
 id = "BwsKx5iDhjBJGDNAPtZbbC9f6twDAUrnb2Yh1D6Wng2K"
 what = "Atlas index contract (atlas.index-contract)"
+
+[[pointer]]
+id = "6a8ZBaFft9wVFd1mAWVRRZepXXrnQNzRCD5tqM71hBm5"
+what = "Delta site contract (delta.site-contract)"
 
 # Known source repos of apps (DESIGN.md "Code links and sources"; confidence high).
 [[source]]

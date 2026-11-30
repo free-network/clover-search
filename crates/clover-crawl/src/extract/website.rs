@@ -243,7 +243,7 @@ fn doc(contract_id: &str, path: &str, title: String, text: String, noindex: bool
     }
 }
 
-fn normalize(s: &str) -> String {
+pub(crate) fn normalize(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 

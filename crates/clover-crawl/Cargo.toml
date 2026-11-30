@@ -12,12 +12,15 @@ blake3 = "1.8.8"
 bs58 = "0.5"
 ciborium.workspace = true
 clover-index = { workspace = true, features = ["build"] }
+# Delta wire types (LGPL-3.0), pinned: site ids re-key on any change to them.
+delta-core = { git = "https://github.com/freenet/delta", rev = "bcf0f229faf0140a0121c53d24559a4db8996ae8" }
 ed25519-dalek = { version = "2.2", features = ["serde"] }
 freenet-migrate = "0.8"
 freenet-stdlib = { version = "0.12.2", features = ["net"] }
 futures = "0.3.34"
 getrandom = "0.3"
 hex = "0.4"
+pulldown-cmark = { version = "0.13", default-features = false }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 river-core = { version = "0.6.0", features = ["migration", "invitation"] }

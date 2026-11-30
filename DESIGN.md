@@ -114,12 +114,18 @@ field) makes the old index unreadable; `TextIndex::open` fails and says so.
 Rebuild with `clover-search reprocess --force`, offline.
 
 **Pointers.** At the start of every run the crawler GETs River's
-`river.room-contract` pointer and Atlas's `atlas.index-contract` pointer
-(their states are stored like any other contract's, kinds `river-pointer` and
-`atlas-pointer`). If either does not verify, the run stops: without the
-current code hashes, rooms and the Atlas index can't be classified. River's
-pointer is checked against the floor compiled into `river.rs`; Atlas's against
-the floor persisted from the last resolution.
+`river.room-contract` pointer, Atlas's `atlas.index-contract` pointer and
+Delta's `delta.site-contract` pointer (their states are stored like any other
+contract's, kinds `river-pointer`, `atlas-pointer` and `delta-pointer`). If
+one does not verify, the run stops: without the current code hashes, rooms,
+the Atlas index and Delta sites can't be classified. River's pointer is
+checked against the floor compiled into `river.rs`; Atlas's and Delta's
+against the floor persisted from the last resolution. Exception: a Delta
+pointer that has never been found (no stored state) falls back, with a
+warning, to the site code hash pinned in `delta.rs`. Delta signs its pointer
+records but publishes them by hand, and on 2026-11-30 the node could not find
+it; Delta's `FREENET.md` allows a baked-in hash only for a never-published
+pointer.
 
 **Crawled vs processed data.** These are kept apart, so processed data can
 be thrown away and rebuilt without re-crawling (user decision, 2026-11-30):
@@ -156,17 +162,18 @@ How it is implemented:
   registry in `crawl.sqlite`, `doc_ids(doc_id, contract_id, item_key)`, once
   per item key and never reused, and processing (crawl or reprocess) looks
   them up there. A doc that disappears and comes back keeps its id.
-* **Reprocess order:** the River and Atlas pointers (from their stored state),
-  then the `seeds.toml` River owners; then websites; the FreeNames registry;
-  zones; Freebird directories and inboxes; feeds; Atlas indexes; app-owned and
-  unknown contracts; River rooms last (an owner without stored params comes
+* **Reprocess order:** the River, Atlas and Delta pointers (from their stored
+  state; a Delta pointer never stored falls back to the pinned hash), then the
+  `seeds.toml` River owners; then websites; the FreeNames registry; zones;
+  Freebird directories and inboxes; feeds; Atlas indexes; app-owned, unknown
+  and Delta site contracts; River rooms last (an owner without stored params comes
   from invites anywhere). Each step goes by contract id. The `known` sources
   come from `seeds.toml` first; the `code-search` sources are derived from the
   cache at the end. Contracts whose extractor fails are logged and counted,
   as in the crawl. `reprocess` refuses a non-empty processed dir unless given
   `--force`, which deletes it. It writes to the crawl database only what
   processing always writes there: contracts it leads to are added to the
-  frontier, the Atlas pointer floor and the Atlas index seed.
+  frontier, the Atlas and Delta pointer floors and the Atlas index seed.
 * **Order-dependent results.** The crawl can see contracts in any order, and
   some derived values are not revisited when a later contract changes them:
   an app-owned doc's title uses the app's label (alias or site title) as it
@@ -204,7 +211,8 @@ How it is implemented:
 
 **Classification**, checked in this order:
 
-1. Known code hashes. For River, resolve its pointer records. For Freebird,
+1. Known code hashes. For River, Atlas and Delta, resolve their pointer
+   records (Atlas and Delta also keep their retired generations). For Freebird,
    hash its vendored wasm, current generation and the `_v1` live generation.
 2. State layout: anything with the web container layout is a website.
 3. Anything else is `unknown`.
@@ -221,7 +229,8 @@ How it is implemented:
 | **freebird directory** | Nothing | Each listing's `author` becomes feed and inbox keys. This is the main source of Freebird authors |
 | **freenames registry** | Nothing | Every claimed or pinned name's owner (the winning claim: lowest proof hash, pins first) → that persona's zone contract |
 | **freenames zone** | Nothing (records become **aliases**: the name `owner-name/record` is attached to the target contract and indexed with its docs) | Every record target. `freenet:<name>[/sub]` links in any content are resolved through the registry and zones |
-| **atlas index** | Nothing (Atlas's own summaries are not ours to republish) | Every entry's contract id |
+| **atlas index** | Nothing (Atlas's own summaries are not ours to republish) | Every entry's contract id; `app:river/<owner>` → room, `app:delta/<prefix>` → Delta site |
+| **delta site** | One `Page` doc per page: title, visible text of the page's markdown (GFM; raw HTML left out, `[[page]]` links as their text), `updated_at`. Link `freenet:EqJ5…/#<prefix>/<page id>/<slug>`, Delta's own share route | Links in titles and markdown (same patterns as websites); links into other Delta sites (`EqJ5…/#<prefix>` anywhere, relative `#<prefix>` in a page) → their site ids |
 | **app-owned** (code hash in the app map, see below) | Kind `App`. The state is decoded as JSON or CBOR, and JSON embedded in strings is walked too. A collection of records (the root, or the dominant nested collection) becomes **one doc per record**, at most 5000 per contract with 20 KB text each; anything else becomes one doc. The title is the app name plus the first title-like string; field names like title/name/subject are used as hints. If nothing decodes, UTF-8 text runs of 4+ words are used. The link is the app's site | Link patterns found in the state |
 | **unknown** | Nothing | Byte scan for the same link patterns as websites |
 
@@ -312,11 +321,27 @@ or through the node cache. Code hashes the app's JavaScript lists explicitly
 works for any app with no custom extractor. Quality varies, and a dedicated
 extractor replaces it where one exists.
 
-**Delta sites.** Delta sites are not separate contracts: every Delta site is
-served by the same container, `EqJ5…`, and addressed as `(app, resource)`
-(see Atlas's app registry). For now Delta is crawled as an ordinary website.
-Indexing individual Delta sites needs an extractor written against Delta's
-state format; it comes after the first release.
+**Delta sites** ([freenet/delta](https://github.com/freenet/delta),
+user decision 2026-11-30 to index them). Every Delta site is its own
+`site-contract` instance; the container `EqJ5…` is only the UI that shows
+them. A site is addressed by its *prefix*, the first 10 base58 chars of the
+owner's verifying key: the params are CBOR `SiteParameters { prefix }`, so the
+site id is `BLAKE3(site code hash ‖ params)`, derivable from a prefix alone.
+The UI routes to a site as `EqJ5…/#<prefix>[/<page id>[/<slug>]]`, and
+Atlas's `app:delta/<prefix>` resolves to that route. The state is CBOR
+`SiteState`: owner key, owner-signed config (name, description), owner-signed
+markdown pages and signed deletions. We depend on `delta-core` (LGPL-3.0, a git
+dependency pinned to a commit) for the types. The site contract re-keys on any
+change to Delta's `common/` or contract: the current code hash comes from
+Delta's `delta.site-contract` pointer (author key `54Rwkjvb…`, the web
+container's params), and the generation the pointer named at the pinned commit
+plus the retired ones in Delta's `legacy_contracts.toml` (C1–C10) are
+classified as Delta sites too. Prefixes found in Atlas, in links anywhere
+(`LinkSet` collects `EqJ5…/#<prefix>`) and in relative `#<prefix>` links in
+Delta pages become site ids under the current code hash. The extractor checks
+that the owner's prefix gives the contract's id under its code hash and that
+every signature verifies, else it fails. Nothing new is stored: the prefix
+comes from the state's owner key.
 
 **Opt-out.** A website opts out with `<meta name="robots" content="noindex">`
 in a page, or a `robots.txt` in its archive containing `Disallow: /`. A
@@ -554,6 +579,7 @@ indexed; fetched at the start of every run, see §3 "Pointers"):
 | `Ai4VLoC2jGdhpcB2UU8VPo3efUoxjm1Ju9VKXqRC63Az` | River `river.room-contract` |
 | `6qF2H5JRPBxbKC45UtPnzdDzyfsejYFW1UwDLGDU66mu` | River chat delegate (listed, not used) |
 | `BwsKx5iDhjBJGDNAPtZbbC9f6twDAUrnb2Yh1D6Wng2K` | Atlas `atlas.index-contract` (Atlas `FREENET.md`) |
+| `6a8ZBaFft9wVFd1mAWVRRZepXXrnQNzRCD5tqM71hBm5` | Delta `delta.site-contract` (Delta `FREENET.md`) |
 
 Known source repos (`[[source]]`, confidence high): River web container →
 `freenet/river`, Freebird web app → `skandragon/freenet-freebird`, FreeNames
@@ -594,7 +620,7 @@ contracts, but the node doesn't implement it yet.)
 4. `signed-shard-contract` in `~/freenet-shared`, plus `clover-search build` and
    `clover-search publish`.
 5. `clover-ui`, deployed with `deploy-tool`.
-6. Later: the Delta extractor, Atlas descriptor export, several indexers with
+6. Later: Atlas descriptor export, several indexers with
    a client-side trust list, prefix search.
 
 ## 10. Open questions
@@ -678,6 +704,28 @@ Smaller choices made during implementation and accepted in bulk
 * Targets are checked with FreeNames' loose `is_id`. Signatures are not
   verified; we only use the names as labels.
 * Two records pointing at the same target give that target both aliases.
+
+**Delta** (2026-11-30, awaiting approval)
+* `delta-core` is a git dependency pinned to `freenet/delta@bcf0f22`. It brings
+  a second `freenet-stdlib` (0.8.x, next to our 0.12) into the build.
+* Markdown is parsed with `pulldown-cmark` (GFM tables, strikethrough, task
+  lists, footnotes). Delta renders with `markdown-rs`, whose last release can
+  panic on malformed input (Delta pins a patched branch).
+* Raw HTML in a page is dropped from the text (Delta escapes it rather than
+  rendering it). `[[id|Display]]` is its display text, `[[id]]` the linked
+  page's title, `[[Title]]` the title.
+* A page with an empty title takes the site name. The site name and
+  description are not indexed otherwise, and there is no site-level doc.
+* Doc ts is the page's `updated_at` (seconds → ms); no author.
+* Atlas Delta resources and Delta links are enqueued under the current site
+  code hash only, not the retired ones (Delta's own UI probes those to migrate
+  a dormant site; we don't). Known prefixes are not stored, so after a Delta
+  re-key a site is found under its new id only once whatever links to it is
+  extracted again.
+* An Atlas `app:delta/` resource that is not a 10-char base58 prefix fails
+  the Atlas index, like a malformed River resource.
+* The C10 generation predates prefix params; its states fail the id check.
+* Delta sites are re-crawled daily, like websites.
 
 **Sources**
 * The directory threshold counts every contract whose cached first page of

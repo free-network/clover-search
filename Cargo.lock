@@ -490,13 +490,15 @@ dependencies = [
  "bs58",
  "ciborium",
  "clover-index",
+ "delta-core",
  "ed25519-dalek",
  "fn-atlas-common",
  "freenet-migrate",
- "freenet-stdlib",
+ "freenet-stdlib 0.12.2",
  "futures",
  "getrandom 0.3.4",
  "hex",
+ "pulldown-cmark",
  "regex",
  "reqwest",
  "river-core",
@@ -557,7 +559,7 @@ dependencies = [
  "clover-index",
  "dioxus",
  "ed25519-dalek",
- "freenet-stdlib",
+ "freenet-stdlib 0.12.2",
  "futures",
  "js-sys",
  "serde",
@@ -965,6 +967,21 @@ name = "datasketches"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "11c0bd7d22989969a619bae09147b992a6aa7f31dd4f9d9af6345f533744781f"
+
+[[package]]
+name = "delta-core"
+version = "0.1.0"
+source = "git+https://github.com/freenet/delta?rev=bcf0f229faf0140a0121c53d24559a4db8996ae8#bcf0f229faf0140a0121c53d24559a4db8996ae8"
+dependencies = [
+ "blake3",
+ "bs58",
+ "ciborium",
+ "ed25519-dalek",
+ "freenet-scaffold",
+ "freenet-scaffold-macro",
+ "freenet-stdlib 0.8.5",
+ "serde",
+]
 
 [[package]]
 name = "der"
@@ -1724,6 +1741,17 @@ dependencies = [
 
 [[package]]
 name = "freenet-macros"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d26e5c6bee9ffa0e2683bc8b41a7bd9f1e57e7fd49ac4f6ae433e5a82e9006df"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "freenet-macros"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "033a1d7ad74d3429a7e404ef0a478d5189087dd3fd99d813951776c2923b183e"
@@ -1744,7 +1772,7 @@ dependencies = [
  "ciborium",
  "ed25519-dalek",
  "freenet-scaffold",
- "freenet-stdlib",
+ "freenet-stdlib 0.12.2",
  "serde",
  "serde_with",
 ]
@@ -1783,6 +1811,30 @@ dependencies = [
 
 [[package]]
 name = "freenet-stdlib"
+version = "0.8.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b62aeba7634d1ae5c2d02f78db33ee40442511858275be5be2099d24a13b2559"
+dependencies = [
+ "bincode",
+ "blake3",
+ "bs58",
+ "byteorder",
+ "bytes",
+ "chrono",
+ "flatbuffers",
+ "freenet-macros 0.2.0",
+ "futures",
+ "semver",
+ "serde",
+ "serde_json",
+ "serde_with",
+ "thiserror 2.0.21",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "freenet-stdlib"
 version = "0.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d8373521ac2407fbd14502b69da90d54b6e799ac94224c144289bf740c8ed6c0"
@@ -1794,7 +1846,7 @@ dependencies = [
  "bytes",
  "chrono",
  "flatbuffers",
- "freenet-macros",
+ "freenet-macros 0.3.2",
  "futures",
  "js-sys",
  "semver",
@@ -3287,6 +3339,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "pulldown-cmark"
+version = "0.13.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3db2be46835f013dd3f4fa7f5f7402c537787b54ebb6fe2b94bbdd7e2669bb7b"
+dependencies = [
+ "bitflags 2.13.2",
+ "memchr",
+ "unicase",
+]
+
+[[package]]
 name = "quinn"
 version = "0.11.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3584,7 +3647,7 @@ dependencies = [
  "freenet-migrate-build",
  "freenet-scaffold",
  "freenet-scaffold-macro",
- "freenet-stdlib",
+ "freenet-stdlib 0.12.2",
  "serde",
 ]
 
@@ -4027,7 +4090,7 @@ version = "0.1.0"
 source = "git+https://github.com/free-network/freenet-shared#28cfc92b7600d0ad865a1e54d68b37358332fa84"
 dependencies = [
  "ed25519-dalek",
- "freenet-stdlib",
+ "freenet-stdlib 0.12.2",
 ]
 
 [[package]]
