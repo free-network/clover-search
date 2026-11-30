@@ -110,6 +110,25 @@ current code hashes, rooms and the Atlas index can't be classified. River's
 pointer is checked against the floor compiled into `river.rs`; Atlas's against
 the floor persisted from the last resolution.
 
+**Crawled vs processed data.** These are kept apart, so processed data can
+be thrown away and rebuilt without re-crawling (user decision, 2026-11-30):
+* `data/crawl/` holds the **original** data and is never derived:
+  * `crawl.sqlite`: the frontier and schedule, fetch status and back-off,
+    state and code hashes, contract params, seeds, pointer floors, and raw
+    GitHub code-search responses
+  * `blobs/`: raw state and wasm
+* `data/processed/` holds everything **derived** by classification and
+  extraction:
+  * `processed.sqlite`: docs, edges, aliases, code links, the app map,
+    sources, Freebird authors, River rooms and FreeNames labels
+  * `index/`: tantivy
+* `clover-search reprocess` rebuilds `data/processed/` from `data/crawl/`
+  with no network access. Websites go first, so the app map exists before
+  app-owned contracts are classified. Deleting `data/processed/` and running
+  `reprocess` must give the same result as the original crawl.
+* Build outputs (`data/build/`, `build.sqlite`) are derived from processed
+  data and are disposable too.
+
 **Fetching.**
 
 * All requests go through our node's WS API via `freenet-stdlib`'s `WebApi`.
