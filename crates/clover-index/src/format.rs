@@ -10,10 +10,15 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use xxhash_rust::xxh3::xxh3_64;
 
-/// At most this many postings are kept per term (K in DESIGN §5).
-pub const MAX_POSTINGS: usize = 1000;
+/// Postings per piece of a term's list (DESIGN §5): a term entry in its term shard
+/// holds the first this many, and each continuation chunk shard
+/// ([`chunk_shard_name`]) the next this many. Every posting is kept; a term with no
+/// more than this many postings is answered by its term shard alone.
+pub const CHUNK_POSTINGS: usize = 8192;
 
-/// Decompressed payloads larger than this are rejected (state cap is 50 MiB).
+/// Decompressed payloads larger than this are rejected (state cap is 50 MiB). Shards
+/// are far smaller: the builder keeps every compressed shard under its hard maximum,
+/// and a term's postings beyond [`CHUNK_POSTINGS`] go to chunk shards.
 pub const MAX_DECODED: u64 = 64 << 20;
 
 pub const MANIFEST_SHARD: &str = "manifest";
@@ -24,8 +29,11 @@ pub const MANIFEST_SHARD: &str = "manifest";
 /// and a doc-local proxy, and BM25 is computed at query time (DESIGN §4). 3: adds the
 /// prefix shards `p/<i>` (completions for prefix search) and their manifest entries. 4:
 /// adds the source-app table [`Manifest::apps`], each doc's app ([`Factors::app`]) and
-/// the synthetic type terms ([`crate::type_term`]) for `type:` searches.
-pub const FORMAT_VERSION: u32 = 4;
+/// the synthetic type terms ([`crate::type_term`]) for `type:` searches. 5: every
+/// posting is kept (no cut to the best 1000), postings are in doc-id order, a term's
+/// list beyond [`CHUNK_POSTINGS`] continues in chunk shards `tc/<hash>/<k>`
+/// ([`ChunkShard`], [`TermEntry::chunks`]), and prefix shards list every completion.
+pub const FORMAT_VERSION: u32 = 5;
 
 /// Format version of a manifest that predates the `format_version` field.
 fn format_version_1() -> u32 {
@@ -46,6 +54,12 @@ pub fn factor_shard_name(k: u32) -> String {
 
 pub fn prefix_shard_name(i: u32) -> String {
     format!("p/{i}")
+}
+
+/// Continuation chunk `k` (1-based) of `term`'s postings: `tc/<xxh3(term), 16 hex
+/// digits>/<k>`. Its generation is [`TermEntry::chunks`]`[k - 1]`.
+pub fn chunk_shard_name(term: &str, k: u32) -> String {
+    format!("tc/{:016x}/{k}", xxh3_64(term.as_bytes()))
 }
 
 /// Term shard holding `term`. `n` is `Manifest::n_term_shards` (non-zero).
@@ -208,9 +222,52 @@ pub struct TermShard {
 /// not on corpus-wide statistics, so it changes only when one of those docs does.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TermEntry {
-    /// Number of indexed docs containing the term (counted before truncation to
-    /// [`MAX_POSTINGS`]).
+    /// Number of indexed docs containing the term: the postings here plus those of its
+    /// chunks.
     pub df: u32,
+    /// The first [`CHUNK_POSTINGS`] postings (all of them for most terms).
+    pub postings: Postings,
+    /// One entry per continuation chunk shard ([`chunk_shard_name`]`(term, k)` for
+    /// `k = 1..=chunks.len()`): the generation that chunk carries. Empty when the
+    /// postings above are all of them.
+    pub chunks: Vec<u64>,
+}
+
+/// A term's entry and its continuation chunks for all its `postings`: the first
+/// [`CHUNK_POSTINGS`] in the entry, the rest in chunks `1..`, every generation (the
+/// chunks' and the entry's record of them) set to `generation`. `df` is the number of
+/// postings.
+pub fn split_term(term: &str, postings: Postings, generation: u64) -> (TermEntry, Vec<ChunkShard>) {
+    let df = u32::try_from(postings.len()).expect("doc ids are u32, so a term's df fits");
+    let mut pieces = postings.into_chunks().into_iter();
+    let first = pieces.next().expect("into_chunks gives at least one piece");
+    let chunks: Vec<ChunkShard> = pieces
+        .zip(1..)
+        .map(|(postings, k)| ChunkShard {
+            generation,
+            term: term.to_owned(),
+            k,
+            postings,
+        })
+        .collect();
+    let entry = TermEntry {
+        df,
+        postings: first,
+        chunks: vec![generation; chunks.len()],
+    };
+    (entry, chunks)
+}
+
+/// A continuation of one term's postings (DESIGN §5), `tc/<hash>/<k>`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChunkShard {
+    /// Generation in which this shard's content last changed.
+    pub generation: u64,
+    /// The term, so a reader can check the shard is the one it asked for.
+    pub term: String,
+    /// Its number `k`, 1-based.
+    pub k: u32,
+    /// Postings `k·CHUNK_POSTINGS ..` of the term's doc-id-ordered list.
     pub postings: Postings,
 }
 
@@ -225,24 +282,44 @@ pub struct Posting {
     pub proxy: u16,
 }
 
-/// Postings sorted by proxy descending, then doc id ascending, at most
-/// [`MAX_POSTINGS`]. On the wire doc ids are deltas from the previous entry (signed,
-/// since ids restart at each proxy step), and `tf`s and proxies are byte strings of
-/// big-endian `u16`s; CBOR's integer encoding makes the small deltas varint-sized.
+/// Postings sorted by doc id ascending. On the wire doc ids are deltas from the previous
+/// entry (signed; a writer only produces positive ones), and `tf`s and proxies are byte
+/// strings of big-endian `u16`s; CBOR's integer encoding makes the small deltas
+/// varint-sized.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "PostingsWire", into = "PostingsWire")]
 pub struct Postings(Vec<Posting>);
 
 impl Postings {
-    /// Sorts into posting order and keeps the best [`MAX_POSTINGS`].
+    /// Sorts into posting order (doc id). Every posting is kept.
     pub fn new(mut postings: Vec<Posting>) -> Self {
-        postings.sort_unstable_by(|a, b| b.proxy.cmp(&a.proxy).then(a.doc.cmp(&b.doc)));
-        postings.truncate(MAX_POSTINGS);
+        postings.sort_unstable_by_key(|p| p.doc);
         Self(postings)
     }
 
     pub fn as_slice(&self) -> &[Posting] {
         &self.0
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Split into the pieces of [`CHUNK_POSTINGS`] a term is stored in: the first for
+    /// its [`TermEntry`], the rest for its chunk shards. At least one (empty if there
+    /// are no postings).
+    pub fn into_chunks(self) -> Vec<Postings> {
+        if self.0.is_empty() {
+            return vec![Postings::default()];
+        }
+        self.0
+            .chunks(CHUNK_POSTINGS)
+            .map(|c| Postings(c.to_vec()))
+            .collect()
     }
 }
 
@@ -303,8 +380,8 @@ impl TryFrom<PostingsWire> for Postings {
 }
 
 /// Completions for prefix search (DESIGN §5): each prefix key ([`crate::prefix_key`])
-/// → up to [`crate::MAX_COMPLETIONS`] index terms starting with it, most frequent
-/// (highest `df`) first, ties by term. Built by [`crate::completion_table`].
+/// → every index term starting with it, most frequent (highest `df`) first, ties by
+/// term. Built by [`crate::completion_table`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PrefixShard {
     /// Generation in which this shard's content last changed.
@@ -454,8 +531,8 @@ pub enum DecodeError {
 #[cfg(feature = "build")]
 pub const ZSTD_LEVEL: i32 = 19;
 
-/// Serialize a shard payload ([`Manifest`], [`TermShard`], [`FactorShard`],
-/// [`DocShard`] or [`PrefixShard`]) with the native C zstd at [`ZSTD_LEVEL`]. Builder only
+/// Serialize a shard payload ([`Manifest`], [`TermShard`], [`ChunkShard`],
+/// [`FactorShard`], [`DocShard`] or [`PrefixShard`]) with the native C zstd at [`ZSTD_LEVEL`]. Builder only
 /// (feature `build`); [`decode`] reads it with pure-Rust ruzstd.
 #[cfg(feature = "build")]
 pub fn encode<T: Serialize>(payload: &T) -> Vec<u8> {
@@ -619,33 +696,64 @@ mod tests {
         assert_eq!(
             postings.as_slice(),
             [
+                posting(0, u16::MAX, 1),
                 posting(3, 2, 60_000),
-                posting(900, 3, 60_000),
-                posting(7, 4, 300),
                 posting(5, 1, 10),
+                posting(7, 4, 300),
+                posting(900, 3, 60_000),
                 posting(4_000_000_000, 1, 10),
-                posting(0, u16::MAX, 1)
             ]
         );
         let shard = TermShard {
             generation: 7,
             terms: BTreeMap::from([
-                ("freenet".into(), TermEntry { df: 1234, postings }),
+                (
+                    "freenet".into(),
+                    TermEntry {
+                        df: 1234,
+                        postings: postings.clone(),
+                        chunks: vec![3, 7],
+                    },
+                ),
                 ("empty".into(), TermEntry::default()),
             ]),
         };
         assert_eq!(decode::<TermShard>(&encode(&shard)).unwrap(), shard);
+        let chunk = ChunkShard {
+            generation: 3,
+            term: "freenet".into(),
+            k: 1,
+            postings,
+        };
+        assert_eq!(decode::<ChunkShard>(&encode(&chunk)).unwrap(), chunk);
     }
 
+    /// Every posting is kept, however many; split into chunks they reassemble exactly.
     #[test]
-    fn postings_truncate_to_k() {
-        let p = Postings::new(
-            (0..1500)
-                .map(|d| posting(d, 1, (d % 1200) as u16))
-                .collect(),
+    fn postings_keep_all_and_chunk_exactly() {
+        let n = 2 * CHUNK_POSTINGS + 5;
+        let all: Vec<Posting> = (0..n as u32)
+            .rev()
+            .map(|d| posting(d * 3, 1, (d % 1200) as u16))
+            .collect();
+        let p = Postings::new(all.clone());
+        assert_eq!(p.len(), n);
+        let chunks = p.clone().into_chunks();
+        assert_eq!(
+            chunks.iter().map(Postings::len).collect::<Vec<_>>(),
+            [CHUNK_POSTINGS, CHUNK_POSTINGS, 5]
         );
-        assert_eq!(p.as_slice().len(), MAX_POSTINGS);
-        assert_eq!(p.as_slice()[0], posting(1199, 1, 1199));
+        let joined: Vec<Posting> = chunks
+            .iter()
+            .flat_map(|c| c.as_slice().iter().copied())
+            .collect();
+        assert_eq!(joined, p.as_slice());
+        let mut sorted = all;
+        sorted.sort_by_key(|q| q.doc);
+        assert_eq!(joined, sorted);
+        assert_eq!(Postings::default().into_chunks(), [Postings::default()]);
+        let one = Postings::new(vec![posting(1, 1, 1)]);
+        assert_eq!(one.clone().into_chunks(), [one]);
     }
 
     #[cfg(feature = "build")]
@@ -821,6 +929,10 @@ mod tests {
         assert_eq!(factor_shard_of(37, 4), 1);
         assert_eq!(factor_shard_name(1), "f/1");
         assert_eq!(prefix_shard_name(2), "p/2");
+        let c = chunk_shard_name("freenet", 2);
+        assert!(c.starts_with("tc/") && c.ends_with("/2") && c.len() == 3 + 16 + 2);
+        assert_ne!(c, chunk_shard_name("freenets", 2));
+        assert_ne!(c, chunk_shard_name("freenet", 1));
         assert!((0..1000).all(|i| prefix_shard_of(&i.to_string(), 4) < 4));
     }
 }

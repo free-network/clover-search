@@ -255,6 +255,42 @@ main { flex: 1; }
 
 .results { list-style: none; margin: 0.5rem 0 1.5rem; padding: 0; }
 
+.result-count { color: var(--muted); font-size: 0.88rem; margin: 0.6rem 0 0; }
+
+/* ---- pagination ---- */
+
+.pager ul {
+  list-style: none;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  gap: 0.35rem;
+  margin: 0 0 1.5rem;
+  padding: 0;
+}
+.pager a, .pager .current, .pager .gap, .pager .disabled {
+  display: inline-block;
+  min-width: 2.2rem;
+  padding: 0.3rem 0.6rem;
+  border-radius: 999px;
+  text-align: center;
+  font-size: 0.9rem;
+}
+.pager a {
+  background: var(--card);
+  border: 1px solid var(--card-border);
+  text-decoration: none;
+}
+.pager a:hover { background: var(--red-soft); color: var(--red-strong); }
+.pager .current {
+  background: var(--leaf-dark);
+  color: #fff;
+  font-weight: 700;
+}
+.pager .gap { min-width: 1rem; padding: 0.3rem 0; color: var(--muted); }
+.pager .disabled { color: var(--muted); border: 1px solid var(--card-border); opacity: 0.6; }
+
 .result {
   display: grid;
   grid-template-columns: 1.25rem 1fr;

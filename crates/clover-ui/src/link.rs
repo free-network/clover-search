@@ -1,5 +1,5 @@
-//! Turning index data into things a browser can open, and the `#q=…&idx=…`
-//! URL hash.
+//! Turning index data into things a browser can open, and the
+//! `#q=…&p=…&idx=…` URL hash.
 
 /// Where a result's link goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,14 +90,18 @@ pub fn query_hash(q: &str) -> String {
     format!("#q={}", encode(q))
 }
 
-/// The URL hash for a query and the trust list's `idx=` value (DESIGN §6
-/// "Several indexes"): `#q=…&idx=…`, leaving out an empty part, `#` if both are.
-pub fn state_hash(q: &str, idx: Option<&str>) -> String {
+/// The URL hash for a query, its results page (1-based) and the trust list's
+/// `idx=` value (DESIGN §6 "Several indexes"): `#q=…&p=…&idx=…`, leaving out an
+/// empty part and page 1 (and the page when there is no query), `#` if all are.
+pub fn state_hash(q: &str, page: usize, idx: Option<&str>) -> String {
     let mut hash = if q.is_empty() {
         "#".to_owned()
     } else {
         query_hash(q)
     };
+    if !q.is_empty() && page > 1 {
+        hash += &format!("&p={page}");
+    }
     if let Some(idx) = idx {
         hash += if q.is_empty() { "idx=" } else { "&idx=" };
         hash += idx;
@@ -124,6 +128,15 @@ pub fn is_help(hash: &str) -> bool {
 /// space). `None` if there is no `q=`.
 pub fn hash_query(hash: &str) -> Option<String> {
     hash_param(hash, "q").map(decode)
+}
+
+/// The results page in a URL hash (`p=`, 1-based): 1 if there is none or it
+/// isn't a positive number.
+pub fn hash_page(hash: &str) -> usize {
+    hash_param(hash, "p")
+        .and_then(|p| p.parse::<usize>().ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(1)
 }
 
 /// The raw (still encoded) value of `key=` in a URL hash.
@@ -296,14 +309,35 @@ mod tests {
 
     #[test]
     fn state_hash_parts() {
-        assert_eq!(state_hash("", None), "#");
-        assert_eq!(state_hash("a b", None), "#q=a%20b");
-        assert_eq!(state_hash("", Some("X,Y")), "#idx=X,Y");
-        let h = state_hash("a&b", Some("X:l%2C"));
+        assert_eq!(state_hash("", 1, None), "#");
+        assert_eq!(state_hash("a b", 1, None), "#q=a%20b");
+        assert_eq!(state_hash("", 1, Some("X,Y")), "#idx=X,Y");
+        let h = state_hash("a&b", 1, Some("X:l%2C"));
         assert_eq!(h, "#q=a%26b&idx=X:l%2C");
         assert_eq!(hash_query(&h).as_deref(), Some("a&b"));
         assert_eq!(hash_param(&h, "idx"), Some("X:l%2C"));
         assert_eq!(hash_param("#q=1", "idx"), None);
+    }
+
+    /// The page goes into the hash with the query and the trust list, and
+    /// comes back out; page 1 (a new query) is the hash without `p=`.
+    #[test]
+    fn page_in_the_hash() {
+        let h = state_hash("p=2 & more", 3, Some("X:l"));
+        assert_eq!(h, "#q=p%3D2%20%26%20more&p=3&idx=X:l");
+        assert_eq!(hash_page(&h), 3);
+        assert_eq!(hash_query(&h).as_deref(), Some("p=2 & more"));
+        assert_eq!(hash_param(&h, "idx"), Some("X:l"));
+        // A new query starts on page 1: no `p=`, read back as 1.
+        let fresh = state_hash("other", 1, Some("X:l"));
+        assert!(!fresh.contains("&p="));
+        assert_eq!(hash_page(&fresh), 1);
+        // No query, no page.
+        assert_eq!(state_hash("", 4, None), "#");
+        for bad in ["#q=a&p=0", "#q=a&p=-1", "#q=a&p=x", "#q=a&p=", "#q=a"] {
+            assert_eq!(hash_page(bad), 1, "{bad}");
+        }
+        assert_eq!(hash_page("#p=12&q=a"), 12);
     }
 
     #[test]

@@ -137,9 +137,13 @@ enum Command {
     Query {
         #[arg(required = true)]
         terms: Vec<String>,
-        /// Search a `clover-search build` output instead, ranked exactly like the UI.
+        /// Search a `clover-search build` output instead, ranked exactly like the UI,
+        /// and print one page of 20 results and the total.
         #[arg(long)]
         built: Option<PathBuf>,
+        /// With `--built`: the page to print (1-based).
+        #[arg(long, default_value_t = 1, requires = "built")]
+        page: usize,
     },
     /// Bring the processed dir up to date from the crawl dir, offline (no node needed):
     /// re-classify and re-extract the contracts processed by an older classifier or
@@ -489,8 +493,9 @@ async fn main() -> Result<()> {
         Command::Query {
             terms,
             built: Some(dir),
+            page,
         } => {
-            let r = clover_crawl::build::query_built(dir, &terms.join(" "), 10, unix_ms())?;
+            let r = clover_crawl::build::query_built(dir, &terms.join(" "), *page, unix_ms())?;
             if r.stale {
                 println!("(index updating: shards from different generations)");
             }
@@ -502,9 +507,13 @@ async fn main() -> Result<()> {
                     r.known_types.join(", ")
                 );
             }
-            if r.hits.is_empty() {
-                println!("no results");
-            }
+            println!(
+                "{} result{}, page {} of {}",
+                r.total,
+                if r.total == 1 { "" } else { "s" },
+                r.page,
+                r.pages
+            );
             for h in r.hits {
                 println!(
                     "{:7.3}  {}\n         {}\n         {}",
@@ -563,7 +572,9 @@ async fn main() -> Result<()> {
             )
             .await?
         }
-        Command::Query { terms, built: None } => {
+        Command::Query {
+            terms, built: None, ..
+        } => {
             let hits = open_index(&cli)?.query(&terms.join(" "), 10)?;
             if hits.is_empty() {
                 println!("no results");

@@ -36,7 +36,7 @@ const DAY: i64 = 24 * HOUR;
 const BACKOFF_BASE: i64 = 10 * 60;
 const BACKOFF_MAX: i64 = 7 * DAY;
 /// A candidate the node couldn't find is retried this often, indefinitely.
-const DROPPED_RETRY: i64 = 7 * DAY;
+const DROPPED_RETRY: i64 = 30 * DAY;
 
 static REGISTRY_ID: LazyLock<String> = LazyLock::new(freenames::registry_id);
 
@@ -787,7 +787,7 @@ impl<'a> Crawler<'a> {
             Err(e) => return self.fail(&due, now, &format!("fetch failed: {e:#}")),
             Ok(None) if matches!(due.status, Status::Candidate | Status::Dropped) => {
                 self.stats.dropped += 1;
-                info!(%id, "candidate not found; dropped, retried in a week");
+                info!(%id, "candidate not found; dropped, retried in a month");
                 return self.store.drop_candidate(id, now + DROPPED_RETRY);
             }
             Ok(None) => return self.fail(&due, now, &"node could not find the contract"),

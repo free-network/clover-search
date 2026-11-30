@@ -1,10 +1,15 @@
 //! Shard counts (DESIGN §5): powers of two, chosen so the p95 compressed shard size
-//! is at most [`P95_LIMIT`], never smaller than the previous build's count.
+//! is at most [`P95_LIMIT`] and the largest at most [`MAX_SHARD_BYTES`], never smaller
+//! than the previous build's count.
 
 use anyhow::{Result, bail};
 
 /// Target for the 95th-percentile compressed shard size.
 pub const P95_LIMIT: usize = 512 * 1024;
+
+/// Hard maximum for any compressed shard, well under the ~1 MB a Freenet contract
+/// state can practically hold.
+pub const MAX_SHARD_BYTES: usize = 768 * 1024;
 
 /// Refuse to grow past this many shards of one kind; reaching it means a single shard
 /// can't get under the limit (or a bug), not a big corpus.
@@ -22,7 +27,8 @@ pub fn p95(sizes: &[usize]) -> usize {
 }
 
 /// Smallest power of two `n >= prev` (`prev` 0 means no previous build) whose shards,
-/// as produced by `encode(n)`, have p95 size ≤ `limit`. Returns `n` and those shards.
+/// as produced by `encode(n)`, have p95 size ≤ `limit` and none larger than
+/// [`MAX_SHARD_BYTES`]. Returns `n` and those shards.
 pub fn choose_count<T: AsRef<[u8]>>(
     prev: u32,
     limit: usize,
@@ -38,12 +44,14 @@ pub fn choose_count<T: AsRef<[u8]>>(
             bail!("encoder produced {} shards for count {n}", shards.len());
         }
         let sizes: Vec<usize> = shards.iter().map(|s| s.as_ref().len()).collect();
-        if p95(&sizes) <= limit {
+        let max = sizes.iter().copied().max().unwrap_or(0);
+        if p95(&sizes) <= limit && max <= MAX_SHARD_BYTES {
             return Ok((n, shards));
         }
         if n >= MAX_SHARDS {
             bail!(
-                "p95 shard size {} > {limit} bytes even with {n} shards",
+                "p95 shard size {} > {limit} or largest {max} > {MAX_SHARD_BYTES} bytes \
+                 even with {n} shards",
                 p95(&sizes)
             );
         }
@@ -90,6 +98,19 @@ mod tests {
         // And it still grows when needed.
         assert_eq!(choose_count(8, 100, even(1000)).unwrap().0, 16);
         assert!(choose_count(6, 100, even(10)).is_err());
+    }
+
+    #[test]
+    fn largest_shard_is_bounded() {
+        // One outlier shard: from 32 shards on p95 ignores it, but it stays above the
+        // hard maximum until there are 128.
+        let skewed = |n: u32| -> Result<Vec<Vec<u8>>> {
+            let big = MAX_SHARD_BYTES * 64 / n as usize;
+            Ok((0..n)
+                .map(|i| vec![0; if i == 0 { big + 1 } else { 1 }])
+                .collect())
+        };
+        assert_eq!(choose_count(0, P95_LIMIT, skewed).unwrap().0, 128);
     }
 
     #[test]

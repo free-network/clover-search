@@ -47,6 +47,12 @@ pub fn query_prefix(q: &str) -> Option<String> {
         .then(|| word.to_owned())
 }
 
+/// The unfinished last word a search expands: [`query_prefix`] when it has at least
+/// [`crate::EXPAND_MIN_CHARS`] chars.
+pub fn expansion_prefix(q: &str) -> Option<String> {
+    query_prefix(q).filter(|w| w.chars().count() >= crate::EXPAND_MIN_CHARS)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -67,6 +73,10 @@ mod tests {
         assert_eq!(query_prefix("search f"), None);
         assert_eq!(query_prefix("自由"), None);
         assert_eq!(query_prefix(""), None);
+        // Searches expand only from 3 chars; autocomplete starts at 2.
+        assert_eq!(query_prefix("fr").as_deref(), Some("fr"));
+        assert_eq!(expansion_prefix("fr"), None);
+        assert_eq!(expansion_prefix("fre").as_deref(), Some("fre"));
     }
 
     #[test]

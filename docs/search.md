@@ -7,7 +7,8 @@ footer (`#help` in the address).
 ## Words
 
 * Type words, for example `freenet search`. Every result has all or some of
-  them. Results are ranked by **BM25**, a standard relevance score: rare words
+  them, and **every** doc that has one of them is found: nothing is cut off,
+  however common the word. Results are ranked by **BM25**, a standard relevance score: rare words
   count more, and a short doc counts more than a long one with the same
   matches. That score is multiplied by the doc's **PageRank** (contracts that
   many others link to rank higher), and peeps by their **freshness** (a peep's
@@ -21,15 +22,17 @@ footer (`#help` in the address).
 ## Unfinished words
 
 * While you type, the **last word** is also matched as the beginning of a
-  longer word: `freen` finds `freenet`. Its completions count half as much as
-  a word you typed in full.
+  longer word: `freen` finds `freenet`, and every other word starting with
+  `freen`. Its completions count half as much as a word you typed in full.
+  This starts at **3 letters**: a shorter last word (`fr`) is matched as typed
+  (suggestions still show from 2 letters).
 * A **space at the end** finishes the word: `freen ` (with a space) looks for
   the word `freen` only. Choosing a suggestion adds that space for you.
 
 ## Suggestions
 
-* After a short pause the list under the box suggests completions of the last
-  word, most common first. They are index terms, so they may look stemmed
+* After a short pause the list under the box suggests the ten most common
+  completions of the last word (the search itself uses all of them). They are index terms, so they may look stemmed
   (`librari` for `library`).
 * **↓** / **↑** move through the list, **Enter** chooses (with nothing
   highlighted it searches what you typed), **Esc** closes it. Clicking a
@@ -42,14 +45,14 @@ footer (`#help` in the address).
 * Several `type:` filters are OR-ed: `type:peep type:room freenet` finds peeps
   or rooms. A `-type:` always wins: `type:asocial -type:peep` is asocial docs
   that are not comments.
-* `type:` alone, without words, lists the best docs of that type (by PageRank
-  and freshness): `type:asocial`, `type:room`.
+* `type:` alone, without words, lists every doc of that type, best first (by
+  PageRank and freshness): `type:asocial`, `type:room`.
 * After `type:` the suggestions list the types the index knows.
 * Every active filter shows as a chip under the box; its **×** removes it.
 * A type the index doesn't know shows an "unknown type" notice with the list
   of valid types.
-* Only the docs the words find first (the best 200 candidates) are filtered,
-  so a filter on a very common word can miss a rarer match: add another word.
+* The filter applies to every doc the words find, so `type:peep freenet`
+  finds every peep with `freenet`, however many pages of websites match too.
 
 Types are what a doc **is**:
 
@@ -75,6 +78,17 @@ and where it **comes from**:
 
 The UI lists the exact app types of the index you search.
 
+## Pages
+
+* Results come 20 to a page. The count above them says how many there are in
+  all ("123 results · page 2 of 7").
+* Under the results: **Prev**, the page numbers (first, last, and the pages
+  around the current one; `…` stands for the pages left out) and **Next**.
+* The page is in the address as `&p=2`, so a link to a page of results works.
+  A new search starts on page 1.
+* Turning a page fetches only the titles and snippets of that page; the
+  ranking is already there.
+
 ## Several indexes
 
 * Anyone can run a clover-search crawler and publish an index under their own
@@ -84,7 +98,10 @@ The UI lists the exact app types of the index you search.
   the page or share the link to keep it. The built-in index is always searched.
 * Every index is searched in parallel. Each index's scores are divided by its
   best score, the same doc found by several indexes is one result, and with
-  more than one index each result names the indexes that found it.
+  more than one index each result names the indexes that found it. The pages
+  and the count are of this merged list. To merge, the UI fetches the titles
+  of all results of every index, so a search over several indexes with many
+  results takes longer than one over a single index.
 * An index that fails shows a notice; the others' results still show.
 * Each index filters `type:` with its own list of apps: an index without a
   type finds nothing for it, and "unknown type" shows only if no index knows

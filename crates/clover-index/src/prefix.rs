@@ -16,12 +16,15 @@ use crate::format::{Manifest, PrefixShard, prefix_shard_of};
 
 /// Shortest prefix that gets completions.
 pub const PREFIX_MIN_CHARS: usize = 2;
+/// Shortest unfinished last word that is expanded into its completions in a search
+/// (user decision 2026-11-30): a shorter one is matched exactly, since expanding e.g.
+/// `fr` reads most of the index. Autocomplete still suggests from [`PREFIX_MIN_CHARS`].
+pub const EXPAND_MIN_CHARS: usize = 3;
 /// Longest prefix stored as a key.
 pub const PREFIX_MAX_CHARS: usize = 4;
-/// Completions stored per prefix key.
+/// Completions shown in the autocomplete list (the most frequent ones). The prefix
+/// shards store every completion, and [`expand`] uses every one.
 pub const MAX_COMPLETIONS: usize = 10;
-/// Completions OR-ed into a query for its unfinished last word.
-pub const MAX_EXPANSIONS: usize = 5;
 /// Weight of an expansion term relative to a typed term: its idf is multiplied by
 /// this, so a doc matching only a completion ranks below one matching a typed word
 /// equally well.
@@ -41,8 +44,8 @@ pub fn prefix_key(prefix: &str) -> Option<&str> {
     Some(&prefix[..end])
 }
 
-/// The completion table of a corpus: for every prefix key of every `(term, df)`, the
-/// [`MAX_COMPLETIONS`] terms with the highest `df` (ties: the smaller term first).
+/// The completion table of a corpus: for every prefix key of every `(term, df)`, every
+/// term with it, highest `df` first (ties: the smaller term first).
 pub fn completion_table<'a>(
     terms: impl IntoIterator<Item = (&'a str, u32)>,
 ) -> BTreeMap<String, Vec<String>> {
@@ -60,7 +63,6 @@ pub fn completion_table<'a>(
     all.into_iter()
         .map(|(prefix, mut list)| {
             list.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
-            list.truncate(MAX_COMPLETIONS);
             let terms = list.into_iter().map(|(_, t)| t.to_owned()).collect();
             (prefix.to_owned(), terms)
         })
@@ -117,8 +119,8 @@ pub fn completions(
 /// A query's terms with weights, from [`expand`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct Expanded {
-    /// The typed terms with weight 1, then up to [`MAX_EXPANSIONS`] completions of the
-    /// unfinished last word with [`PREFIX_WEIGHT`].
+    /// The typed terms with weight 1, then every completion of the unfinished last word
+    /// with [`PREFIX_WEIGHT`].
     pub terms: Vec<(String, f32)>,
     /// See [`Completions::stale`].
     pub stale: bool,
@@ -130,9 +132,10 @@ impl Expanded {
     }
 }
 
-/// Add to `terms` (from [`crate::tokenize_query`]) the first [`MAX_EXPANSIONS`]
-/// completions of `prefix` (from [`crate::query_prefix`]) that are not typed terms
-/// already. The typed terms, the last word itself included, keep weight 1.
+/// Add to `terms` (from [`crate::tokenize_query`]) every completion of `prefix` (from
+/// [`crate::query_prefix`]) that is not a typed term already, so no doc matching the
+/// unfinished word is left out. The typed terms, the last word itself included, keep
+/// weight 1.
 pub fn expand(
     manifest: &Manifest,
     terms: &[String],
@@ -151,7 +154,6 @@ pub fn expand(
         c.terms
             .into_iter()
             .filter(|t| !terms.contains(t))
-            .take(MAX_EXPANSIONS)
             .map(|t| (t, PREFIX_WEIGHT)),
     );
     Expanded {
@@ -186,12 +188,13 @@ mod tests {
             ("f".into(), 1000),
             ("größe".into(), 2),
         ];
-        // More than MAX_COMPLETIONS terms under "fr".
+        // More than MAX_COMPLETIONS terms under "fr": all are kept.
         terms.extend((0..20).map(|i| (format!("frz{i:02}"), i)));
         let t = completion_table(terms.iter().map(|(t, df)| (t.as_str(), *df)));
         assert_eq!(t["fre"], ["free", "freedom", "freenet", "fresh"]);
         assert_eq!(t["free"], ["free", "freedom", "freenet"]);
-        assert_eq!(t["fr"].len(), MAX_COMPLETIONS);
+        assert_eq!(t["fr"].len(), 4 + 20);
+        assert_eq!(t["fr"][23], "frz00");
         assert_eq!(
             t["fr"][..5],
             ["free", "freedom", "freenet", "frz19", "frz18"]
@@ -287,7 +290,7 @@ mod tests {
         );
         let typed = |q: &str| crate::tokenize_query(q);
 
-        // "search fr": the typed terms keep weight 1, then five completions.
+        // "search fr": the typed terms keep weight 1, then every completion.
         let e = expand(&m, &typed("search fr"), Some("fr"), &s);
         assert!(!e.stale);
         assert_eq!(
@@ -300,6 +303,8 @@ mod tests {
                 ("freenet".into(), PREFIX_WEIGHT),
                 ("freedom".into(), PREFIX_WEIGHT),
                 ("fresh".into(), PREFIX_WEIGHT),
+                ("frog".into(), PREFIX_WEIGHT),
+                ("frame".into(), PREFIX_WEIGHT),
             ]
         );
         assert_eq!(e.names()[2], "from");

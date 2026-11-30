@@ -26,8 +26,21 @@ use super::{AppCode, Doc, DocKind, Extracted};
 const MAX_METADATA_LEN: u64 = 1024;
 /// Cap on the decompressed archive (decompression bomb guard).
 const MAX_UNPACKED: u64 = 200 << 20;
-/// Files larger than this are skipped.
+/// Files larger than this are skipped, unless the extractor reads them (pages, text,
+/// scripts, wasm, robots.txt, package.json: see [`extracts`]), which are read whatever
+/// their size, bounded only by [`MAX_UNPACKED`]. A larger image, font or other binary
+/// is only link-scanned, so skipping it hides no text.
 const MAX_FILE: u64 = 20 << 20;
+
+/// Whether the extractor reads a file with this path and (lowercase) extension for
+/// docs, app code or metadata, beyond scanning it for links.
+fn extracts(path: &str, ext: &str) -> bool {
+    matches!(path, "robots.txt" | "package.json")
+        || matches!(
+            ext,
+            "html" | "htm" | "md" | "txt" | "wasm" | "js" | "mjs" | "cjs"
+        )
+}
 
 /// True if `state` has the web container layout and its lengths add up exactly.
 pub fn is_webapp(state: &[u8]) -> bool {
@@ -72,25 +85,25 @@ pub fn extract(contract_id: &str, state: &[u8]) -> anyhow::Result<Extracted> {
             .trim_start_matches("./")
             .to_owned();
         let size = entry.size();
-        if size > MAX_FILE {
+        let ext = Path::new(&path)
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if size > MAX_FILE && !extracts(&path, &ext) {
             tracing::warn!(
                 contract_id,
                 path,
                 size,
-                "skipping oversize file in web archive"
+                "skipping oversize binary file in web archive"
             );
             continue;
         }
-        let mut bytes = Vec::with_capacity(size as usize);
+        let mut bytes = Vec::with_capacity(size.min(MAX_FILE) as usize);
         entry
             .read_to_end(&mut bytes)
             .context("reading web archive")?;
 
         links.scan(&bytes);
-        let ext = Path::new(&path)
-            .extension()
-            .map(|e| e.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_default();
         if path == "robots.txt" {
             disallow_all = disallows_all(&bytes);
         } else if path == "package.json" {
@@ -430,6 +443,28 @@ pub(crate) mod tests {
         let out = extract(OWN, &container(&files)).unwrap();
         assert!(out.docs.iter().all(|d| d.noindex));
         assert_eq!(out.discovered.len(), 4);
+    }
+
+    /// A text file over the per-file limit is still indexed, whole; an oversize binary
+    /// is skipped (it would only be scanned for links).
+    #[test]
+    fn oversize_text_is_indexed_binary_skipped() {
+        let big = MAX_FILE as usize + 10;
+        let mut text = "word ".repeat(big / 5);
+        text.push_str("finale");
+        let mut png = vec![0u8; big];
+        let id = format!("freenet:{BLOG}");
+        png[..id.len()].copy_from_slice(id.as_bytes());
+        let state = container_bytes(&[("big.txt", text.clone().into_bytes()), ("big.png", png)]);
+        let out = extract(OWN, &state).unwrap();
+        let [d] = &out.docs[..] else {
+            panic!("{:#?}", out.docs.len())
+        };
+        assert_eq!(d.item_key, "big.txt");
+        assert!(d.text.len() > MAX_FILE as usize && d.text.ends_with("finale"));
+        assert!(out.discovered.is_empty(), "the binary was not read");
+        assert!(extracts("robots.txt", "txt") && extracts("a/b.JS", "js"));
+        assert!(!extracts("logo.png", "png") && !extracts("font.woff2", "woff2"));
     }
 
     /// Smallest valid wasm module: magic and version.

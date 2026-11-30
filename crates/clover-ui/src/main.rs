@@ -8,6 +8,7 @@
 mod engine;
 mod link;
 mod multi;
+mod pager;
 mod shard;
 mod suggest;
 mod trust;
