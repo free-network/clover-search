@@ -9,9 +9,7 @@
 
 use std::collections::HashMap;
 
-use crate::format::{
-    DocKind, Factors, Manifest, TermShard, dequantize_proxy, term_shard_of,
-};
+use crate::format::{DocKind, Factors, Manifest, TermShard, dequantize_proxy, term_shard_of};
 use crate::query::{Candidate, Candidates};
 
 /// Start of every synthetic type term. U+0001 is not a word character, so the
@@ -27,7 +25,14 @@ pub fn type_term(ty: &str) -> String {
 }
 
 /// The apps every index lists first in [`Manifest::apps`], in this order.
-pub const BUILTIN_APPS: [&str; 6] = ["website", "freebird", "river", "asocial", "delta", "freenames"];
+pub const BUILTIN_APPS: [&str; 6] = [
+    "website",
+    "freebird",
+    "river",
+    "asocial",
+    "delta",
+    "freenames",
+];
 
 /// The `type:` name of an app-owned contract's app label: ASCII letters and digits
 /// lowercased, every run of other chars (spaces, punctuation, non-ASCII) one `-`,
@@ -108,7 +113,11 @@ pub fn parse_query(q: &str) -> ParsedQuery {
         if value.is_empty() {
             continue;
         }
-        let list = if negated { &mut out.exclude } else { &mut out.include };
+        let list = if negated {
+            &mut out.exclude
+        } else {
+            &mut out.include
+        };
         if !list.contains(&value) {
             list.push(value);
         }
@@ -202,7 +211,12 @@ pub fn type_candidates(
             continue;
         };
         stale |= !manifest.term_current(i, shard.generation);
-        for p in shard.terms.get(&term).into_iter().flat_map(|e| e.postings.as_slice()) {
+        for p in shard
+            .terms
+            .get(&term)
+            .into_iter()
+            .flat_map(|e| e.postings.as_slice())
+        {
             let q = dequantize_proxy(p.proxy);
             let e = best.entry(p.doc).or_insert(q);
             *e = e.max(q);
@@ -257,7 +271,7 @@ pub fn remove_type(q: &str, ty: &str, negated: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{tokenize, FORMAT_VERSION, ShardGenerations, Weights};
+    use crate::{FORMAT_VERSION, ShardGenerations, Weights, tokenize};
 
     fn manifest(apps: &[&str]) -> Manifest {
         Manifest {
@@ -327,7 +341,9 @@ mod tests {
         let m = manifest(&["website", "freefold"]);
         assert_eq!(
             known_types(&m),
-            s(&["page", "peep", "profile", "room", "app", "website", "freefold"])
+            s(&[
+                "page", "peep", "profile", "room", "app", "website", "freefold"
+            ])
         );
         let p = parse_query("type:peep type:nope -type:freefold -type:zip x");
         assert_eq!(p.unknown_types(&m), s(&["nope", "zip"]));
@@ -400,8 +416,14 @@ mod tests {
         assert_eq!(type_prefix("type:peep "), None);
         assert_eq!(type_prefix("freenet"), None);
         assert_eq!(type_prefix(""), None);
-        assert_eq!(complete_type("freenet type:pe", "peep"), "freenet type:peep ");
-        assert_eq!(complete_type("x -type:free-f", "free-fold"), "x -type:free-fold ");
+        assert_eq!(
+            complete_type("freenet type:pe", "peep"),
+            "freenet type:peep "
+        );
+        assert_eq!(
+            complete_type("x -type:free-f", "free-fold"),
+            "x -type:free-fold "
+        );
         assert_eq!(complete_type("type:", "room"), "type:room ");
     }
 

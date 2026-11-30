@@ -31,7 +31,9 @@ fn main() {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn main() {
-    eprintln!("clover-ui runs in the browser: build it with `dx build -p clover-ui` (see README.md)");
+    eprintln!(
+        "clover-ui runs in the browser: build it with `dx build -p clover-ui` (see README.md)"
+    );
     std::process::exit(2);
 }
 
@@ -52,7 +54,15 @@ mod tests {
                 .unwrap_or_else(|| panic!("{k} missing from dev.env"))
         };
         let vk = ed25519_dalek::SigningKey::from_bytes(&[1; 32]).verifying_key();
-        assert_eq!(value("CLOVER_PUBLISHER_VK"), bs58::encode(vk.as_bytes()).into_string());
-        assert_eq!(bs58::decode(value("CLOVER_SHARD_CODE_HASH")).into_vec().unwrap(), [0; 32]);
+        assert_eq!(
+            value("CLOVER_PUBLISHER_VK"),
+            bs58::encode(vk.as_bytes()).into_string()
+        );
+        assert_eq!(
+            bs58::decode(value("CLOVER_SHARD_CODE_HASH"))
+                .into_vec()
+                .unwrap(),
+            [0; 32]
+        );
     }
 }

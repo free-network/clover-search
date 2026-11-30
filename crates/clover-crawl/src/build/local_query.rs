@@ -11,9 +11,9 @@ use anyhow::{Context, Result, ensure};
 use clover_index::{
     DocMeta, DocShard, FactorShard, MANIFEST_SHARD, Manifest, N_CANDIDATES, PrefixShard,
     TOKENIZER_VERSION, TermShard, candidates_weighted, decode, decode_manifest, doc_shard_name,
-    doc_shard_of, doc_shards, expand, factor_shard_name, factor_shards, known_types,
-    parse_query, prefix_shard, prefix_shard_name, query_prefix, rerank_filtered, term_shard_name,
-    term_shards, tokenize_query, type_candidates, type_shards,
+    doc_shard_of, doc_shards, expand, factor_shard_name, factor_shards, known_types, parse_query,
+    prefix_shard, prefix_shard_name, query_prefix, rerank_filtered, term_shard_name, term_shards,
+    tokenize_query, type_candidates, type_shards,
 };
 use serde::de::DeserializeOwned;
 

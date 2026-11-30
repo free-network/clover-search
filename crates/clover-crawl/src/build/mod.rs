@@ -36,12 +36,12 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use clover_index::{
-    BUILTIN_APPS, DocKind, DocMeta, DocShard, FORMAT_VERSION, TYPE_TERM_PREFIX, app_slug,
-    dequantize_pagerank, freshness, type_term, FactorShard, Factors, MANIFEST_SHARD, Manifest,
-    Posting, Postings, PrefixShard, ShardGenerations, TOKENIZER_VERSION, TermEntry, TermShard,
-    Weights, completion_table, doc_shard_name, doc_shard_of, encode, factor_shard_name,
-    factor_shard_of, prefix_shard_name, prefix_shard_of, proxy, quantize_pagerank, quantize_proxy,
-    term_shard_name, term_shard_of,
+    BUILTIN_APPS, DocKind, DocMeta, DocShard, FORMAT_VERSION, FactorShard, Factors, MANIFEST_SHARD,
+    Manifest, Posting, Postings, PrefixShard, ShardGenerations, TOKENIZER_VERSION,
+    TYPE_TERM_PREFIX, TermEntry, TermShard, Weights, app_slug, completion_table,
+    dequantize_pagerank, doc_shard_name, doc_shard_of, encode, factor_shard_name, factor_shard_of,
+    freshness, prefix_shard_name, prefix_shard_of, proxy, quantize_pagerank, quantize_proxy,
+    term_shard_name, term_shard_of, type_term,
 };
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};

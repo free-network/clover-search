@@ -123,7 +123,9 @@ pub(crate) fn crawl() -> Crawl {
                 candidate: false,
             })
             .collect();
-        store.enqueue_unlinked(id, &discovered).unwrap();
+        store
+            .enqueue_unlinked(id, &discovered, crate::store::Revive::OnLinks)
+            .unwrap();
         store
             .record_processed(&ProcessedOutcome {
                 id,
@@ -136,6 +138,7 @@ pub(crate) fn crawl() -> Crawl {
                 aliases: &[],
                 code_links: &[],
                 app_code: &[],
+                versions: (1, 1),
             })
             .unwrap();
         for (doc_id, d) in ids.iter().zip(docs) {
@@ -684,6 +687,7 @@ fn add_contract(c: &Crawl, id: &str, kind: &str, docs: &[Doc]) -> Vec<u32> {
             aliases: &[],
             code_links: &[],
             app_code: &[],
+            versions: (1, 1),
         })
         .unwrap();
     drop(store);
@@ -763,14 +767,17 @@ fn types_app_table_and_type_queries() {
     assert_eq!(links("type:freebird"), ["freenet:E/peep"]);
     let mut all_web = links("type:website");
     all_web.sort();
-    assert_eq!(all_web, ["freenet:A/cook", "freenet:A/search", "freenet:B/blog"]);
-    assert_eq!(links("type:website freenet"), ["freenet:A/search", "freenet:B/blog"]);
+    assert_eq!(
+        all_web,
+        ["freenet:A/cook", "freenet:A/search", "freenet:B/blog"]
+    );
+    assert_eq!(
+        links("type:website freenet"),
+        ["freenet:A/search", "freenet:B/blog"]
+    );
     assert_eq!(links("type:bob-search freenet"), ["freenet:F/rec"]);
     assert_eq!(links("type:app"), ["freenet:F/rec", "freenet:G/rec"]);
-    assert_eq!(
-        links("freenet -type:website -type:app"),
-        ["freenet:E/peep"]
-    );
+    assert_eq!(links("freenet -type:website -type:app"), ["freenet:E/peep"]);
     assert_eq!(links("type:peep type:bob-search freenet").len(), 2);
     assert!(links("type:river").is_empty(), "known, but no docs");
 

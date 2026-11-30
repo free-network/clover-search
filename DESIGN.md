@@ -98,8 +98,10 @@ is replaced and no other contract references it.
   — filled only by `migrate-layout` (see below)
 
 `processed.sqlite`:
-* `processed(contract_id, kind, state_hash, title)` — the classification and the
-  state hash the contract's processed data comes from
+* `processed(contract_id, kind, state_hash, title, classify_version,
+  extractor_version)` — the classification, the state hash the contract's
+  processed data comes from, and the processor versions that made it (see
+  "Processor versions" below)
 * `docs(doc_id, contract_id, item_key, kind, hash)` — change detection; the text itself lives in tantivy (§5)
 * `edges(src_contract, dst_contract)` — the link graph, used for PageRank
 * `aliases`, `code_links`, `app_code` — see the extractors and "Apps without source"
@@ -170,10 +172,41 @@ How it is implemented:
   from invites anywhere). Each step goes by contract id. The `known` sources
   come from `seeds.toml` first; the `code-search` sources are derived from the
   cache at the end. Contracts whose extractor fails are logged and counted,
-  as in the crawl. `reprocess` refuses a non-empty processed dir unless given
-  `--force`, which deletes it. It writes to the crawl database only what
+  as in the crawl. On a non-empty processed dir, `reprocess` re-does only the
+  outdated contracts (see "Processor versions" below); `--force` deletes the
+  dir and rebuilds everything. It writes to the crawl database only what
   processing always writes there: contracts it leads to are added to the
   frontier, the Atlas and Delta pointer floors and the Atlas index seed.
+* **Rediscovery.** Reprocessing (`reprocess` with or without `--force`, and
+  the processor-version pass at crawl start) puts every contract id found in
+  the content it processes back into the frontier, links and candidate
+  literals alike, to catch anything lost to early drops: a `dropped`
+  candidate found again, even only as a candidate, becomes a `candidate` due
+  now (lowest priority); if the node still can't find it, it goes back to its
+  weekly retry. The crawl keeps its rule (only a real link revives a dropped
+  candidate), so literals it keeps seeing don't churn. `reprocess` also scans
+  every stored code blob for ids (the crawl scans code only the first time it
+  sees it), enqueued without edges under the first contract (by id) with that
+  code, and reports the distinct ids seen, the ids newly added and the
+  dropped candidates revived.
+* **Parallel reprocessing.** The steps above are barriers. Within a step, rayon
+  threads read and decompress the blobs, classify, and run the part of
+  extraction that needs nothing from the store (`extract_pure`: every kind but
+  the pointers, zones, and feeds and rooms without stored params). One thread
+  applies the results in the step's order (by contract id) through the same
+  `Crawler::process_as`, so doc ids, edges and the processed data are those of
+  a sequential run (a test runs both and compares). The app map a step
+  classifies with is read before the step; it only changes with websites, an
+  earlier step. Every 512 contracts the index is committed, then the databases
+  (one transaction for the batch); the crawl still commits per contract.
+  `reprocess` sets `synchronous = NORMAL` on `processed.sqlite`. The tantivy
+  writer gets 50 MB per indexing thread (tantivy uses up to 8). The
+  processor-version pass at crawl start uses the same path. On 1210
+  contracts / 566 MB of blobs / 43k docs (16 cores): 3 min 35 s at 32% of one
+  core before, 14 s at 817% after, peak RSS 1.2 GB (was 0.3 GB); processed and
+  crawl data identical. Scores differ in the third decimal: BM25 corpus
+  statistics count replaced doc copies until tantivy merges them, which
+  depends on the commit history.
 * **Order-dependent results.** The crawl can see contracts in any order, and
   some derived values are not revisited when a later contract changes them:
   an app-owned doc's title uses the app's label (alias or site title) as it
@@ -211,6 +244,39 @@ code changes. At crawl start and in `reprocess`, any contract with an outdated
 version is re-classified and re-extracted from its stored blobs and params,
 with no network GET. So adding an extractor (asocial, Delta, …) re-detects
 already-crawled contracts on the next run (user decision, 2026-11-30).
+
+How it is implemented:
+* The constants are in `classify.rs`: `CLASSIFY_VERSION` and one
+  `<KIND>_VERSION` per kind name (the three pointers, website, app-owned,
+  the FreeNames registry and zone, the Freebird directory, feed and inbox,
+  asocial store, River room, Atlas index, Delta site, unknown), each marked
+  "bump when this extractor's output changes". A change to code shared by
+  several extractors (`links.rs`, the link resolution in `Crawler::extract`)
+  means bumping each kind it affects.
+* `processed` has `classify_version` and `extractor_version` (the version of
+  the extractor of the kind it was classified as), written with the rest of
+  the processed data. The migration that added them gives existing rows 0, so
+  after the upgrade every contract is re-done once, offline, at the next crawl
+  start or `reprocess`.
+* A contract is outdated when its classify version is not the current one, or
+  its extractor version is not the current one for its recorded kind (a
+  classify bump re-classifies, so the kind may change, e.g. `unknown` →
+  `app-owned`). Pointers are never in the list: they are re-processed every run.
+* At crawl start, once the pointers are resolved, the outdated contracts go
+  through the same ordered pass as `reprocess` (`reprocess::redo_outdated`,
+  same steps, same `Crawler::process`), from stored state and params. The crawl
+  stats count them as `redone` / `redo_failed`.
+* The crawl's unchanged-state skip also requires current versions; an
+  outdated contract whose fetched state equals the stored one is processed
+  from that state anyway.
+* `clover-search reprocess` without `--force` brings a non-empty processed dir
+  up to date: the pointers, then the outdated contracts in step order, then the
+  code-search sources. An empty or missing processed dir is rebuilt in full;
+  `--force` deletes it and rebuilds in full, as before.
+* A contract whose re-extraction fails keeps its old processed data and stays
+  outdated, so it is retried (and logged) at every crawl start. Contracts
+  with a stored state but no processed row (their extractor always failed)
+  have no recorded version and are not re-done; their next fetch retries them.
 
 **Fetching.**
 
@@ -1053,6 +1119,50 @@ Smaller choices made during implementation and accepted in bulk
 * The blocklist is applied by contract id when crawling, and by author when
   building.
 * `--once` stops when nothing is due.
+
+**Processor versions** (2026-11-30, awaiting approval; §3)
+* All versions start at 1; rows from before the migration have 0, so the
+  first run after the upgrade re-does every contract once (offline).
+* The version constants live together in `classify.rs`, keyed by kind name,
+  not in each extractor module. Pointer kinds have versions too, but are
+  re-processed every run regardless.
+* Only contracts with a processed row are checked. A stored contract without
+  one (its extractor always failed) is retried by its next fetch, not by the
+  version pass.
+* A failed re-extraction keeps the old processed data and the old version, so
+  it is retried at every crawl start until it succeeds (one warning per run).
+* `reprocess` without `--force` on an empty or missing processed dir does the
+  full rebuild (it used to; with no rows nothing would be outdated).
+* Re-doing the FreeNames registry still marks every zone for re-fetch, and
+  re-doing a site still marks the `unknown` contracts its app code covers, as
+  processing always has; those follow-ups go through the network.
+
+**Parallel reprocessing** (2026-11-30, awaiting approval; §3)
+* Batches of 512 contracts per commit (index first, then one SQLite
+  transaction over both databases, crawl writes included). A crash loses at
+  most the batch in progress; its contracts have no processed data and are
+  re-done.
+* `synchronous = NORMAL` only on `processed.sqlite`, only in `reprocess`; the
+  crawl database (doc id registry, frontier) keeps the default (FULL).
+* Writer budget 50 MB × min(cores, 8) for every writer, the crawl's too (it
+  is a cap that fills between commits, so it costs the crawl nothing); no
+  free-memory probing. Before, the 50 MB total gave tantivy only 3 threads.
+* rayon's global pool (one thread per core) does the preparing; results wait
+  in memory until their turn, so a step's decompressed states can all be held
+  at once (peak 1.2 GB RSS on the current data).
+* Re-aliasing and source re-indexing rewrite committed docs only, so in batch
+  mode the index is committed first whenever they happen.
+
+**Rediscovery in reprocess** (2026-11-30, awaiting approval; §3)
+* The crawl-start processor-version pass revives dropped candidates too (it
+  re-extracts stored content, like `reprocess`), but does not rescan code
+  blobs; only the `reprocess` command does.
+* A code blob shared by several contracts is scanned once, its ids enqueued
+  under the first contract by id (depth of that contract + 1).
+* "Ids seen" counts distinct ids, the processed contracts' own excluded.
+* Only `dropped` rows are revived; `failed` contracts keep their back-off.
+* On a copy of the live data (2026-11-30): 2909 ids seen, 0 new, 143 of the
+  144 dropped candidates revived.
 
 **Operations (NixOS module, 2026-11-30, awaiting approval)**
 * System units with a configurable `user`, not user units or home-manager:

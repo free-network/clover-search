@@ -15,8 +15,8 @@ use clover_index::{
 use dioxus::prelude::*;
 use ed25519_dalek::VerifyingKey;
 use wasm_bindgen::JsCast;
-use wasm_bindgen::prelude::Closure;
 use wasm_bindgen::JsValue;
+use wasm_bindgen::prelude::Closure;
 
 use crate::config::{PUBLISHER_VK, SHARD_CODE_HASH};
 use crate::engine::{Engine, SearchError, Stage};
@@ -35,7 +35,8 @@ const CSS: &str = include_str!("../assets/main.css");
 const FAVICON: &str = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Cg fill='%23c8323e'%3E%3Cpath id='l' d='M50 50C34 40 26 26 32 17C37 10 47 11 50 20C53 11 63 10 68 17C74 26 66 40 50 50Z'/%3E%3Cuse href='%23l' transform='rotate(90 50 50)'/%3E%3Cuse href='%23l' transform='rotate(180 50 50)'/%3E%3Cuse href='%23l' transform='rotate(270 50 50)'/%3E%3C/g%3E%3C/svg%3E";
 
 /// One heart-shaped leaf, tip at the centre (50, 50), pointing up.
-const LEAF: &str = "M50 50C34 40 26 26 32 17C37 10 47 11 50 20C53 11 63 10 68 17C74 26 66 40 50 50Z";
+const LEAF: &str =
+    "M50 50C34 40 26 26 32 17C37 10 47 11 50 20C53 11 63 10 68 17C74 26 66 40 50 50Z";
 
 type SharedEngine = Rc<Engine<Rc<Node>>>;
 
@@ -136,8 +137,10 @@ pub fn App() -> Element {
             if q.trim().is_empty() {
                 return None;
             }
-            let indexes: Vec<(Publisher, SharedEngine)> =
-                publishers.into_iter().map(|p| (p.clone(), engines.get(&p.vk))).collect();
+            let indexes: Vec<(Publisher, SharedEngine)> = publishers
+                .into_iter()
+                .map(|p| (p.clone(), engines.get(&p.vk)))
+                .collect();
             progress.set(vec![None; indexes.len()]);
             let now = js_sys::Date::now() as u64;
             let refs: Vec<_> = indexes.iter().map(|(p, e)| (p.clone(), &**e)).collect();
@@ -150,8 +153,16 @@ pub fn App() -> Element {
             status.with_mut(|st| {
                 for (r, (_, engine)) in search.indexes.iter().zip(&indexes) {
                     let s = match &r.result {
-                        Ok(o) => IndexStatus { manifest: Some(o.manifest.clone()), error: None, stale: o.stale },
-                        Err(e) => IndexStatus { manifest: engine.manifest(), error: Some(e.clone()), stale: false },
+                        Ok(o) => IndexStatus {
+                            manifest: Some(o.manifest.clone()),
+                            error: None,
+                            stale: o.stale,
+                        },
+                        Err(e) => IndexStatus {
+                            manifest: engine.manifest(),
+                            error: Some(e.clone()),
+                            stale: false,
+                        },
                     };
                     st.insert(r.publisher.vk, s);
                 }
@@ -262,7 +273,10 @@ pub fn App() -> Element {
                 }
             }
             // Show the built-in index in the footer before the first search.
-            if status.peek().get(&PUBLISHER_VK).is_none_or(|s| s.manifest.is_none())
+            if status
+                .peek()
+                .get(&PUBLISHER_VK)
+                .is_none_or(|s| s.manifest.is_none())
                 && let Some(m) = engine.manifest()
             {
                 status.write().entry(PUBLISHER_VK).or_default().manifest = Some(m);
@@ -292,7 +306,10 @@ pub fn App() -> Element {
     let q = query();
     let names: Vec<String> = trust.read().all().iter().map(Publisher::name).collect();
     let n_indexes = names.len();
-    let builtin_manifest = status.read().get(&PUBLISHER_VK).and_then(|s| s.manifest.clone());
+    let builtin_manifest = status
+        .read()
+        .get(&PUBLISHER_VK)
+        .and_then(|s| s.manifest.clone());
 
     rsx! {
         document::Title {
@@ -473,7 +490,10 @@ fn stage_text(stage: Option<Stage>) -> String {
         Some(Stage::Prefix) => "Completing your last word…".to_owned(),
         Some(Stage::Terms(n)) => format!("Looking up your words in {n} term shard{}…", plural(n)),
         Some(Stage::Factors(n)) => format!("Ranking with {n} factor shard{}…", plural(n)),
-        Some(Stage::Docs(n)) => format!("Fetching titles and snippets from {n} doc shard{}…", plural(n)),
+        Some(Stage::Docs(n)) => format!(
+            "Fetching titles and snippets from {n} doc shard{}…",
+            plural(n)
+        ),
     }
 }
 
@@ -877,7 +897,10 @@ fn Gear() -> Element {
 fn manifest_line(m: &Manifest) -> String {
     let built = js_sys::Date::new(&JsValue::from_f64(m.built_at as f64))
         .to_locale_string("default", &JsValue::UNDEFINED);
-    format!("Index generation {} · built {built} · {} documents", m.generation, m.n_docs)
+    format!(
+        "Index generation {} · built {built} · {} documents",
+        m.generation, m.n_docs
+    )
 }
 
 /// `manifest`: the built-in index's; `others`: how many more are searched.
@@ -971,16 +994,26 @@ fn Example(q: &'static str, idx: Option<String>, run_query: EventHandler<String>
 /// The search tips page (`#help`; the same text is `docs/search.md`). The
 /// types come from the built-in index's manifest once it is loaded.
 #[component]
-fn Help(manifest: Option<Manifest>, idx: Option<String>, run_query: EventHandler<String>) -> Element {
+fn Help(
+    manifest: Option<Manifest>,
+    idx: Option<String>,
+    run_query: EventHandler<String>,
+) -> Element {
     let ex_idx = idx.clone();
     let ex = move |q: &'static str| rsx! { Example { q, idx: ex_idx.clone(), run_query } };
     let kinds: Vec<&str> = DocKind::ALL.iter().map(|k| k.name()).collect();
     let apps: Vec<String> = match &manifest {
-        Some(m) => known_types(m).into_iter().filter(|t| !kinds.contains(&t.as_str())).collect(),
+        Some(m) => known_types(m)
+            .into_iter()
+            .filter(|t| !kinds.contains(&t.as_str()))
+            .collect(),
         None => BUILTIN_APPS.iter().map(|a| a.to_string()).collect(),
     };
     let kind_text = [
-        ("page", "web pages, Delta pages, asocial works and playlists"),
+        (
+            "page",
+            "web pages, Delta pages, asocial works and playlists",
+        ),
         ("peep", "Freebird peeps, asocial comments"),
         ("profile", "Freebird and asocial profiles"),
         ("room", "River rooms"),
@@ -1114,7 +1147,9 @@ fn Help(manifest: Option<Manifest>, idx: Option<String>, run_query: EventHandler
 
 fn capitalized(s: &str) -> String {
     let mut c = s.chars();
-    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+    c.next()
+        .map(|f| f.to_uppercase().chain(c).collect())
+        .unwrap_or_default()
 }
 
 /// Resolve after `ms` milliseconds (a `setTimeout`).
@@ -1135,7 +1170,9 @@ fn current_hash() -> Option<String> {
 /// Put `hash` in our own URL and, inside the node's shell, in the address bar
 /// (the shell's `{__freenet_shell__, type: "hash"}` message).
 fn set_hash(hash: &str) {
-    let Some(window) = web_sys::window() else { return };
+    let Some(window) = web_sys::window() else {
+        return;
+    };
     let _ = window.location().set_hash(hash);
     if let Some(parent) = window.parent().ok().flatten()
         && !js_sys::Object::is(&parent, &window)
@@ -1153,7 +1190,9 @@ fn set_hash(hash: &str) {
 /// Call `on_hash` with every new hash: our own `hashchange`, and the shell's
 /// `{__freenet_shell__, type: "hash", hash}` messages from the parent frame.
 fn listen_for_hash(on_hash: impl FnMut(String) + 'static) {
-    let Some(window) = web_sys::window() else { return };
+    let Some(window) = web_sys::window() else {
+        return;
+    };
     let on_hash = Rc::new(std::cell::RefCell::new(on_hash));
 
     let own = {
@@ -1168,22 +1207,25 @@ fn listen_for_hash(on_hash: impl FnMut(String) + 'static) {
     own.forget();
 
     let parent = window.parent().ok().flatten();
-    let shell = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |e: web_sys::MessageEvent| {
-        let from_parent = match (&parent, e.source()) {
-            (Some(p), Some(src)) => js_sys::Object::is(p, &src),
-            _ => false,
-        };
-        if !from_parent {
-            return;
-        }
-        let data = e.data();
-        let get = |k: &str| js_sys::Reflect::get(&data, &k.into()).ok();
-        let is_shell = get("__freenet_shell__").is_some_and(|v| v.is_truthy());
-        let is_hash = get("type").and_then(|v| v.as_string()).as_deref() == Some("hash");
-        if let (true, true, Some(h)) = (is_shell, is_hash, get("hash").and_then(|v| v.as_string())) {
-            on_hash.borrow_mut()(h);
-        }
-    });
+    let shell =
+        Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |e: web_sys::MessageEvent| {
+            let from_parent = match (&parent, e.source()) {
+                (Some(p), Some(src)) => js_sys::Object::is(p, &src),
+                _ => false,
+            };
+            if !from_parent {
+                return;
+            }
+            let data = e.data();
+            let get = |k: &str| js_sys::Reflect::get(&data, &k.into()).ok();
+            let is_shell = get("__freenet_shell__").is_some_and(|v| v.is_truthy());
+            let is_hash = get("type").and_then(|v| v.as_string()).as_deref() == Some("hash");
+            if let (true, true, Some(h)) =
+                (is_shell, is_hash, get("hash").and_then(|v| v.as_string()))
+            {
+                on_hash.borrow_mut()(h);
+            }
+        });
     let _ = window.add_event_listener_with_callback("message", shell.as_ref().unchecked_ref());
     shell.forget();
 }

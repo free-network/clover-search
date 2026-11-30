@@ -3,7 +3,7 @@
 
 use std::sync::LazyLock;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 
 use crate::extract::freebird::{self, FreebirdKind};
 use crate::extract::{asocial, atlas, delta, freenames, river, website};
@@ -50,6 +50,96 @@ pub const ATLAS_INDEX: &str = "atlas-index";
 pub const DELTA_SITE: &str = "delta-site";
 pub const UNKNOWN: &str = "unknown";
 
+/// Version of classification ([`classify`] and the code hashes it checks against). Bump
+/// when classification changes (a new kind, a new known code hash, a changed rule): every
+/// processed contract is then re-classified and re-extracted from its stored state and
+/// parameters, with no network GET (DESIGN.md §3, "Processor versions").
+pub const CLASSIFY_VERSION: u32 = 1;
+
+// One version per extractor kind, below. Each covers the extractor module and its part of
+// `Crawler::extract` / `Crawler::apply` (crawl.rs); `extract/links.rs` and the link
+// resolution at the end of `Crawler::extract` are shared, so a change there means bumping
+// every kind it affects. Contracts processed at another version are re-extracted from their
+// stored state and parameters, with no network GET.
+
+/// River's pointer record (`river::room_code_hash_from_pointer`). Bump when this
+/// extractor's output changes.
+pub const RIVER_POINTER_VERSION: u32 = 1;
+/// Atlas's pointer record (`atlas::resolve_index_pointer`). Bump when this extractor's
+/// output changes.
+pub const ATLAS_POINTER_VERSION: u32 = 1;
+/// Delta's pointer record (`delta::resolve_site_pointer`). Bump when this extractor's
+/// output changes.
+pub const DELTA_POINTER_VERSION: u32 = 1;
+/// `extract/website.rs`. Bump when this extractor's output changes.
+pub const WEBSITE_VERSION: u32 = 1;
+/// `extract/generic.rs` (app-owned contracts). Bump when this extractor's output changes.
+pub const APP_OWNED_VERSION: u32 = 1;
+/// `freenames::extract_registry`. Bump when this extractor's output changes.
+pub const FREENAMES_REGISTRY_VERSION: u32 = 1;
+/// `freenames::extract_zone` and the zone labels. Bump when this extractor's output changes.
+pub const FREENAMES_ZONE_VERSION: u32 = 1;
+/// `freebird::extract_directory`. Bump when this extractor's output changes.
+pub const FREEBIRD_DIRECTORY_VERSION: u32 = 1;
+/// `freebird::extract_feed`. Bump when this extractor's output changes.
+pub const FREEBIRD_FEED_VERSION: u32 = 1;
+/// `freebird::extract_inbox`. Bump when this extractor's output changes.
+pub const FREEBIRD_INBOX_VERSION: u32 = 1;
+/// `extract/asocial.rs`. Bump when this extractor's output changes.
+pub const ASOCIAL_STORE_VERSION: u32 = 1;
+/// `river::extract_room`. Bump when this extractor's output changes.
+pub const RIVER_ROOM_VERSION: u32 = 1;
+/// `atlas::read_index` and `Crawler::atlas_index`. Bump when this extractor's output
+/// changes.
+pub const ATLAS_INDEX_VERSION: u32 = 1;
+/// `delta::extract_site`. Bump when this extractor's output changes.
+pub const DELTA_SITE_VERSION: u32 = 1;
+/// `extract/unknown.rs`. Bump when this extractor's output changes.
+pub const UNKNOWN_VERSION: u32 = 1;
+
+/// The current extractor version of a kind, by its stored name.
+pub fn extractor_version(kind: &str) -> Result<u32> {
+    Ok(match kind {
+        RIVER_POINTER => RIVER_POINTER_VERSION,
+        ATLAS_POINTER => ATLAS_POINTER_VERSION,
+        DELTA_POINTER => DELTA_POINTER_VERSION,
+        WEBSITE => WEBSITE_VERSION,
+        APP_OWNED => APP_OWNED_VERSION,
+        FREENAMES_REGISTRY => FREENAMES_REGISTRY_VERSION,
+        FREENAMES_ZONE => FREENAMES_ZONE_VERSION,
+        FREEBIRD_DIRECTORY => FREEBIRD_DIRECTORY_VERSION,
+        FREEBIRD_FEED => FREEBIRD_FEED_VERSION,
+        FREEBIRD_INBOX => FREEBIRD_INBOX_VERSION,
+        ASOCIAL_STORE => ASOCIAL_STORE_VERSION,
+        RIVER_ROOM => RIVER_ROOM_VERSION,
+        ATLAS_INDEX => ATLAS_INDEX_VERSION,
+        DELTA_SITE => DELTA_SITE_VERSION,
+        UNKNOWN => UNKNOWN_VERSION,
+        other => bail!("unknown contract kind {other:?}"),
+    })
+}
+
+/// The processor versions a run records and compares against: the constants above (tests
+/// bump them).
+#[derive(Debug, Clone, Copy)]
+pub struct Versions {
+    pub classify: u32,
+    pub extractor: fn(&str) -> Result<u32>,
+}
+
+impl Versions {
+    pub const CURRENT: Versions = Versions {
+        classify: CLASSIFY_VERSION,
+        extractor: extractor_version,
+    };
+
+    /// Whether processed data recorded at these versions for a contract of kind `kind` is
+    /// outdated.
+    pub fn outdated(&self, kind: &str, classify: u32, extractor: u32) -> Result<bool> {
+        Ok(classify != self.classify || extractor != (self.extractor)(kind)?)
+    }
+}
+
 impl Kind {
     /// The name stored in `contracts.kind`.
     pub fn name(&self) -> &'static str {
@@ -73,7 +163,10 @@ impl Kind {
     }
 
     pub fn is_pointer(&self) -> bool {
-        matches!(self, Kind::RiverPointer | Kind::AtlasPointer | Kind::DeltaPointer)
+        matches!(
+            self,
+            Kind::RiverPointer | Kind::AtlasPointer | Kind::DeltaPointer
+        )
     }
 }
 
@@ -147,7 +240,9 @@ pub fn classify(
         return Ok(Kind::AtlasIndex);
     }
     if resolved.delta_site.as_deref() == Some(code_hash)
-        || delta::KNOWN_SITE_CODE_HASHES_B58.iter().any(|h| h == code_hash)
+        || delta::KNOWN_SITE_CODE_HASHES_B58
+            .iter()
+            .any(|h| h == code_hash)
     {
         return Ok(Kind::DeltaSite);
     }

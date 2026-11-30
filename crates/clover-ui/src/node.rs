@@ -56,9 +56,11 @@ impl Shared {
 
     fn on_result(&self, result: Result<HostResponse, ClientError>) {
         match result {
-            Ok(HostResponse::ContractResponse(ContractResponse::GetResponse { key, state, .. })) => {
-                self.answer(key.id(), Ok(state.as_ref().to_vec()))
-            }
+            Ok(HostResponse::ContractResponse(ContractResponse::GetResponse {
+                key,
+                state,
+                ..
+            })) => self.answer(key.id(), Ok(state.as_ref().to_vec())),
             Ok(HostResponse::ContractResponse(ContractResponse::NotFound { instance_id })) => {
                 self.answer(&instance_id, Err("not found on the network".into()))
             }
@@ -77,7 +79,8 @@ impl Shared {
 
 fn client_error(e: &str) -> String {
     if e.contains(AUTH_TOKEN_INVALID) {
-        "the node no longer accepts this page's auth token (did it restart?); reload the page".into()
+        "the node no longer accepts this page's auth token (did it restart?); reload the page"
+            .into()
     } else {
         format!("the node reported: {e}")
     }
@@ -99,7 +102,12 @@ impl Fetch for Rc<Node> {
                 *api = None;
                 *api = Some(self.connect().await?);
             }
-            self.shared.pending.borrow_mut().entry(id).or_default().push(tx);
+            self.shared
+                .pending
+                .borrow_mut()
+                .entry(id)
+                .or_default()
+                .push(tx);
             let request = ClientRequest::ContractOp(ContractRequest::Get {
                 key: id,
                 return_contract_code: false,
@@ -115,7 +123,10 @@ impl Fetch for Rc<Node> {
         match select(rx, Box::pin(sleep(GET_TIMEOUT_MS))).await {
             Either::Left((Ok(result), _)) => result,
             Either::Left((Err(_), _)) => Err("the request was dropped".into()),
-            Either::Right(_) => Err(format!("no answer from the node within {} s", GET_TIMEOUT_MS / 1000)),
+            Either::Right(_) => Err(format!(
+                "no answer from the node within {} s",
+                GET_TIMEOUT_MS / 1000
+            )),
         }
     }
 }

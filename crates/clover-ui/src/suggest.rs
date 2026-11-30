@@ -50,7 +50,12 @@ pub struct Suggestions {
 impl Suggestions {
     /// Completions for `prefix` arrived: show them, nothing highlighted.
     pub fn show(prefix: String, items: Vec<String>) -> Self {
-        Self { open: !items.is_empty(), prefix, items, active: None }
+        Self {
+            open: !items.is_empty(),
+            prefix,
+            items,
+            active: None,
+        }
     }
 
     /// The list is visible (`aria-expanded`).
@@ -120,7 +125,11 @@ pub fn complete_last_word(draft: &str, completion: &str) -> String {
 /// The types to suggest after `type:` (or `-type:`): those of `known` that
 /// start with `typed`, the value typed so far, in `known`'s order.
 pub fn type_suggestions(known: &[String], typed: &str) -> Vec<String> {
-    known.iter().filter(|t| t.starts_with(typed)).cloned().collect()
+    known
+        .iter()
+        .filter(|t| t.starts_with(typed))
+        .cloned()
+        .collect()
 }
 
 /// `draft` with a chosen suggestion put in: a type completes the unfinished
@@ -148,7 +157,10 @@ mod tests {
     use super::*;
 
     fn list() -> Suggestions {
-        Suggestions::show("fr".into(), vec!["free".into(), "freenet".into(), "from".into()])
+        Suggestions::show(
+            "fr".into(),
+            vec!["free".into(), "freenet".into(), "from".into()],
+        )
     }
 
     #[test]
@@ -180,7 +192,11 @@ mod tests {
 
         let mut s = list();
         s.key(Nav::Up);
-        assert_eq!(s.active, Some(2), "↑ with nothing active starts at the bottom");
+        assert_eq!(
+            s.active,
+            Some(2),
+            "↑ with nothing active starts at the bottom"
+        );
     }
 
     #[test]
@@ -222,7 +238,11 @@ mod tests {
         assert_eq!(s.key(Nav::Escape), KeyOutcome::Handled);
         assert!(!s.is_open());
         assert_eq!(s.active_id(), None);
-        assert_eq!(s.key(Nav::Escape), KeyOutcome::Ignored, "the browser's own Escape");
+        assert_eq!(
+            s.key(Nav::Escape),
+            KeyOutcome::Ignored,
+            "the browser's own Escape"
+        );
     }
 
     #[test]
@@ -235,7 +255,10 @@ mod tests {
 
     #[test]
     fn replaces_the_last_word() {
-        assert_eq!(complete_last_word("freenet sea", "search"), "freenet search ");
+        assert_eq!(
+            complete_last_word("freenet sea", "search"),
+            "freenet search "
+        );
         assert_eq!(complete_last_word("Fre", "freenet"), "freenet ");
         assert_eq!(complete_last_word("a-gr", "größe"), "a-größe ");
         assert_eq!(complete_last_word("", "x"), "x ");
@@ -243,18 +266,28 @@ mod tests {
 
     #[test]
     fn type_completion() {
-        let known: Vec<String> =
-            ["page", "peep", "profile", "room", "app", "website", "freebird", "freefold"]
-                .iter()
-                .map(|t| t.to_string())
-                .collect();
+        let known: Vec<String> = [
+            "page", "peep", "profile", "room", "app", "website", "freebird", "freefold",
+        ]
+        .iter()
+        .map(|t| t.to_string())
+        .collect();
         assert_eq!(type_suggestions(&known, "p"), ["page", "peep", "profile"]);
         assert_eq!(type_suggestions(&known, "free"), ["freebird", "freefold"]);
         assert_eq!(type_suggestions(&known, "").len(), known.len());
         assert!(type_suggestions(&known, "x").is_empty());
-        assert_eq!(apply_choice("freenet type:pe", "peep"), "freenet type:peep ");
-        assert_eq!(apply_choice("freenet -type:", "room"), "freenet -type:room ");
-        assert_eq!(apply_choice("type:peep fre", "freenet"), "type:peep freenet ");
+        assert_eq!(
+            apply_choice("freenet type:pe", "peep"),
+            "freenet type:peep "
+        );
+        assert_eq!(
+            apply_choice("freenet -type:", "room"),
+            "freenet -type:room "
+        );
+        assert_eq!(
+            apply_choice("type:peep fre", "freenet"),
+            "type:peep freenet "
+        );
     }
 
     #[test]

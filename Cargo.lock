@@ -628,6 +628,7 @@ dependencies = [
  "getrandom 0.3.4",
  "hex",
  "pulldown-cmark",
+ "rayon",
  "regex",
  "reqwest",
  "river-core",

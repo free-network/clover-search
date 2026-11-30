@@ -56,17 +56,33 @@ pub fn extract(contract_id: &str, app_site_id: &str, app_label: &str, state: &[u
             base.walk(None, &root, coll);
             docs.extend(base.into_doc(contract_id.to_owned(), &link, app_label));
             let mut keys = HashSet::new();
-            for (i, (key, rec)) in coll.map(Node::children).unwrap_or_default().into_iter().enumerate() {
+            for (i, (key, rec)) in coll
+                .map(Node::children)
+                .unwrap_or_default()
+                .into_iter()
+                .enumerate()
+            {
                 if !matches!(rec, Node::Map(_)) {
                     continue; // indexed with the base doc
                 }
                 if docs.len() >= MAX_DOCS {
-                    tracing::warn!(contract_id, max = MAX_DOCS, "app state has more records than the doc cap; rest dropped");
+                    tracing::warn!(
+                        contract_id,
+                        max = MAX_DOCS,
+                        "app state has more records than the doc cap; rest dropped"
+                    );
                     break;
                 }
-                let item_key = format!("{contract_id}#{}", key.map_or_else(|| i.to_string(), str::to_owned));
+                let item_key = format!(
+                    "{contract_id}#{}",
+                    key.map_or_else(|| i.to_string(), str::to_owned)
+                );
                 if !keys.insert(item_key.clone()) {
-                    tracing::warn!(contract_id, item_key, "duplicate record key in app state; skipped");
+                    tracing::warn!(
+                        contract_id,
+                        item_key,
+                        "duplicate record key in app state; skipped"
+                    );
                     continue;
                 }
                 let mut c = Collector::default();
@@ -80,7 +96,10 @@ pub fn extract(contract_id: &str, app_site_id: &str, app_label: &str, state: &[u
             docs.extend(c.into_doc(contract_id.to_owned(), &link, app_label));
         }
     }
-    Extracted { docs, ..links.into_extracted() }
+    Extracted {
+        docs,
+        ..links.into_extracted()
+    }
 }
 
 /// A CBOR map or array spanning all of `state`; random bytes often decode as a
@@ -110,14 +129,19 @@ impl Node {
         match v {
             Json::String(s) => Node::string(s, links),
             Json::Array(a) => {
-                let bytes: Option<Vec<u8>> = a.iter().map(|x| u8::try_from(x.as_u64()?).ok()).collect();
+                let bytes: Option<Vec<u8>> =
+                    a.iter().map(|x| u8::try_from(x.as_u64()?).ok()).collect();
                 if let Some(Ok(k)) = bytes.as_deref().map(<[u8; 32]>::try_from) {
                     links.add_candidate_key(&k);
                     return Node::Null;
                 }
                 Node::List(a.into_iter().map(|x| Node::json(x, links)).collect())
             }
-            Json::Object(m) => Node::Map(m.into_iter().map(|(k, x)| (Some(k), Node::json(x, links))).collect()),
+            Json::Object(m) => Node::Map(
+                m.into_iter()
+                    .map(|(k, x)| (Some(k), Node::json(x, links)))
+                    .collect(),
+            ),
             Json::Null | Json::Bool(_) | Json::Number(_) => Node::Null,
         }
     }
@@ -132,7 +156,10 @@ impl Node {
                 Node::Null
             }
             Cbor::Array(a) => {
-                let bytes: Option<Vec<u8>> = a.iter().map(|x| u8::try_from(x.as_integer()?).ok()).collect();
+                let bytes: Option<Vec<u8>> = a
+                    .iter()
+                    .map(|x| u8::try_from(x.as_integer()?).ok())
+                    .collect();
                 if let Some(Ok(k)) = bytes.as_deref().map(<[u8; 32]>::try_from) {
                     links.add_candidate_key(&k);
                     return Node::Null;
@@ -165,7 +192,8 @@ impl Node {
         if s.trim_end().ends_with(['}', ']']) {
             for (i, c) in s.char_indices().take_while(|&(i, _)| i <= MAX_PREFIX) {
                 if matches!(c, '{' | '[')
-                    && let Ok(v @ (Json::Object(_) | Json::Array(_))) = serde_json::from_str::<Json>(&s[i..])
+                    && let Ok(v @ (Json::Object(_) | Json::Array(_))) =
+                        serde_json::from_str::<Json>(&s[i..])
                 {
                     return Node::json(v, links);
                 }
@@ -187,7 +215,12 @@ impl Node {
         match self {
             Node::Str(s) => s.len(),
             Node::List(a) => 1 + a.iter().map(Node::weight).sum::<usize>(),
-            Node::Map(m) => 1 + m.iter().map(|(k, x)| k.as_ref().map_or(0, String::len) + x.weight()).sum::<usize>(),
+            Node::Map(m) => {
+                1 + m
+                    .iter()
+                    .map(|(k, x)| k.as_ref().map_or(0, String::len) + x.weight())
+                    .sum::<usize>()
+            }
             Node::Null => 1,
         }
     }
@@ -232,8 +265,14 @@ impl Collector {
         let keep = |x: &Node| !(is_split && matches!(x, Node::Map(_)));
         match n {
             Node::Str(s) => self.string(key, s),
-            Node::List(a) => a.iter().filter(|x| keep(x)).for_each(|x| self.walk(key, x, split)),
-            Node::Map(m) => m.iter().filter(|(_, x)| keep(x)).for_each(|(k, x)| self.walk(k.as_deref(), x, split)),
+            Node::List(a) => a
+                .iter()
+                .filter(|x| keep(x))
+                .for_each(|x| self.walk(key, x, split)),
+            Node::Map(m) => m
+                .iter()
+                .filter(|(_, x)| keep(x))
+                .for_each(|(k, x)| self.walk(k.as_deref(), x, split)),
             Node::Null => {}
         }
     }
@@ -257,9 +296,16 @@ impl Collector {
 
     fn text_runs(&mut self, bytes: &[u8]) {
         let text = String::from_utf8_lossy(bytes);
-        for run in text.split(|c: char| c == char::REPLACEMENT_CHARACTER || (c.is_control() && !c.is_whitespace())) {
+        for run in text.split(|c: char| {
+            c == char::REPLACEMENT_CHARACTER || (c.is_control() && !c.is_whitespace())
+        }) {
             let run = normalize(run);
-            if run.split(' ').filter(|w| w.chars().any(char::is_alphabetic)).count() >= 4 {
+            if run
+                .split(' ')
+                .filter(|w| w.chars().any(char::is_alphabetic))
+                .count()
+                >= 4
+            {
                 self.push(run);
             }
         }
@@ -272,13 +318,22 @@ impl Collector {
     }
 
     fn into_doc(self, item_key: String, link: &str, app_label: &str) -> Option<Doc> {
-        let head = self.title.map(|(_, t)| t).or_else(|| self.strings.first().cloned())?;
+        let head = self
+            .title
+            .map(|(_, t)| t)
+            .or_else(|| self.strings.first().cloned())?;
         let (title, fits) = match cut(&head, MAX_TITLE) {
             Some(short) => (short, false),
             None => (head.clone(), true),
         };
         // A title that fits is not repeated in the text; a cut one keeps its full string there.
-        let mut text = self.strings.iter().filter(|s| !(fits && **s == head)).cloned().collect::<Vec<_>>().join(" ");
+        let mut text = self
+            .strings
+            .iter()
+            .filter(|s| !(fits && **s == head))
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" ");
         truncate(&mut text, MAX_TEXT);
         Some(Doc {
             item_key,
@@ -297,7 +352,11 @@ impl Collector {
 fn is_word(t: &str) -> bool {
     let n = t.chars().count();
     let letters = t.chars().filter(|c| c.is_alphabetic()).count();
-    letters > 0 && letters * 2 >= n && n <= MAX_WORD && !t.contains("://") && !t.starts_with("freenet:")
+    letters > 0
+        && letters * 2 >= n
+        && n <= MAX_WORD
+        && !t.contains("://")
+        && !t.starts_with("freenet:")
 }
 
 /// Three or more words, or a multi-token string of 20+ chars with at least one word.
@@ -352,19 +411,38 @@ mod tests {
     }
 
     fn keys_titles(out: &Extracted) -> Vec<(String, String)> {
-        out.docs.iter().map(|d| (d.item_key.clone(), d.title.clone())).collect()
+        out.docs
+            .iter()
+            .map(|d| (d.item_key.clone(), d.title.clone()))
+            .collect()
     }
 
     fn pairs(v: &[(&str, &str)]) -> Vec<(String, String)> {
-        v.iter().map(|(k, t)| ((*k).to_owned(), (*t).to_owned())).collect()
+        v.iter()
+            .map(|(k, t)| ((*k).to_owned(), (*t).to_owned()))
+            .collect()
     }
 
     #[test]
     fn generic_small_state_one_doc() {
-        let out = run_json(&json!({ "title": "Hello Freenet", "body": "A small state with a few words", "n": 3 }));
-        let [d] = &out.docs[..] else { panic!("{:#?}", out.docs) };
-        assert_eq!((d.item_key.as_str(), d.title.as_str()), (OWN, "Freefold: Hello Freenet"));
-        assert_eq!((d.text.as_str(), d.link.as_str(), d.kind), ("A small state with a few words", &*format!("freenet:{SITE}/"), DocKind::App));
+        let out = run_json(
+            &json!({ "title": "Hello Freenet", "body": "A small state with a few words", "n": 3 }),
+        );
+        let [d] = &out.docs[..] else {
+            panic!("{:#?}", out.docs)
+        };
+        assert_eq!(
+            (d.item_key.as_str(), d.title.as_str()),
+            (OWN, "Freefold: Hello Freenet")
+        );
+        assert_eq!(
+            (d.text.as_str(), d.link.as_str(), d.kind),
+            (
+                "A small state with a few words",
+                &*format!("freenet:{SITE}/"),
+                DocKind::App
+            )
+        );
     }
 
     #[test]
@@ -385,16 +463,35 @@ mod tests {
         });
         let out = run_json(&state);
         let k = |s: &str| format!("{OWN}#{s}");
-        assert_eq!(keys_titles(&out), pairs(&[(&k("a1"), "Freefold: Hello Freenet"), (&k("a2"), "Freefold: Second")]));
+        assert_eq!(
+            keys_titles(&out),
+            pairs(&[
+                (&k("a1"), "Freefold: Hello Freenet"),
+                (&k("a2"), "Freefold: Second")
+            ])
+        );
         assert_eq!(
             out.docs[0].text,
             "Freenet is a peer to peer platform, read more at freenet:E4m5WbaC4cdbpDjL82WfYUnrM9iMnfaaN8Tsn7UHPMjZ"
         );
         assert_eq!(out.docs[1].text, "Second post with enough words");
-        assert!(out.docs.iter().all(|d| d.kind == DocKind::App && d.link == format!("freenet:{SITE}/")));
-        let link = Discovered { id: OTHER.into(), candidate: false };
-        let id = Discovered { id: "4iHVwavsPRixRHtdgEPQFmidW97VutPU43mnd1Q8kjCh".into(), candidate: true };
-        let key = Discovered { id: bs58::encode([7u8; 32]).into_string(), candidate: true };
+        assert!(
+            out.docs
+                .iter()
+                .all(|d| d.kind == DocKind::App && d.link == format!("freenet:{SITE}/"))
+        );
+        let link = Discovered {
+            id: OTHER.into(),
+            candidate: false,
+        };
+        let id = Discovered {
+            id: "4iHVwavsPRixRHtdgEPQFmidW97VutPU43mnd1Q8kjCh".into(),
+            candidate: true,
+        };
+        let key = Discovered {
+            id: bs58::encode([7u8; 32]).into_string(),
+            candidate: true,
+        };
         assert_eq!(out.discovered, vec![link, id, key]);
     }
 
@@ -403,7 +500,9 @@ mod tests {
         let posts: Vec<Json> = (0..3)
             .map(|i| json!({ "subject": format!("Post number {i}"), "body": format!("This is the body of post {i} here") }))
             .collect();
-        let out = run_json(&json!({ "name": "Rust fans", "about": "short about text for us", "posts": posts }));
+        let out = run_json(
+            &json!({ "name": "Rust fans", "about": "short about text for us", "posts": posts }),
+        );
         let k = |i: usize| format!("{OWN}#{i}");
         assert_eq!(
             keys_titles(&out),
@@ -436,34 +535,62 @@ mod tests {
     #[test]
     fn generic_embedded_json_walked() {
         let community = |name: &str, desc: &str| {
-            format!("[freefold:community:v1] {}", json!({ "name": name, "description": desc, "key": vec![9u8; 32] }))
+            format!(
+                "[freefold:community:v1] {}",
+                json!({ "name": name, "description": desc, "key": vec![9u8; 32] })
+            )
         };
         let out = run_json(&json!({ "communities": [
             community("Rust fans", "A place to talk about Rust"),
             community("Gardening", "Plants, soil and compost talk"),
         ]}));
         let k = |i: usize| format!("{OWN}#{i}");
-        assert_eq!(keys_titles(&out), pairs(&[(&k(0), "Freefold: Rust fans"), (&k(1), "Freefold: Gardening")]));
+        assert_eq!(
+            keys_titles(&out),
+            pairs(&[
+                (&k(0), "Freefold: Rust fans"),
+                (&k(1), "Freefold: Gardening")
+            ])
+        );
         assert_eq!(out.docs[0].text, "A place to talk about Rust");
-        assert!(out.docs.iter().all(|d| !d.text.contains(['{', '[', '"'])), "{:#?}", out.docs);
-        assert!(out.discovered.contains(&Discovered { id: bs58::encode([9u8; 32]).into_string(), candidate: true }));
+        assert!(
+            out.docs.iter().all(|d| !d.text.contains(['{', '[', '"'])),
+            "{:#?}",
+            out.docs
+        );
+        assert!(out.discovered.contains(&Discovered {
+            id: bs58::encode([9u8; 32]).into_string(),
+            candidate: true
+        }));
 
         // Text that only looks like it holds JSON stays text.
         let out = run_json(&json!({ "note": "see [1] for the details of this" }));
-        assert_eq!(out.docs[0].title, "Freefold: see [1] for the details of this");
+        assert_eq!(
+            out.docs[0].title,
+            "Freefold: see [1] for the details of this"
+        );
     }
 
     #[test]
     fn generic_caps() {
-        let recs: Vec<Json> = (0..MAX_DOCS + 10).map(|i| json!({ "title": format!("Record {i}") })).collect();
+        let recs: Vec<Json> = (0..MAX_DOCS + 10)
+            .map(|i| json!({ "title": format!("Record {i}") }))
+            .collect();
         let out = run_json(&Json::Array(recs));
         assert_eq!(out.docs.len(), MAX_DOCS);
-        assert_eq!(out.docs.last().unwrap().title, format!("Freefold: Record {}", MAX_DOCS - 1));
+        assert_eq!(
+            out.docs.last().unwrap().title,
+            format!("Freefold: Record {}", MAX_DOCS - 1)
+        );
 
         let long = "lorem ipsum ".repeat(5000);
         let out = run_json(&json!({ "title": "Long", "body": long }));
         let [d] = &out.docs[..] else { panic!() };
-        assert!(d.text.len() <= MAX_TEXT && d.text.len() > MAX_TEXT - 12, "{}", d.text.len());
+        assert!(
+            d.text.len() <= MAX_TEXT && d.text.len() > MAX_TEXT - 12,
+            "{}",
+            d.text.len()
+        );
         assert!(!d.text.ends_with(' '));
     }
 
@@ -478,9 +605,20 @@ mod tests {
         let mut state = Vec::new();
         ciborium::into_writer(&v, &mut state).unwrap();
         let out = run(&state);
-        assert_eq!(out.discovered, vec![Discovered { id: bs58::encode(key).into_string(), candidate: true }]);
-        let [d] = &out.docs[..] else { panic!("{:#?}", out.docs) };
-        assert_eq!((d.title.as_str(), d.text.as_str(), d.item_key.as_str()), ("Freefold: Bob", "", OWN));
+        assert_eq!(
+            out.discovered,
+            vec![Discovered {
+                id: bs58::encode(key).into_string(),
+                candidate: true
+            }]
+        );
+        let [d] = &out.docs[..] else {
+            panic!("{:#?}", out.docs)
+        };
+        assert_eq!(
+            (d.title.as_str(), d.text.as_str(), d.item_key.as_str()),
+            ("Freefold: Bob", "", OWN)
+        );
 
         // Only binary data and no strings: candidates but no doc.
         let mut state = Vec::new();
@@ -501,7 +639,13 @@ mod tests {
         ciborium::into_writer(&v, &mut state).unwrap();
         let out = run(&state);
         let k = |s: &str| format!("{OWN}#{s}");
-        assert_eq!(keys_titles(&out), pairs(&[(&k("x"), "Freefold: Alpha one"), (&k("1"), "Freefold: Beta two")]));
+        assert_eq!(
+            keys_titles(&out),
+            pairs(&[
+                (&k("x"), "Freefold: Alpha one"),
+                (&k("1"), "Freefold: Beta two")
+            ])
+        );
     }
 
     #[test]
@@ -515,7 +659,9 @@ mod tests {
         state.extend_from_slice(b"this is a readable sentence");
         state.push(0x07);
         let out = run(&state);
-        let [d] = &out.docs[..] else { panic!("{:#?}", out.docs) };
+        let [d] = &out.docs[..] else {
+            panic!("{:#?}", out.docs)
+        };
         let long = long.trim();
         // The first run is the title, cut at a word boundary; its full text stays in the text.
         assert_eq!(d.title, format!("Freefold: {}…", &long[..79]));
@@ -533,15 +679,32 @@ mod tests {
     async fn live_freefold_global_index() {
         use freenet_stdlib::prelude::{ContractKey, Parameters};
         const GLOBAL_INDEX: &str = "4iHVwavsPRixRHtdgEPQFmidW97VutPU43mnd1Q8kjCh";
-        let node = crate::node::Node::new(crate::node::DEFAULT_URL, 1, std::time::Duration::from_secs(120));
-        let key = ContractKey::from_params(GLOBAL_INDEX.to_owned(), Parameters::from(vec![])).unwrap();
+        let node = crate::node::Node::new(
+            crate::node::DEFAULT_URL,
+            1,
+            std::time::Duration::from_secs(120),
+        );
+        let key =
+            ContractKey::from_params(GLOBAL_INDEX.to_owned(), Parameters::from(vec![])).unwrap();
         let id = key.encoded_contract_id();
-        let f = node.get(&id, false).await.unwrap().expect("Freefold global index not found");
+        let f = node
+            .get(&id, false)
+            .await
+            .unwrap()
+            .expect("Freefold global index not found");
         let out = extract(&id, SITE, "Freefold", &f.state);
-        eprintln!("state {} bytes, {} docs, {} discovered", f.state.len(), out.docs.len(), out.discovered.len());
+        eprintln!(
+            "state {} bytes, {} docs, {} discovered",
+            f.state.len(),
+            out.docs.len(),
+            out.discovered.len()
+        );
         let with_text = out.docs.iter().filter(|d| !d.text.is_empty()).count();
         let titles: HashSet<&str> = out.docs.iter().map(|d| d.title.as_str()).collect();
-        eprintln!("{with_text} docs with text, {} distinct titles", titles.len());
+        eprintln!(
+            "{with_text} docs with text, {} distinct titles",
+            titles.len()
+        );
         for d in out.docs.iter().filter(|d| !d.text.is_empty()).take(3) {
             eprintln!("{} | {} | {:.120}", d.item_key, d.title, d.text);
         }

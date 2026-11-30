@@ -16,7 +16,12 @@ use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument, Te
 use crate::extract::{Doc, DocKind};
 
 const TOKENIZER: &str = "clover";
-const WRITER_HEAP_BYTES: usize = 50_000_000;
+/// Writer memory budget per indexing thread. Tantivy splits the budget over its threads
+/// (at most 8) and wants at least 15 MB each; a budget, not an allocation: it fills only
+/// between commits (`reprocess` commits once per batch of contracts).
+const WRITER_HEAP_PER_THREAD: usize = 50_000_000;
+/// Tantivy's `MAX_NUM_THREAD` (not exported): `Index::writer` uses at most this many.
+const TANTIVY_MAX_THREADS: usize = 8;
 
 /// Tantivy adapter for `clover_index::tokenize`, so the local index and the published
 /// shards split text the same way. The tokenizer yields terms without source offsets, so
@@ -162,7 +167,11 @@ impl TextIndex {
     }
 
     pub fn writer(&self) -> Result<IndexWriter> {
-        Ok(self.index.writer(WRITER_HEAP_BYTES)?)
+        let threads = std::thread::available_parallelism()
+            .context("number of CPUs")?
+            .get()
+            .min(TANTIVY_MAX_THREADS);
+        Ok(self.index.writer(WRITER_HEAP_PER_THREAD * threads)?)
     }
 
     pub fn delete(&self, w: &IndexWriter, doc_id: u64) {

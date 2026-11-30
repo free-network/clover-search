@@ -45,7 +45,11 @@ pub const RESULTS: usize = 20;
 pub trait Fetch {
     /// The state of contract `id`, the shard called `name`. Errors are shown
     /// to the user as they are, after the shard name.
-    fn get(&self, name: &str, id: ContractInstanceId) -> impl Future<Output = Result<Vec<u8>, String>>;
+    fn get(
+        &self,
+        name: &str,
+        id: ContractInstanceId,
+    ) -> impl Future<Output = Result<Vec<u8>, String>>;
 }
 
 /// The round trip a search is waiting on, with the number of shards in it.
@@ -159,7 +163,9 @@ impl<F: Fetch> Engine<F> {
         let parsed = parse_query(query);
         let filter = parsed.filter();
         let unknown_types = parsed.unknown_types(&manifest);
-        let expanded = self.expand_query(&manifest, &parsed.text, &mut progress).await?;
+        let expanded = self
+            .expand_query(&manifest, &parsed.text, &mut progress)
+            .await?;
         // Without words, the included types' type terms give the candidates.
         let type_only = expanded.terms.is_empty();
         let ids = if type_only {
@@ -167,24 +173,53 @@ impl<F: Fetch> Engine<F> {
         } else {
             term_shards(&manifest, &expanded.names())
         };
-        self.load_all(ids, term_shard_name, |c| &mut c.terms, Stage::Terms, &mut progress)
-            .await?;
+        self.load_all(
+            ids,
+            term_shard_name,
+            |c| &mut c.terms,
+            Stage::Terms,
+            &mut progress,
+        )
+        .await?;
         let mut cands = if type_only {
             type_candidates(&manifest, &filter, &self.cache.borrow().terms, N_CANDIDATES)
         } else {
-            candidates_weighted(&manifest, &expanded.terms, &self.cache.borrow().terms, N_CANDIDATES)
+            candidates_weighted(
+                &manifest,
+                &expanded.terms,
+                &self.cache.borrow().terms,
+                N_CANDIDATES,
+            )
         };
         cands.stale |= expanded.stale;
 
         let ids = factor_shards(&manifest, &cands);
-        self.load_all(ids, factor_shard_name, |c| &mut c.factors, Stage::Factors, &mut progress)
-            .await?;
-        let ranked =
-            rerank_filtered(&manifest, cands, &self.cache.borrow().factors, now_ms, RESULTS, &filter);
+        self.load_all(
+            ids,
+            factor_shard_name,
+            |c| &mut c.factors,
+            Stage::Factors,
+            &mut progress,
+        )
+        .await?;
+        let ranked = rerank_filtered(
+            &manifest,
+            cands,
+            &self.cache.borrow().factors,
+            now_ms,
+            RESULTS,
+            &filter,
+        );
 
         let ids = doc_shards(&manifest, &ranked);
-        self.load_all(ids, doc_shard_name, |c| &mut c.docs, Stage::Docs, &mut progress)
-            .await?;
+        self.load_all(
+            ids,
+            doc_shard_name,
+            |c| &mut c.docs,
+            Stage::Docs,
+            &mut progress,
+        )
+        .await?;
 
         let cache = self.cache.borrow();
         let mut stale = ranked.stale;
@@ -194,12 +229,21 @@ impl<F: Fetch> Engine<F> {
             let shard = &cache.docs[&j];
             stale |= !manifest.doc_current(j, shard.generation);
             match shard.docs.get(&doc_id) {
-                Some(meta) => hits.push(Hit { doc_id, score, meta: meta.clone() }),
+                Some(meta) => hits.push(Hit {
+                    doc_id,
+                    score,
+                    meta: meta.clone(),
+                }),
                 // Its doc shard is from another build than its postings.
                 None => stale = true,
             }
         }
-        Ok(Outcome { hits, stale, manifest, unknown_types })
+        Ok(Outcome {
+            hits,
+            stale,
+            manifest,
+            unknown_types,
+        })
     }
 
     /// The manifest, fetched unless cached.
@@ -243,7 +287,12 @@ impl<F: Fetch> Engine<F> {
             self.load_prefix(manifest, p, progress).await?;
         }
         let cache = self.cache.borrow();
-        Ok(expand(manifest, &tokenize_query(query), prefix.as_deref(), &cache.prefixes))
+        Ok(expand(
+            manifest,
+            &tokenize_query(query),
+            prefix.as_deref(),
+            &cache.prefixes,
+        ))
     }
 
     /// Fetch the prefix shard holding `prefix`, if it is long enough to have one.
@@ -254,7 +303,14 @@ impl<F: Fetch> Engine<F> {
         progress: &mut impl FnMut(Stage),
     ) -> Result<(), SearchError> {
         let ids = prefix_shard(manifest, prefix).into_iter().collect();
-        self.load_all(ids, prefix_shard_name, |c| &mut c.prefixes, |_| Stage::Prefix, progress).await
+        self.load_all(
+            ids,
+            prefix_shard_name,
+            |c| &mut c.prefixes,
+            |_| Stage::Prefix,
+            progress,
+        )
+        .await
     }
 
     /// Fetch, in parallel, the shards among `ids` not cached yet.
@@ -282,17 +338,24 @@ impl<F: Fetch> Engine<F> {
 
     async fn load<T: DeserializeOwned>(&self, name: String) -> Result<T, SearchError> {
         let payload = self.load_payload(&name).await?;
-        decode(&payload).map_err(|e| SearchError::Invalid { shard: name, reason: e.to_string() })
+        decode(&payload).map_err(|e| SearchError::Invalid {
+            shard: name,
+            reason: e.to_string(),
+        })
     }
 
     /// The manifest, its format version checked before anything else in it is read.
     async fn load_manifest(&self) -> Result<Manifest, SearchError> {
         let payload = self.load_payload(MANIFEST_SHARD).await?;
         let m = decode_manifest(&payload).map_err(|e| match e {
-            ManifestError::Format { index } => SearchError::Format { index, ui: FORMAT_VERSION },
-            ManifestError::Decode(e) => {
-                SearchError::Invalid { shard: MANIFEST_SHARD.into(), reason: e.to_string() }
-            }
+            ManifestError::Format { index } => SearchError::Format {
+                index,
+                ui: FORMAT_VERSION,
+            },
+            ManifestError::Decode(e) => SearchError::Invalid {
+                shard: MANIFEST_SHARD.into(),
+                reason: e.to_string(),
+            },
         })?;
         check_manifest(&m)?;
         Ok(m)
@@ -305,9 +368,14 @@ impl<F: Fetch> Engine<F> {
             .fetch
             .get(name, id)
             .await
-            .map_err(|reason| SearchError::Fetch { shard: name.to_owned(), reason })?;
-        let verified = shard::verify(&self.vk, name, &state)
-            .map_err(|e| SearchError::Invalid { shard: name.to_owned(), reason: e.to_string() })?;
+            .map_err(|reason| SearchError::Fetch {
+                shard: name.to_owned(),
+                reason,
+            })?;
+        let verified = shard::verify(&self.vk, name, &state).map_err(|e| SearchError::Invalid {
+            shard: name.to_owned(),
+            reason: e.to_string(),
+        })?;
         Ok(verified.payload.to_vec())
     }
 }
@@ -330,9 +398,9 @@ pub(crate) mod tests {
     use std::collections::BTreeMap;
 
     use clover_index::{
-        DocKind, Factors, Posting, Postings, ShardGenerations, TermEntry, Weights, completion_table,
-        encode, factor_shard_of, prefix_shard_of, proxy, quantize_pagerank, quantize_proxy,
-        term_shard_of, tokenize,
+        DocKind, Factors, Posting, Postings, ShardGenerations, TermEntry, Weights,
+        completion_table, encode, factor_shard_of, prefix_shard_of, proxy, quantize_pagerank,
+        quantize_proxy, term_shard_of, tokenize,
     };
     use ed25519_dalek::SigningKey;
     use futures::executor::block_on;
@@ -352,7 +420,10 @@ pub(crate) mod tests {
     impl Fetch for &Mem {
         async fn get(&self, name: &str, id: ContractInstanceId) -> Result<Vec<u8>, String> {
             self.gets.borrow_mut().push(name.to_owned());
-            self.states.get(&id).cloned().ok_or_else(|| "not found on the network".into())
+            self.states
+                .get(&id)
+                .cloned()
+                .ok_or_else(|| "not found on the network".into())
         }
     }
 
@@ -363,7 +434,10 @@ pub(crate) mod tests {
     impl Mem {
         pub(crate) fn put<T: serde::Serialize>(&mut self, name: &str, payload: &T) {
             let state = shard::sign(&sk(), name, NOW, &encode(payload));
-            self.states.insert(shard::instance_id(&CODE, &sk().verifying_key(), name), state);
+            self.states.insert(
+                shard::instance_id(&CODE, &sk().verifying_key(), name),
+                state,
+            );
         }
     }
 
@@ -401,7 +475,10 @@ pub(crate) mod tests {
                 doc: vec![generation; 2],
                 prefix: vec![generation; 2],
             },
-            apps: clover_index::BUILTIN_APPS.iter().map(|a| a.to_string()).collect(),
+            apps: clover_index::BUILTIN_APPS
+                .iter()
+                .map(|a| a.to_string())
+                .collect(),
         };
         let mut mem = Mem::default();
         let mut terms: BTreeMap<String, Vec<Posting>> = BTreeMap::new();
@@ -417,7 +494,10 @@ pub(crate) mod tests {
             for t in seen {
                 let tf = toks.iter().filter(|x| **x == t).count() as u16;
                 let proxy = quantize_proxy(proxy(tf, dl));
-                terms.entry(t).or_default().push(Posting { doc: id, tf, proxy });
+                terms
+                    .entry(t)
+                    .or_default()
+                    .push(Posting { doc: id, tf, proxy });
             }
             let f = Factors {
                 pagerank: quantize_pagerank(*pr),
@@ -428,31 +508,67 @@ pub(crate) mod tests {
             };
             factors
                 .entry(factor_shard_of(id, 2))
-                .or_insert_with(|| FactorShard { generation, docs: BTreeMap::new() })
+                .or_insert_with(|| FactorShard {
+                    generation,
+                    docs: BTreeMap::new(),
+                })
                 .docs
                 .insert(id, f);
             metas
                 .entry(doc_shard_of(id, 2))
-                .or_insert_with(|| DocShard { generation, docs: BTreeMap::new() })
+                .or_insert_with(|| DocShard {
+                    generation,
+                    docs: BTreeMap::new(),
+                })
                 .docs
                 .insert(id, meta(text, DocKind::Page));
         }
         let mut shards: BTreeMap<u32, TermShard> = (0..4)
-            .map(|i| (i, TermShard { generation, terms: BTreeMap::new() }))
+            .map(|i| {
+                (
+                    i,
+                    TermShard {
+                        generation,
+                        terms: BTreeMap::new(),
+                    },
+                )
+            })
             .collect();
-        let dfs: Vec<(String, u32)> = terms.iter().map(|(t, p)| (t.clone(), p.len() as u32)).collect();
+        let dfs: Vec<(String, u32)> = terms
+            .iter()
+            .map(|(t, p)| (t.clone(), p.len() as u32))
+            .collect();
         let mut prefixes: BTreeMap<u32, PrefixShard> = (0..2)
-            .map(|i| (i, PrefixShard { generation, prefixes: BTreeMap::new() }))
+            .map(|i| {
+                (
+                    i,
+                    PrefixShard {
+                        generation,
+                        prefixes: BTreeMap::new(),
+                    },
+                )
+            })
             .collect();
         for (k, v) in completion_table(dfs.iter().map(|(t, df)| (t.as_str(), *df))) {
-            prefixes.get_mut(&prefix_shard_of(&k, 2)).unwrap().prefixes.insert(k, v);
+            prefixes
+                .get_mut(&prefix_shard_of(&k, 2))
+                .unwrap()
+                .prefixes
+                .insert(k, v);
         }
         for (i, s) in prefixes {
             mem.put(&prefix_shard_name(i), &s);
         }
         for (t, p) in terms {
-            let entry = TermEntry { df: p.len() as u32, postings: Postings::new(p) };
-            shards.get_mut(&term_shard_of(&t, 4)).unwrap().terms.insert(t, entry);
+            let entry = TermEntry {
+                df: p.len() as u32,
+                postings: Postings::new(p),
+            };
+            shards
+                .get_mut(&term_shard_of(&t, 4))
+                .unwrap()
+                .terms
+                .insert(t, entry);
         }
         for (i, s) in shards {
             mem.put(&term_shard_name(i), &s);
@@ -487,7 +603,10 @@ pub(crate) mod tests {
         let o = block_on(engine.search("Freenet ", NOW, |s| stages.push(s))).unwrap();
         // BM25 (avgdl 2.25): tf 1 in 2 tokens doubled by pagerank 1 beats tf 2 in 3,
         // which beats tf 1 in 2.
-        assert_eq!(titles(&o), ["freenet node", "freenet freenet blog", "freenet search"]);
+        assert_eq!(
+            titles(&o),
+            ["freenet node", "freenet freenet blog", "freenet search"]
+        );
         assert!(!o.stale);
         assert_eq!(o.manifest.generation, 1);
         assert_eq!(stages[..2], [Stage::Manifest, Stage::Terms(1)]);
@@ -563,8 +682,18 @@ pub(crate) mod tests {
         m.format_version = FORMAT_VERSION + 1;
         mem.put(MANIFEST_SHARD, &m);
         let err = search(&mem).unwrap_err();
-        assert_eq!(err, SearchError::Format { index: FORMAT_VERSION + 1, ui: FORMAT_VERSION });
-        assert!(err.to_string().contains("a matching UI has to be published"), "{err}");
+        assert_eq!(
+            err,
+            SearchError::Format {
+                index: FORMAT_VERSION + 1,
+                ui: FORMAT_VERSION
+            }
+        );
+        assert!(
+            err.to_string()
+                .contains("a matching UI has to be published"),
+            "{err}"
+        );
 
         // A v1 manifest (no format_version; postings scored against score_max).
         #[derive(serde::Serialize)]
@@ -572,22 +701,41 @@ pub(crate) mod tests {
             generation: u64,
             score_max: f32,
         }
-        mem.put(MANIFEST_SHARD, &V1 { generation: 1, score_max: 3.0 });
-        assert_eq!(search(&mem).unwrap_err(), SearchError::Format { index: 1, ui: FORMAT_VERSION });
+        mem.put(
+            MANIFEST_SHARD,
+            &V1 {
+                generation: 1,
+                score_max: 3.0,
+            },
+        );
+        assert_eq!(
+            search(&mem).unwrap_err(),
+            SearchError::Format {
+                index: 1,
+                ui: FORMAT_VERSION
+            }
+        );
     }
 
     #[test]
     fn failures_are_reported() {
         let mut mem = publish(&[("freenet", 0.0)], 1);
         let t = term_shard_name(term_shard_of("freenet", 4));
-        mem.states.remove(&shard::instance_id(&CODE, &sk().verifying_key(), &t));
+        mem.states
+            .remove(&shard::instance_id(&CODE, &sk().verifying_key(), &t));
         let engine = Engine::new(&mem, sk().verifying_key(), CODE);
         let err = block_on(engine.search("freenet", NOW, |_| {})).unwrap_err();
         assert_eq!(
             err,
-            SearchError::Fetch { shard: t.clone(), reason: "not found on the network".into() }
+            SearchError::Fetch {
+                shard: t.clone(),
+                reason: "not found on the network".into()
+            }
         );
-        assert_eq!(err.to_string(), format!("Could not fetch shard {t}: not found on the network"));
+        assert_eq!(
+            err.to_string(),
+            format!("Could not fetch shard {t}: not found on the network")
+        );
 
         // Signed by someone else.
         let mem = publish(&[("freenet", 0.0)], 1);
@@ -623,11 +771,20 @@ pub(crate) mod tests {
         let engine = Engine::new(&mem, sk().verifying_key(), CODE);
 
         // Autocomplete: by df, filtered by the whole prefix; nothing after a space.
-        assert_eq!(block_on(engine.complete("fre")).unwrap(), ["freenet", "freedom"]);
-        assert_eq!(block_on(engine.complete("search freen")).unwrap(), ["freenet"]);
+        assert_eq!(
+            block_on(engine.complete("fre")).unwrap(),
+            ["freenet", "freedom"]
+        );
+        assert_eq!(
+            block_on(engine.complete("search freen")).unwrap(),
+            ["freenet"]
+        );
         assert!(block_on(engine.complete("fre ")).unwrap().is_empty());
         assert!(block_on(engine.complete("f")).unwrap().is_empty());
-        let mut expected = vec![MANIFEST_SHARD.to_string(), prefix_shard_name(prefix_shard_of("fre", 2))];
+        let mut expected = vec![
+            MANIFEST_SHARD.to_string(),
+            prefix_shard_name(prefix_shard_of("fre", 2)),
+        ];
         let free = prefix_shard_name(prefix_shard_of("free", 2));
         if !expected.contains(&free) {
             expected.push(free);
@@ -640,10 +797,18 @@ pub(crate) mod tests {
         assert!(!stages.contains(&Stage::Prefix));
         let mut found = titles(&o);
         found.sort();
-        assert_eq!(found, ["freedom fighters", "freenet node", "freenet search"]);
+        assert_eq!(
+            found,
+            ["freedom fighters", "freenet node", "freenet search"]
+        );
 
         // With a trailing space the word is complete: no prefix matches.
-        assert!(block_on(engine.search("fre ", NOW, |_| {})).unwrap().hits.is_empty());
+        assert!(
+            block_on(engine.search("fre ", NOW, |_| {}))
+                .unwrap()
+                .hits
+                .is_empty()
+        );
 
         // A typed word outranks a completion of the same df.
         let o = block_on(engine.search("fighters freen", NOW, |_| {})).unwrap();
@@ -653,7 +818,10 @@ pub(crate) mod tests {
         let engine = Engine::new(&mem, sk().verifying_key(), CODE);
         let mut stages = vec![];
         block_on(engine.search("cook", NOW, |s| stages.push(s))).unwrap();
-        assert_eq!(stages[..3], [Stage::Manifest, Stage::Prefix, Stage::Terms(1)]);
+        assert_eq!(
+            stages[..3],
+            [Stage::Manifest, Stage::Prefix, Stage::Terms(1)]
+        );
     }
 
     #[test]
@@ -668,22 +836,45 @@ pub(crate) mod tests {
         assert!(o.stale, "prefix shard of another generation");
         assert_eq!(titles(&o), ["freenet"]);
 
-        mem.states.remove(&shard::instance_id(&CODE, &sk().verifying_key(), &p));
+        mem.states
+            .remove(&shard::instance_id(&CODE, &sk().verifying_key(), &p));
         let engine = Engine::new(&mem, sk().verifying_key(), CODE);
-        let fetch_err = SearchError::Fetch { shard: p, reason: "not found on the network".into() };
+        let fetch_err = SearchError::Fetch {
+            shard: p,
+            reason: "not found on the network".into(),
+        };
         assert_eq!(block_on(engine.complete("fre")).unwrap_err(), fetch_err);
-        assert_eq!(block_on(engine.search("fre", NOW, |_| {})).unwrap_err(), fetch_err);
+        assert_eq!(
+            block_on(engine.search("fre", NOW, |_| {})).unwrap_err(),
+            fetch_err
+        );
         // A finished word needs no prefix shard.
-        assert_eq!(titles(&block_on(engine.search("freenet ", NOW, |_| {})).unwrap()), ["freenet"]);
+        assert_eq!(
+            titles(&block_on(engine.search("freenet ", NOW, |_| {})).unwrap()),
+            ["freenet"]
+        );
     }
 
     #[test]
     fn type_filters() {
-        let mem = publish(&[("freenet search", 0.0), ("freenet node", 1.0), ("cooking", 0.0)], 1);
+        let mem = publish(
+            &[
+                ("freenet search", 0.0),
+                ("freenet node", 1.0),
+                ("cooking", 0.0),
+            ],
+            1,
+        );
         let engine = Engine::new(&mem, sk().verifying_key(), CODE);
         let search = |q: &str| block_on(engine.search(q, NOW, |_| {})).unwrap();
-        assert_eq!(titles(&search("type:page freenet")), ["freenet node", "freenet search"]);
-        assert_eq!(titles(&search("type:website freenet")), ["freenet node", "freenet search"]);
+        assert_eq!(
+            titles(&search("type:page freenet")),
+            ["freenet node", "freenet search"]
+        );
+        assert_eq!(
+            titles(&search("type:website freenet")),
+            ["freenet node", "freenet search"]
+        );
         assert!(titles(&search("type:peep freenet")).is_empty());
         assert!(titles(&search("-type:website freenet")).is_empty());
         let o = search("type:Nope freenet");
@@ -693,7 +884,14 @@ pub(crate) mod tests {
         // Words are still prefix-matched after a filter; the filter isn't a word.
         assert_eq!(titles(&search("type:page cook")), ["cooking"]);
         assert!(block_on(engine.complete("type:pa")).unwrap().is_empty());
-        assert_eq!(block_on(engine.complete("type:page coo")).unwrap(), ["cook"]);
-        assert!(block_on(engine.types()).unwrap().contains(&"freenames".to_string()));
+        assert_eq!(
+            block_on(engine.complete("type:page coo")).unwrap(),
+            ["cook"]
+        );
+        assert!(
+            block_on(engine.types())
+                .unwrap()
+                .contains(&"freenames".to_string())
+        );
     }
 }

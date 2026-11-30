@@ -9,11 +9,11 @@
 
 use std::collections::HashMap;
 
-use crate::types::TypeFilter;
 use crate::format::{
     BM25_K1, DocKind, FactorShard, Manifest, TermShard, Weights, bm25_tf, dequantize_pagerank,
     dequantize_proxy, doc_shard_of, factor_shard_of, idf, term_shard_of,
 };
+use crate::types::TypeFilter;
 
 /// Default number of candidates handed to [`rerank`] (DESIGN §6).
 pub const N_CANDIDATES: usize = 200;
@@ -158,7 +158,14 @@ pub fn rerank(
     now_ms: u64,
     k: usize,
 ) -> Hits {
-    rerank_filtered(manifest, candidates, shards, now_ms, k, &TypeFilter::default())
+    rerank_filtered(
+        manifest,
+        candidates,
+        shards,
+        now_ms,
+        k,
+        &TypeFilter::default(),
+    )
 }
 
 /// [`rerank`], keeping only the candidates whose factors pass `filter` (`type:`
