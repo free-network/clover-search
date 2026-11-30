@@ -1,6 +1,7 @@
-//! `clover-search build`: turn the crawl (SQLite store + tantivy index) into the published
-//! shard payloads of DESIGN §5 — `manifest`, `t/<i>`, `f/<k>`, `d/<j>` — plus a JSON
-//! build report.
+//! `clover-search build`: turn the processed data (`processed.sqlite`, with
+//! `crawl.sqlite` attached for contracts and the blocklist, and the tantivy index) into
+//! the published shard payloads of DESIGN §5 — `manifest`, `t/<i>`, `f/<k>`, `d/<j>` —
+//! plus a JSON build report.
 //!
 //! * Term shards are read straight from tantivy's term dictionaries and postings. A
 //!   term's posting for a doc holds its weighted term frequency (the raw frequency in
@@ -59,9 +60,11 @@ pub const SNIPPET_CHARS: usize = 200;
 pub const REPORT_FILE: &str = "report.json";
 
 pub struct Options<'a> {
-    /// Crawl store (SQLite).
-    pub db: &'a Path,
-    /// Crawl tantivy index.
+    /// Crawl database (`crawl.sqlite`: contracts, blocklist).
+    pub crawl_db: &'a Path,
+    /// Processed database (`processed.sqlite`: docs, edges, sources, aliases).
+    pub processed_db: &'a Path,
+    /// Processed tantivy index.
     pub index_dir: &'a Path,
     /// Output directory; replaced if it holds a previous build.
     pub out: &'a Path,
@@ -140,19 +143,23 @@ const REQUIRED_TABLES: [&str; 6] = [
     "aliases",
 ];
 
-fn load_store(path: &Path) -> Result<StoreData> {
-    ensure!(
-        path.exists(),
-        "crawl store {} does not exist",
-        path.display()
-    );
+/// Reads the processed database with the crawl database attached.
+fn load_store(crawl_db: &Path, processed_db: &Path) -> Result<StoreData> {
+    for path in [crawl_db, processed_db] {
+        ensure!(path.exists(), "{} does not exist", path.display());
+    }
+    let path = processed_db;
     let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let crawl_path = crawl_db
+        .to_str()
+        .with_context(|| format!("{} is not valid UTF-8", crawl_db.display()))?;
+    conn.execute("ATTACH DATABASE ?1 AS crawl_db", [crawl_path])?;
     let missing: Vec<&str> = REQUIRED_TABLES
         .iter()
         .copied()
         .filter(|t| {
             conn.query_row(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                "SELECT 1 FROM pragma_table_list WHERE type = 'table' AND name = ?1",
                 [t],
                 |_| Ok(()),
             )
@@ -161,8 +168,9 @@ fn load_store(path: &Path) -> Result<StoreData> {
         .collect();
     if !missing.is_empty() {
         bail!(
-            "crawl store {} lacks table(s) {} — run a crawler that creates them",
+            "{} (with {} attached) lacks table(s) {} — run a crawler that creates them",
             path.display(),
+            crawl_db.display(),
             missing.join(", ")
         );
     }
@@ -541,7 +549,7 @@ fn kind_report(shards: &[Encoded], generation: u64) -> KindReport {
 /// Run a build: read the crawl, write the shards to `opts.out`, record the generation in
 /// `state`. Returns the report (also written to `<out>/report.json`).
 pub fn build(state: &BuildState, opts: &Options) -> Result<Report> {
-    let store = load_store(opts.db)?;
+    let store = load_store(opts.crawl_db, opts.processed_db)?;
     ensure!(
         opts.index_dir.join("meta.json").exists(),
         "no tantivy index in {}",

@@ -6,7 +6,7 @@ use rusqlite::Connection;
 
 use super::*;
 use crate::extract::{self, Discovered, Doc};
-use crate::store::{FetchOutcome, Store};
+use crate::store::{DocRow, ProcessedOutcome, Store};
 use crate::text_index::TextIndex;
 
 pub(crate) const NOW: u64 = 1_790_000_000_000;
@@ -44,8 +44,12 @@ pub(crate) struct Crawl {
 }
 
 impl Crawl {
+    /// The processed database.
     pub fn db(&self) -> PathBuf {
-        self.dir.path().join("clover.sqlite")
+        self.dir.path().join("processed.sqlite")
+    }
+    pub fn crawl_db(&self) -> PathBuf {
+        self.dir.path().join("crawl.sqlite")
     }
     pub fn index(&self) -> PathBuf {
         self.dir.path().join("index")
@@ -60,7 +64,7 @@ impl Crawl {
 pub(crate) fn crawl() -> Crawl {
     let dir = tempfile::tempdir().unwrap();
     let c = Crawl { dir };
-    let mut store = Store::open(&c.db()).unwrap();
+    let mut store = Store::open(&c.crawl_db(), &c.db()).unwrap();
     let index = TextIndex::open(&c.index()).unwrap();
     let mut w = index.writer().unwrap();
     let contracts: [(&str, Vec<Doc>, &[&str]); 4] = [
@@ -100,14 +104,17 @@ pub(crate) fn crawl() -> Crawl {
     ];
     for (id, docs, links) in &contracts {
         store.add_seed(id).unwrap();
-        let items: Vec<(String, String)> = docs
+        let keys: Vec<String> = docs.iter().map(|d| d.item_key.clone()).collect();
+        let ids = store.assign_doc_ids(id, &keys).unwrap();
+        let rows: Vec<DocRow> = docs
             .iter()
-            .map(|d| (d.item_key.clone(), "page".to_string()))
-            .collect();
-        let ids = store.assign_doc_ids(id, &items).unwrap();
-        let rows: Vec<(String, String, String)> = docs
-            .iter()
-            .map(|d| (d.item_key.clone(), "page".into(), "h".into()))
+            .zip(&ids)
+            .map(|(d, doc_id)| DocRow {
+                doc_id: *doc_id,
+                item_key: d.item_key.clone(),
+                kind: "page".into(),
+                hash: "h".into(),
+            })
             .collect();
         let discovered: Vec<Discovered> = links
             .iter()
@@ -116,16 +123,15 @@ pub(crate) fn crawl() -> Crawl {
                 candidate: false,
             })
             .collect();
+        store.enqueue_unlinked(id, &discovered).unwrap();
         store
-            .record_fetch(&FetchOutcome {
+            .record_processed(&ProcessedOutcome {
                 id,
-                code_hash: "code",
                 kind: "website",
                 state_hash: "s",
                 now: 0,
-                next_fetch: 1,
                 docs: &rows,
-                discovered: &discovered,
+                links: &discovered,
                 title: None,
                 aliases: &[],
                 code_links: &[],
@@ -151,11 +157,16 @@ pub(crate) fn crawl() -> Crawl {
     drop(store);
 
     add_crawler_tables(&c.db());
+    Connection::open(c.crawl_db())
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO blocklist (contract_id, reason) VALUES ('C', 'spam');
+             INSERT INTO blocklist (author, reason) VALUES ('spammer', 'spam');",
+        )
+        .unwrap();
     let conn = Connection::open(c.db()).unwrap();
     conn.execute_batch(
-        "INSERT INTO blocklist (contract_id, reason) VALUES ('C', 'spam');
-         INSERT INTO blocklist (author, reason) VALUES ('spammer', 'spam');
-         INSERT INTO sources VALUES ('A', 'https://github.com/low/a', 'site-links', 'low');
+        "INSERT INTO sources VALUES ('A', 'https://github.com/low/a', 'site-links', 'low');
          INSERT INTO sources VALUES ('A', 'https://github.com/high/a', 'known', 'high');
          INSERT INTO aliases VALUES ('A', 'bob/search', 'B');
          INSERT INTO aliases VALUES ('A', 'alice/search', 'B');
@@ -203,11 +214,16 @@ pub(crate) fn change_doc(c: &Crawl, item_key: &str, text: &str) {
 
 /// Add a new page `item_key` with `text` (no title) to `contract`.
 pub(crate) fn add_doc(c: &Crawl, contract: &str, item_key: &str, text: &str) -> u32 {
-    let mut store = Store::open(&c.db()).unwrap();
-    let id = store
-        .assign_doc_ids(contract, &[(item_key.into(), "page".into())])
-        .unwrap()[0];
+    let mut store = Store::open(&c.crawl_db(), &c.db()).unwrap();
+    let id = store.assign_doc_ids(contract, &[item_key.into()]).unwrap()[0];
     drop(store);
+    Connection::open(c.db())
+        .unwrap()
+        .execute(
+            "INSERT INTO docs VALUES (?1, ?2, ?3, 'page', 'h')",
+            rusqlite::params![id as i64, contract, item_key],
+        )
+        .unwrap();
     let index = TextIndex::open(&c.index()).unwrap();
     let mut w = index.writer().unwrap();
     index
@@ -238,7 +254,8 @@ pub(crate) fn run_build(c: &Crawl, state: &BuildState, now_ms: u64) -> Result<Re
     build(
         state,
         &Options {
-            db: &c.db(),
+            crawl_db: &c.crawl_db(),
+            processed_db: &c.db(),
             index_dir: &c.index(),
             out: &c.out(),
             now_ms,

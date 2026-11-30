@@ -1,5 +1,6 @@
 //! The crawl loop: take due contracts from the frontier, fetch, store the raw bytes,
-//! classify, extract, index.
+//! then process them: classify, extract, index. Processing is shared with
+//! `clover-search reprocess` ([`crate::reprocess`]), which runs it over the stored bytes.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::LazyLock;
@@ -23,7 +24,9 @@ use crate::extract::{
 use crate::node::{Fetched, Node, is_unavailable};
 use crate::seeds::{Seeds, parse_id};
 use crate::sources::{self, replace_and_reindex, site_link_sources};
-use crate::store::{Confidence, Due, FetchOutcome, Method, Source, Status, Store};
+use crate::store::{
+    Confidence, DocRow, Due, Method, ProcessedOutcome, Source, Status, Store, Stored,
+};
 use crate::text_index::{TextIndex, doc_kind_str};
 
 const HOUR: i64 = 60 * 60;
@@ -139,7 +142,7 @@ pub struct Stats {
     pub docs_removed: usize,
 }
 
-fn unix_now() -> i64 {
+pub(crate) fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("system clock before 1970")
@@ -295,28 +298,53 @@ pub async fn crawl<F: Fetcher>(
     Ok(c.stats)
 }
 
-/// Per-run crawl state around the store, the text index and the blob store.
-struct Crawler<'a> {
-    store: &'a mut Store,
+/// Per-run state around the store, the text index and the blob store, for crawling and
+/// for reprocessing.
+pub(crate) struct Crawler<'a> {
+    pub(crate) store: &'a mut Store,
     index: &'a TextIndex,
-    blobs: &'a Blobs,
-    writer: IndexWriter,
-    stats: Stats,
+    pub(crate) blobs: &'a Blobs,
+    pub(crate) writer: IndexWriter,
+    pub(crate) stats: Stats,
     names: NameCache,
     /// Code hashes the pointers named this run.
-    resolved: Resolved,
+    pub(crate) resolved: Resolved,
 }
 
 struct Applied<'a> {
     id: &'a str,
-    code_hash: &'a str,
     kind: &'a Kind,
     state_hash: &'a str,
     now: i64,
 }
 
+/// A contract's original data, as [`Crawler::process`] takes it.
+pub(crate) struct Input<'a> {
+    pub id: &'a str,
+    pub code_hash: &'a str,
+    pub state: &'a [u8],
+    /// The stored instance parameters (`None` for contracts crawled before they were kept).
+    pub params: Option<&'a [u8]>,
+    pub now: i64,
+}
+
+/// What processing one contract came to.
+pub(crate) enum Outcome {
+    Processed,
+    /// The extractor failed (the contract's fault, not ours): the reason.
+    Failed(String),
+}
+
+/// The pointer records resolved before anything else, River's first.
+pub(crate) const POINTERS: [&str; 2] = [river::ROOM_POINTER_ID, atlas::INDEX_POINTER_ID];
+
 impl<'a> Crawler<'a> {
-    fn new(store: &'a mut Store, index: &'a TextIndex, blobs: &'a Blobs) -> Result<Self> {
+    pub(crate) fn new(
+        store: &'a mut Store,
+        index: &'a TextIndex,
+        blobs: &'a Blobs,
+    ) -> Result<Self> {
+        store.restore_migrated()?;
         Ok(Self {
             writer: index.writer()?,
             store,
@@ -335,6 +363,34 @@ impl<'a> Crawler<'a> {
         for id in seeds.contracts.iter().chain(&freebird::directory_ids()) {
             self.store.add_seed(id)?;
         }
+        self.known_sources(seeds)?;
+        // Cached code searches are re-derived (directories, confidence) at every run start.
+        let n = sources::refresh_code_search(self.store, self.index, &self.writer)?;
+        self.writer.commit()?;
+        if n > 0 {
+            info!(contracts = n, "code-search sources re-derived; re-indexed");
+        }
+
+        for pointer in POINTERS {
+            self.store.add_pointer(pointer)?;
+            let due = self
+                .store
+                .due_entry(pointer)?
+                .context("pointer row just added")?;
+            let result = loop {
+                match fetcher.get(pointer, due.code_hash.is_none()).await {
+                    Err(e) if is_unavailable(&e) => wait_for_node(fetcher, &e).await?,
+                    result => break result,
+                }
+            };
+            self.handle(due, result)?;
+        }
+        self.check_resolved()?;
+        self.seed_river_rooms(seeds)
+    }
+
+    /// Replace the `known` sources with the `[[source]]` entries of `seeds.toml`.
+    pub(crate) fn known_sources(&mut self, seeds: &Seeds) -> Result<()> {
         let known: Vec<Source> = seeds
             .sources
             .iter()
@@ -357,27 +413,12 @@ impl<'a> Crawler<'a> {
         if n > 0 {
             info!(contracts = n, "known sources changed; re-indexed");
         }
-        // Cached code searches are re-derived (directories, confidence) at every run start.
-        let n = sources::refresh_code_search(self.store, self.index, &self.writer)?;
-        self.writer.commit()?;
-        if n > 0 {
-            info!(contracts = n, "code-search sources re-derived; re-indexed");
-        }
+        Ok(())
+    }
 
-        for pointer in [river::ROOM_POINTER_ID, atlas::INDEX_POINTER_ID] {
-            self.store.add_pointer(pointer)?;
-            let due = self
-                .store
-                .due_entry(pointer)?
-                .context("pointer row just added")?;
-            let result = loop {
-                match fetcher.get(pointer, due.code_hash.is_none()).await {
-                    Err(e) if is_unavailable(&e) => wait_for_node(fetcher, &e).await?,
-                    result => break result,
-                }
-            };
-            self.handle(due, result)?;
-        }
+    /// Fails unless both pointers resolved: without the current code hashes, rooms and the
+    /// Atlas index can't be classified.
+    pub(crate) fn check_resolved(&self) -> Result<()> {
         if self.resolved.river_room.is_none() {
             bail!(
                 "the River room pointer {} did not resolve (see the warning above); \
@@ -391,7 +432,11 @@ impl<'a> Crawler<'a> {
                 atlas::INDEX_POINTER_ID
             );
         }
+        Ok(())
+    }
 
+    /// Record the `[[river_room]]` owners of `seeds.toml` and enqueue their rooms as seeds.
+    pub(crate) fn seed_river_rooms(&mut self, seeds: &Seeds) -> Result<()> {
         let owners = seeds
             .river_owners
             .iter()
@@ -493,8 +538,8 @@ impl<'a> Crawler<'a> {
         self.store.add_freebird_authors(&rows)
     }
 
-    /// A feed's author: from its parameters when they came with this fetch, else as learnt
-    /// from a directory, inbox or feed.
+    /// A feed's author: from its stored parameters, else as learnt from a directory, inbox
+    /// or feed.
     fn freebird_author(&mut self, id: &str, params: Option<&[u8]>) -> Result<freebird::Author> {
         if let Some(params) = params {
             let author = freebird::author_from_params(params)?;
@@ -510,8 +555,8 @@ impl<'a> Crawler<'a> {
         }
     }
 
-    /// A room's owner: from its parameters when they came with this fetch, else as learnt
-    /// from seeds, invites or Atlas.
+    /// A room's owner: from its stored parameters, else as learnt from seeds, invites or
+    /// Atlas.
     fn river_owner(&mut self, id: &str, params: Option<&[u8]>) -> Result<[u8; 32]> {
         if let Some(params) = params {
             let p: river_core::room_state::ChatRoomParametersV1 =
@@ -566,46 +611,100 @@ impl<'a> Crawler<'a> {
             (None, Some(h)) => h.clone(),
             (None, None) => bail!("no code hash for {id}"),
         };
-        // The raw bytes go to disk before extraction, so a failing extractor keeps them.
+        // The raw bytes (and the parameters) go to disk before extraction, so a failing
+        // extractor keeps them.
         self.store_blobs(id, &fetched)?;
+        let params = self.store.params_of(id)?;
+        let input = Input {
+            id,
+            code_hash: &code_hash,
+            state: &fetched.state,
+            params: params.as_deref(),
+            now,
+        };
+        // The fetch is recorded in the crawl database before the processed data is written.
+        let record = |store: &Store, kind: &Kind| {
+            store.record_ok(id, now, now + recrawl_interval(kind.name())?)
+        };
+        match self.process(&input, record)? {
+            Outcome::Processed => Ok(()),
+            Outcome::Failed(why) => self.fail(&due, now, &why),
+        }
+    }
 
-        let kind = classify(id, &code_hash, &fetched.state, &self.resolved, || {
-            self.store.app_for_code(&code_hash)
+    /// Classify and extract a contract, enqueue the contracts it leads to, call `record`,
+    /// then index the docs and write the processed data. The crawl and `reprocess` both
+    /// come through here. Errors returned are store, blob or index failures; an extractor
+    /// failure is an [`Outcome::Failed`].
+    pub(crate) fn process(
+        &mut self,
+        input: &Input,
+        record: impl FnOnce(&Store, &Kind) -> Result<()>,
+    ) -> Result<Outcome> {
+        let Input {
+            id,
+            code_hash,
+            state,
+            params,
+            now,
+        } = *input;
+        let kind = classify(id, code_hash, state, &self.resolved, || {
+            self.store.app_for_code(code_hash)
         })?;
         if kind == Kind::FreenamesZone
-            && let Some(code) = &fetched.code
-            && let Some(persona) = code.params.get(..32)
+            && let Some(persona) = params.and_then(|p| p.get(..32))
         {
             self.store.set_zone_persona(id, &hex::encode(persona))?;
         }
-        let params = fetched.code.as_ref().map(|c| c.params.as_slice());
-        let extracted = match self.extract(id, &kind, &code_hash, &fetched.state, params) {
+        let extracted = match self.extract(id, &kind, code_hash, state, params) {
             Ok(x) => x,
             Err(e) => {
-                let why = format!("{} extractor failed: {e:#}", kind.name());
-                return self.fail(&due, now, &why);
+                return Ok(Outcome::Failed(format!(
+                    "{} extractor failed: {e:#}",
+                    kind.name()
+                )));
             }
         };
         info!(
             %id,
             kind = kind.name(),
-            bytes = fetched.state.len(),
+            bytes = state.len(),
             docs = extracted.docs.len(),
             links = extracted.discovered.len(),
             aliases = extracted.aliases.len(),
             app_code = extracted.app_code.len(),
-            "fetched"
+            "processed"
         );
+        self.store.enqueue_unlinked(id, &extracted.discovered)?;
+        record(self.store, &kind)?;
         self.apply(
             Applied {
                 id,
-                code_hash: &code_hash,
                 kind: &kind,
-                state_hash: &state_hash,
+                state_hash: &blobs::hash(state),
                 now,
             },
             &extracted,
-        )
+        )?;
+        Ok(Outcome::Processed)
+    }
+
+    /// [`Crawler::process`] a contract from its stored state, recording nothing about
+    /// fetching (`reprocess`).
+    pub(crate) fn process_stored(&mut self, s: &Stored, now: i64) -> Result<Outcome> {
+        let code_hash = s
+            .code_hash
+            .as_deref()
+            .with_context(|| format!("{} has a stored state but no code hash", s.id))?;
+        let state = self.blobs.get(&s.state_blob)?;
+        let input = Input {
+            id: &s.id,
+            code_hash,
+            state: &state,
+            params: s.params.as_deref(),
+            now,
+        };
+        self.process(&input, |_, _| Ok(()))
     }
 
     fn fail(&mut self, due: &Due, now: i64, why: &dyn std::fmt::Display) -> Result<()> {
@@ -631,7 +730,7 @@ impl<'a> Crawler<'a> {
             id,
             &state_blob,
             code.as_ref()
-                .map(|(c, blob, _)| (c.hash.as_str(), blob.as_str())),
+                .map(|(c, blob, _)| (c.hash.as_str(), blob.as_str(), c.params.as_slice())),
         )?;
         for blob in orphans {
             debug!(%id, blob, "deleting unreferenced blob");
@@ -647,7 +746,7 @@ impl<'a> Crawler<'a> {
         Ok(())
     }
 
-    /// `params` are the instance's parameters when the code came with this fetch.
+    /// `params` are the instance's stored parameters.
     fn extract(
         &mut self,
         id: &str,
@@ -859,15 +958,12 @@ impl<'a> Crawler<'a> {
     }
 
     /// Index the extracted docs (noindex ones are skipped) with the contract's aliases,
-    /// re-index the targets whose aliases changed, and store the fetch.
+    /// re-index the targets whose aliases changed, and store the processed data.
     fn apply(&mut self, a: Applied, extracted: &Extracted) -> Result<()> {
         let (store, index, writer) = (&mut *self.store, self.index, &mut self.writer);
         let docs: Vec<&Doc> = extracted.docs.iter().filter(|d| !d.noindex).collect();
-        let items: Vec<(String, String)> = docs
-            .iter()
-            .map(|d| (d.item_key.clone(), doc_kind_str(d.kind).to_string()))
-            .collect();
-        let ids = store.assign_doc_ids(a.id, &items)?;
+        let keys: Vec<String> = docs.iter().map(|d| d.item_key.clone()).collect();
+        let ids = store.assign_doc_ids(a.id, &keys)?;
         let previous: HashMap<String, (u64, String)> = store
             .docs_of(a.id)?
             .into_iter()
@@ -918,11 +1014,12 @@ impl<'a> Crawler<'a> {
                 self.stats.docs_indexed += 1;
             }
             current.insert(doc.item_key.as_str());
-            rows.push((
-                doc.item_key.clone(),
-                doc_kind_str(doc.kind).to_string(),
+            rows.push(DocRow {
+                doc_id,
+                item_key: doc.item_key.clone(),
+                kind: doc_kind_str(doc.kind).to_string(),
                 hash,
-            ));
+            });
         }
         for (item_key, (doc_id, _)) in &previous {
             if !current.contains(item_key.as_str()) {
@@ -951,15 +1048,13 @@ impl<'a> Crawler<'a> {
             .find(|d| d.item_key == "index.html")
             .or(docs.first())
             .map(|d| d.title.as_str());
-        let reclassified = store.record_fetch(&FetchOutcome {
+        let reclassified = store.record_processed(&ProcessedOutcome {
             id: a.id,
-            code_hash: a.code_hash,
             kind: a.kind.name(),
             state_hash: a.state_hash,
             now: a.now,
-            next_fetch: a.now + recrawl_interval(a.kind.name())?,
             docs: &rows,
-            discovered: &extracted.discovered,
+            links: &extracted.discovered,
             title,
             aliases: &extracted.aliases,
             code_links: &extracted.code_links,
@@ -1242,15 +1337,20 @@ mod tests {
         }
     }
 
+    /// What [`Crawler::process`] does with an extraction, as after a fetch.
     fn apply(e: &mut Env, id: &str, kind: Kind, state_hash: &str, ex: &Extracted) -> Stats {
         let mut c = Crawler::new(&mut e.store, &e.index, &e.blobs).unwrap();
+        let now = unix_now();
+        c.store.enqueue_unlinked(id, &ex.discovered).unwrap();
+        c.store
+            .record_ok(id, now, now + recrawl_interval(kind.name()).unwrap())
+            .unwrap();
         c.apply(
             Applied {
                 id,
-                code_hash: "CODE",
                 kind: &kind,
                 state_hash,
-                now: unix_now(),
+                now,
             },
             ex,
         )
@@ -1853,6 +1953,199 @@ mod tests {
             .map(|s| s.confidence)
             .collect();
         assert_eq!(low, [Confidence::Low, Confidence::Low]);
+    }
+
+    /// Searches whose results are compared across reprocessing: `(doc id, title, link,
+    /// aliases, source)` sorted by doc id (scores differ: the crawl's index still counts
+    /// replaced copies until a merge).
+    type SearchHit = (u64, String, String, Vec<String>, Vec<String>);
+
+    fn search_snapshot(index: &TextIndex) -> Vec<(String, Vec<SearchHit>)> {
+        [
+            "clover",
+            "meadow",
+            "picard",
+            "searchowner",
+            "knownowner",
+            "spring",
+            "room",
+        ]
+        .iter()
+        .map(|q| {
+            let mut hits: Vec<_> = index
+                .query(q, 100)
+                .unwrap()
+                .into_iter()
+                .map(|h| (h.doc_id, h.title, h.link, h.aliases, h.source))
+                .collect();
+            hits.sort();
+            (q.to_string(), hits)
+        })
+        .collect()
+    }
+
+    /// A crawl over websites (one shipping an app's code), an app-owned contract, a
+    /// FreeNames registry and zone, a Freebird directory and feed and a River room;
+    /// then the processed directory is deleted and rebuilt from the crawl data alone.
+    #[tokio::test]
+    async fn reprocess_rebuilds_what_the_crawl_derived() {
+        use crate::extract::freebird::Generation::Live;
+        use crate::extract::freebird::tests::{feed_params, feed_state, vk};
+        use crate::extract::website::tests::container_bytes;
+        use ed25519_dalek::SigningKey;
+        use river_core::room_state::privacy::{PrivacyMode, RoomDisplayMetadata};
+
+        const PERSONA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let (site, other_site, app) = (id(1), id(2), id(3));
+        let app_wasm = b"\0asm freefold shard".to_vec();
+        let app_hash = website::wasm_code_hash(&app_wasm).unwrap();
+        let mut node = fake_node();
+        let page = |title: &str, body: String| {
+            format!("<html><head><title>{title}</title></head><body>{body}</body></html>")
+                .into_bytes()
+        };
+        node.states.insert(
+            site.clone(),
+            Some(container_bytes(&[
+                (
+                    "index.html",
+                    page(
+                        "Freefold",
+                        format!(
+                            "clover meadow forum <a href='freenet:{other_site}'>x</a>
+                             <a href='https://github.com/siteowner/freefold'>code</a>"
+                        ),
+                    ),
+                ),
+                ("shard.wasm", app_wasm),
+            ])),
+        );
+        node.states.insert(
+            other_site.clone(),
+            Some(container_bytes(&[(
+                "index.html",
+                page("Other", "a clover patch named elsewhere".into()),
+            )])),
+        );
+        node.states.insert(
+            app.clone(),
+            Some(br#"{"posts": [{"title": "clover thread", "body": "spring meadow"}]}"#.to_vec()),
+        );
+        node.code_hashes.insert(app.clone(), app_hash);
+
+        // FreeNames: `picard` names other_site.
+        let registry = freenames_registry_id().to_string();
+        let zone = freenames::zone_id(PERSONA).unwrap();
+        let reg_state = serde_json::json!({
+            "claims": { "picard": { PERSONA: { "nonce": 0 } } },
+            "pins": { "map": {} },
+        });
+        let zone_state = serde_json::json!({ "records": { "@": { "target": other_site } } });
+        node.states
+            .insert(registry.clone(), Some(reg_state.to_string().into_bytes()));
+        node.states
+            .insert(zone.clone(), Some(zone_state.to_string().into_bytes()));
+        node.code_hashes
+            .insert(registry.clone(), classify::REGISTRY_CODE_HASH.clone());
+        node.code_hashes
+            .insert(zone.clone(), classify::ZONE_CODE_HASH.clone());
+
+        // Freebird: the live directory lists author 11, whose feed has a peep.
+        let dir = freebird::directory_ids()[1].clone();
+        node.states.insert(
+            dir.clone(),
+            Some(include_bytes!("../vendor/freebird/directory_legacy.cbor").to_vec()),
+        );
+        node.code_hashes
+            .insert(dir.clone(), freebird_hash(FreebirdKind::Directory(Live)));
+        let feed = freebird::feed_ids(&vk(11))[1].clone();
+        node.states.insert(
+            feed.clone(),
+            Some(feed_state(Live, 11, &["clover meadows in spring"])),
+        );
+        node.code_hashes
+            .insert(feed.clone(), freebird_hash(FreebirdKind::Feed(Live)));
+        node.params.insert(feed.clone(), feed_params(&vk(11)));
+
+        // River: a public room of a seeded owner.
+        let owner = SigningKey::from_bytes(&[5; 32]);
+        let owner_vk = owner.verifying_key().to_bytes();
+        let room = river::room_id(&owner_vk, &room_hash()).unwrap();
+        node.states.insert(
+            room.clone(),
+            Some(river::tests::room_state(
+                &owner,
+                PrivacyMode::Public,
+                RoomDisplayMetadata::public("Clover Room".into(), Some("a meadow".into())),
+            )),
+        );
+        node.code_hashes.insert(room.clone(), room_hash());
+        node.params.insert(room.clone(), room_params(&owner_vk));
+
+        let seeds = Seeds {
+            contracts: vec![app.clone(), site.clone(), registry.clone()],
+            river_owners: vec![bs58::encode(owner_vk).into_string()],
+            sources: vec![(
+                other_site.clone(),
+                "https://github.com/knownowner/other".into(),
+            )],
+            ..Seeds::default()
+        };
+
+        let dir_ = tempfile::tempdir().unwrap();
+        let crawl_db = dir_.path().join("crawl").join("crawl.sqlite");
+        let processed = dir_.path().join("processed");
+        let open = || {
+            (
+                Store::open(&crawl_db, &processed.join("processed.sqlite")).unwrap(),
+                TextIndex::open(&processed.join("index")).unwrap(),
+            )
+        };
+        let blobs = Blobs::open(&dir_.path().join("crawl").join("blobs")).unwrap();
+        let (mut store, index) = open();
+        store.block_contract(ATLAS_INDEX_ID, "test").unwrap();
+        // A cached code search for the site (original data, like the blobs).
+        store
+            .record_code_search(
+                &site,
+                0,
+                r#"{"total_count":1,"incomplete_results":false,"repos":["https://github.com/searchowner/freefold"]}"#,
+            )
+            .unwrap();
+        crawl(
+            &mut store,
+            &index,
+            &blobs,
+            &node,
+            &crawl_opts(seeds.clone()),
+        )
+        .await
+        .unwrap();
+
+        // What the crawl derived.
+        assert_eq!(store.kind(&app).unwrap().as_deref(), Some("app-owned"));
+        assert_eq!(
+            store.kind(&zone).unwrap().as_deref(),
+            Some("freenames-zone")
+        );
+        assert_eq!(store.kind(&feed).unwrap().as_deref(), Some("freebird-feed"));
+        assert_eq!(store.kind(&room).unwrap().as_deref(), Some("river-room"));
+        assert_eq!(store.aliases_of(&other_site, None).unwrap(), ["picard"]);
+        assert!(store.best_source(&site).unwrap().is_some());
+        let before = store.snapshot_processed().unwrap();
+        let hits_before = search_snapshot(&index);
+        assert!(hits_before.iter().all(|(_, hits)| !hits.is_empty()));
+        drop((store, index));
+
+        // Delete the processed data and rebuild it offline: the node is not asked again.
+        std::fs::remove_dir_all(&processed).unwrap();
+        let calls = node.calls.borrow().len();
+        let (mut store, index) = open();
+        let stats = crate::reprocess::reprocess(&mut store, &index, &blobs, &seeds).unwrap();
+        assert_eq!(node.calls.borrow().len(), calls);
+        assert!(stats.processed > 0 && stats.docs_indexed > 0);
+        assert_eq!(store.snapshot_processed().unwrap(), before);
+        assert_eq!(search_snapshot(&index), hits_before);
     }
 
     #[test]

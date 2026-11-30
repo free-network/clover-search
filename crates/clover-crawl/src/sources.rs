@@ -767,7 +767,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn search_records_sources_and_caches() {
         use crate::extract::{Doc, DocKind};
-        use crate::store::FetchOutcome;
+        use crate::store::{DocRow, ProcessedOutcome};
 
         let site = "E4m5WbaC4cdbpDjL82WfYUnrM9iMnfaaN8Tsn7UHPMjZ";
         let mut store = Store::open_in_memory().unwrap();
@@ -783,24 +783,26 @@ mod tests {
             ts: None,
             noindex: false,
         };
-        let ids = store
-            .assign_doc_ids(site, &[("index.html".into(), "page".into())])
-            .unwrap();
+        let ids = store.assign_doc_ids(site, &["index.html".into()]).unwrap();
         {
             let mut w = index.writer().unwrap();
             index.upsert(&w, ids[0], site, &doc, &[], &[]).unwrap();
             w.commit().unwrap();
         }
+        store.record_ok(site, 0, 0).unwrap();
         store
-            .record_fetch(&FetchOutcome {
+            .record_processed(&ProcessedOutcome {
                 id: site,
-                code_hash: "C",
                 kind: "website",
                 state_hash: "S",
                 now: 0,
-                next_fetch: 0,
-                docs: &[("index.html".into(), "page".into(), "h".into())],
-                discovered: &[],
+                docs: &[DocRow {
+                    doc_id: ids[0],
+                    item_key: "index.html".into(),
+                    kind: "page".into(),
+                    hash: "h".into(),
+                }],
+                links: &[],
                 title: None,
                 aliases: &[],
                 code_links: &[],
@@ -968,21 +970,19 @@ mod tests {
     /// with the site's recorded code links.
     #[test]
     fn rederives_cached_results() {
-        use crate::store::FetchOutcome;
+        use crate::store::ProcessedOutcome;
         let mut store = Store::open_in_memory().unwrap();
         let index = TextIndex::open_in_ram().unwrap();
         let fetch = |store: &mut Store, id: &str, code_links: &[String]| {
             store.add_seed(id).unwrap();
             store
-                .record_fetch(&FetchOutcome {
+                .record_processed(&ProcessedOutcome {
                     id,
-                    code_hash: "C",
                     kind: "website",
                     state_hash: "S",
                     now: 0,
-                    next_fetch: 0,
                     docs: &[],
-                    discovered: &[],
+                    links: &[],
                     title: None,
                     aliases: &[],
                     code_links,

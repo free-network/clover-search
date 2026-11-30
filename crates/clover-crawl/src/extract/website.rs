@@ -274,7 +274,7 @@ impl<R: Read> Read for Capped<R> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::extract::Discovered;
     use std::io::Write;
@@ -289,7 +289,7 @@ mod tests {
         container_bytes(&files)
     }
 
-    fn container_bytes(files: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    pub(crate) fn container_bytes(files: &[(&str, Vec<u8>)]) -> Vec<u8> {
         let mut tar = tar::Builder::new(Vec::new());
         for (path, body) in files {
             let mut h = tar::Header::new_gnu();

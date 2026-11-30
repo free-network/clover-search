@@ -1,4 +1,15 @@
-//! Crawl state in SQLite: frontier, contracts, doc ids, link graph, blocklist.
+//! The two SQLite databases (DESIGN.md §3, "Crawled vs processed data"):
+//!
+//! * `crawl.sqlite` holds the **original** data: the frontier and schedule, fetch status
+//!   and back-off, code hashes, blob references and contract parameters, the doc id
+//!   registry, the blocklist, pointer floors and cached GitHub code searches.
+//! * `processed.sqlite` holds everything **derived** by classification and extraction:
+//!   kinds, docs, edges, aliases, code links, the app map, sources, Freebird authors,
+//!   River rooms and FreeNames zone personas. It can be deleted and rebuilt with
+//!   `clover-search reprocess`.
+//!
+//! One connection opens `crawl.sqlite` and attaches `processed.sqlite` as `processed_db`.
+//! Table names are distinct across the two, so queries name tables without a schema.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -10,14 +21,11 @@ use rusqlite_migration::{M, Migrations};
 
 use crate::extract::{Alias, AppCode, Discovered};
 
-static MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
-    Migrations::new(vec![
-        M::up(
-            "CREATE TABLE contracts (
+static CRAWL_MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
+    Migrations::new(vec![M::up(
+        "CREATE TABLE contracts (
             id TEXT PRIMARY KEY NOT NULL,
             code_hash TEXT,
-            kind TEXT,
-            state_hash TEXT,
             fetched_at INTEGER,
             next_fetch INTEGER,
             depth INTEGER NOT NULL,
@@ -25,24 +33,26 @@ static MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
             status TEXT NOT NULL
                 CHECK (status IN ('pending', 'candidate', 'ok', 'failed', 'dropped')),
             seed INTEGER NOT NULL DEFAULT 0,
-            failures INTEGER NOT NULL DEFAULT 0
+            failures INTEGER NOT NULL DEFAULT 0,
+            -- Latest fetched state and the code (blob hashes, see blobs.rs).
+            state_blob TEXT,
+            code_blob TEXT,
+            -- The instance's parameters, from the GET that returned the code.
+            params BLOB
         );
         CREATE INDEX contracts_frontier ON contracts (status, next_fetch);
+        CREATE INDEX contracts_state_blob ON contracts (state_blob);
+        CREATE INDEX contracts_code_blob ON contracts (code_blob);
+        CREATE INDEX contracts_code_hash ON contracts (code_hash);
 
-        CREATE TABLE docs (
+        -- Doc id registry: ids are allocated once per (contract, item key) and never
+        -- reused, so they survive rebuilding the processed data.
+        CREATE TABLE doc_ids (
             doc_id INTEGER PRIMARY KEY AUTOINCREMENT,
-            contract_id TEXT NOT NULL REFERENCES contracts (id),
+            contract_id TEXT NOT NULL,
             item_key TEXT NOT NULL,
-            kind TEXT NOT NULL,
-            hash TEXT NOT NULL,
             UNIQUE (contract_id, item_key)
         );
-
-        CREATE TABLE edges (
-            src_contract TEXT NOT NULL REFERENCES contracts (id),
-            dst_contract TEXT NOT NULL REFERENCES contracts (id),
-            PRIMARY KEY (src_contract, dst_contract)
-        ) WITHOUT ROWID;
 
         CREATE TABLE blocklist (
             contract_id TEXT,
@@ -51,20 +61,69 @@ static MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
             CHECK ((contract_id IS NULL) != (author IS NULL))
         );
         CREATE UNIQUE INDEX blocklist_contract ON blocklist (contract_id);
-        CREATE UNIQUE INDEX blocklist_author ON blocklist (author);",
-        ),
-        // Raw blobs (blobs.rs), app map, aliases, code links, FreeNames zone personas.
-        M::up(
-            "ALTER TABLE contracts ADD COLUMN state_blob TEXT;
-        ALTER TABLE contracts ADD COLUMN code_blob TEXT;
-        ALTER TABLE contracts ADD COLUMN title TEXT;
-        CREATE INDEX contracts_state_blob ON contracts (state_blob);
-        CREATE INDEX contracts_code_blob ON contracts (code_blob);
-        CREATE INDEX contracts_code_hash ON contracts (code_hash);
+        CREATE UNIQUE INDEX blocklist_author ON blocklist (author);
+
+        CREATE TABLE pointer_floors (
+            pointer_id TEXT PRIMARY KEY NOT NULL,
+            version INTEGER NOT NULL,
+            code_hash TEXT NOT NULL
+        );
+
+        CREATE TABLE code_search (
+            contract_id TEXT PRIMARY KEY NOT NULL,
+            searched_at INTEGER NOT NULL,
+            result_json TEXT NOT NULL
+        );
+
+        -- Copied by `migrate-layout` from a single-database data dir, where contract
+        -- parameters were not kept: what the old crawl learnt from them (and from
+        -- directories, invites, seeds). Loaded into the processed tables on every run.
+        CREATE TABLE migrated_freebird_authors (
+            contract_id TEXT PRIMARY KEY NOT NULL,
+            author TEXT NOT NULL
+        );
+        CREATE TABLE migrated_river_rooms (
+            room_id TEXT PRIMARY KEY NOT NULL,
+            owner_vk TEXT NOT NULL
+        );
+        CREATE TABLE migrated_freenames_zones (
+            zone_id TEXT PRIMARY KEY NOT NULL,
+            persona TEXT NOT NULL
+        );",
+    )])
+});
+
+static PROCESSED_MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
+    Migrations::new(vec![M::up(
+        "-- Classification of each contract and the state it was last processed at.
+        CREATE TABLE processed (
+            contract_id TEXT PRIMARY KEY NOT NULL,
+            kind TEXT NOT NULL,
+            -- NULL: due for re-processing (e.g. its code now belongs to a known app).
+            state_hash TEXT,
+            -- Title of the contract's main doc, used to label its app.
+            title TEXT
+        );
+        CREATE INDEX processed_kind ON processed (kind);
+
+        CREATE TABLE docs (
+            doc_id INTEGER PRIMARY KEY NOT NULL,
+            contract_id TEXT NOT NULL,
+            item_key TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            hash TEXT NOT NULL,
+            UNIQUE (contract_id, item_key)
+        );
+
+        CREATE TABLE edges (
+            src_contract TEXT NOT NULL,
+            dst_contract TEXT NOT NULL,
+            PRIMARY KEY (src_contract, dst_contract)
+        ) WITHOUT ROWID;
 
         CREATE TABLE app_code (
             code_hash TEXT NOT NULL,
-            site_id TEXT NOT NULL REFERENCES contracts (id),
+            site_id TEXT NOT NULL,
             file TEXT NOT NULL,
             confidence TEXT NOT NULL CHECK (confidence IN ('high', 'low')),
             PRIMARY KEY (code_hash, site_id, file)
@@ -74,13 +133,13 @@ static MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
         CREATE TABLE aliases (
             target TEXT NOT NULL,
             name TEXT NOT NULL,
-            source_contract TEXT NOT NULL REFERENCES contracts (id),
+            source_contract TEXT NOT NULL,
             PRIMARY KEY (target, name, source_contract)
         ) WITHOUT ROWID;
         CREATE INDEX aliases_source ON aliases (source_contract);
 
         CREATE TABLE code_links (
-            contract_id TEXT NOT NULL REFERENCES contracts (id),
+            contract_id TEXT NOT NULL,
             url TEXT NOT NULL,
             PRIMARY KEY (contract_id, url)
         ) WITHOUT ROWID;
@@ -88,12 +147,9 @@ static MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
         CREATE TABLE freenames_zones (
             zone_id TEXT PRIMARY KEY NOT NULL,
             persona TEXT NOT NULL
-        );",
-        ),
-        // Freebird feed/inbox authors, River room owners, pointer anti-rollback floors,
-        // source repos and the GitHub code search cache.
-        M::up(
-            "CREATE TABLE freebird_authors (
+        );
+
+        CREATE TABLE freebird_authors (
             contract_id TEXT PRIMARY KEY NOT NULL,
             author TEXT NOT NULL
         );
@@ -104,12 +160,6 @@ static MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
         );
         CREATE INDEX river_rooms_owner ON river_rooms (owner_vk);
 
-        CREATE TABLE pointer_floors (
-            pointer_id TEXT PRIMARY KEY NOT NULL,
-            version INTEGER NOT NULL,
-            code_hash TEXT NOT NULL
-        );
-
         CREATE TABLE sources (
             contract_id TEXT NOT NULL,
             repo_url TEXT NOT NULL,
@@ -118,16 +168,15 @@ static MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
             confidence TEXT NOT NULL CHECK (confidence IN ('high', 'medium', 'low')),
             PRIMARY KEY (contract_id, repo_url, method)
         ) WITHOUT ROWID;
-        CREATE INDEX sources_method ON sources (method);
-
-        CREATE TABLE code_search (
-            contract_id TEXT PRIMARY KEY NOT NULL,
-            searched_at INTEGER NOT NULL,
-            result_json TEXT NOT NULL
-        );",
-        ),
-    ])
+        CREATE INDEX sources_method ON sources (method);",
+    )])
 });
+
+/// Schema name `processed.sqlite` is attached under.
+const PROCESSED_SCHEMA: &str = "processed_db";
+
+/// The last schema version of the single-database layout (`data/clover.sqlite`).
+const OLD_LAYOUT_VERSION: i64 = 3;
 
 /// Insert or revive a discovered contract: `?1` id, `?2` depth, `?3` found via, `?4` status.
 const ENQUEUE: &str = "INSERT INTO contracts (id, depth, found_via, status) VALUES (?1, ?2, ?3, ?4)
@@ -142,7 +191,10 @@ const ENQUEUE: &str = "INSERT INTO contracts (id, depth, found_via, status) VALU
 const BLOB_REFS: &str = "SELECT (SELECT count(*) FROM contracts WHERE state_blob = ?1)
      + (SELECT count(*) FROM contracts WHERE code_blob = ?1)";
 
-const DUE_COLUMNS: &str = "id, code_hash, state_hash, kind, depth, status, failures, state_blob";
+/// `processed` gives the kind and the state hash last processed.
+const DUE_SELECT: &str = "SELECT c.id, c.code_hash, p.state_hash, p.kind, c.depth, c.status,
+        c.failures, c.state_blob
+     FROM contracts c LEFT JOIN processed p ON p.contract_id = c.id";
 
 fn due_row(r: &rusqlite::Row) -> rusqlite::Result<Result<Due>> {
     let status: String = r.get(5)?;
@@ -199,8 +251,11 @@ impl Status {
 pub struct Due {
     pub id: String,
     pub code_hash: Option<String>,
+    /// The state hash the processed data was derived from (`None`: not processed, or due
+    /// for re-processing).
     pub state_hash: Option<String>,
     pub state_blob: Option<String>,
+    /// As classified when last processed.
     pub kind: Option<String>,
     pub depth: u32,
     pub status: Status,
@@ -216,23 +271,40 @@ pub struct DocRow {
     pub hash: String,
 }
 
-/// Everything learnt from one successful fetch, written in one transaction.
+/// Everything derived from one contract's state, written to the processed database in one
+/// transaction.
 #[derive(Debug)]
-pub struct FetchOutcome<'a> {
+pub struct ProcessedOutcome<'a> {
     pub id: &'a str,
-    pub code_hash: &'a str,
     pub kind: &'a str,
     pub state_hash: &'a str,
     pub now: i64,
-    pub next_fetch: i64,
-    /// `(item_key, kind, hash)` of every indexed doc now in the contract.
-    pub docs: &'a [(String, String, String)],
-    pub discovered: &'a [Discovered],
+    /// Every indexed doc now in the contract.
+    pub docs: &'a [DocRow],
+    /// Links to other contracts (the edges of the link graph).
+    pub links: &'a [Discovered],
     /// Title of the contract's main doc, used to label its app.
     pub title: Option<&'a str>,
     pub aliases: &'a [Alias],
     pub code_links: &'a [String],
     pub app_code: &'a [AppCode],
+}
+
+/// Original data of a fetched contract, as reprocessing reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stored {
+    pub id: String,
+    pub code_hash: Option<String>,
+    pub state_blob: String,
+    pub params: Option<Vec<u8>>,
+}
+
+/// What `migrate-layout` copied.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Migrated {
+    pub contracts: usize,
+    pub doc_ids: usize,
+    pub code_searches: usize,
 }
 
 /// How a source repo was found; declaration order is the preference order.
@@ -315,26 +387,162 @@ pub struct App {
 
 pub struct Store {
     conn: Connection,
+    #[cfg(test)]
+    _dir: Option<tempfile::TempDir>,
+}
+
+fn path_str(path: &Path) -> Result<&str> {
+    path.to_str()
+        .with_context(|| format!("{} is not valid UTF-8", path.display()))
+}
+
+fn create_parent(path: &Path) -> Result<()> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    Ok(())
+}
+
+/// Open (creating) a database file and bring it to its latest schema.
+fn open_migrated(path: &Path, migrations: &Migrations, what: &str) -> Result<Connection> {
+    create_parent(path)?;
+    let mut conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    migrations
+        .to_latest(&mut conn)
+        .with_context(|| format!("migrating the {what} database {}", path.display()))?;
+    Ok(conn)
 }
 
 impl Store {
-    pub fn open(path: &Path) -> Result<Self> {
-        let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
-        Self::init(conn)
+    /// Open the crawl database with the processed database attached (both created when
+    /// missing).
+    pub fn open(crawl_db: &Path, processed_db: &Path) -> Result<Self> {
+        drop(open_migrated(
+            processed_db,
+            &PROCESSED_MIGRATIONS,
+            "processed",
+        )?);
+        let conn = open_migrated(crawl_db, &CRAWL_MIGRATIONS, "crawl")?;
+        conn.execute(
+            &format!("ATTACH DATABASE ?1 AS {PROCESSED_SCHEMA}"),
+            [path_str(processed_db)?],
+        )?;
+        Ok(Self::new(conn))
     }
 
+    /// Only the crawl database, for commands that need nothing derived (seeds, blobs).
+    /// Methods that touch processed tables fail.
+    pub fn open_crawl(crawl_db: &Path) -> Result<Self> {
+        Ok(Self::new(open_migrated(
+            crawl_db,
+            &CRAWL_MIGRATIONS,
+            "crawl",
+        )?))
+    }
+
+    fn new(conn: Connection) -> Self {
+        Self {
+            conn,
+            #[cfg(test)]
+            _dir: None,
+        }
+    }
+
+    /// Both databases in a temporary directory, removed when the store is dropped.
     #[cfg(test)]
     pub fn open_in_memory() -> Result<Self> {
-        Self::init(Connection::open_in_memory()?)
+        let dir = tempfile::tempdir()?;
+        let mut s = Self::open(
+            &dir.path().join("crawl.sqlite"),
+            &dir.path().join("processed.sqlite"),
+        )?;
+        s._dir = Some(dir);
+        Ok(s)
     }
 
-    fn init(mut conn: Connection) -> Result<Self> {
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "foreign_keys", "ON")?;
-        MIGRATIONS
-            .to_latest(&mut conn)
-            .context("migrating the store")?;
-        Ok(Self { conn })
+    /// Copy the original data of a single-database data dir (`clover.sqlite`, schema
+    /// version 3) into a new crawl database: contracts (frontier, schedule, status, blob
+    /// references), doc ids, the blocklist, pointer floors and cached code searches, plus
+    /// the Freebird authors, River room owners and FreeNames zone personas the old crawl
+    /// learnt (contract parameters were not kept then). Derived data is not copied:
+    /// `reprocess` rebuilds it.
+    pub fn migrate_layout(old_db: &Path, crawl_db: &Path) -> Result<Migrated> {
+        if !old_db.is_file() {
+            bail!("{} does not exist", old_db.display());
+        }
+        if crawl_db.exists() {
+            bail!("{} already exists; nothing migrated", crawl_db.display());
+        }
+        let old =
+            Connection::open(old_db).with_context(|| format!("opening {}", old_db.display()))?;
+        let version: i64 = old.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if version != OLD_LAYOUT_VERSION {
+            bail!(
+                "{} has schema version {version}, expected {OLD_LAYOUT_VERSION} \
+                 (the last single-database layout)",
+                old_db.display()
+            );
+        }
+        drop(old);
+        let mut s = Self::open_crawl(crawl_db)?;
+        s.conn
+            .execute("ATTACH DATABASE ?1 AS old", [path_str(old_db)?])?;
+        let tx = s.conn.transaction()?;
+        let contracts = tx.execute(
+            "INSERT INTO contracts (id, code_hash, fetched_at, next_fetch, depth, found_via,
+                status, seed, failures, state_blob, code_blob, params)
+             SELECT id, code_hash, fetched_at, next_fetch, depth, found_via,
+                status, seed, failures, state_blob, code_blob, NULL
+             FROM old.contracts",
+            [],
+        )?;
+        let doc_ids = tx.execute(
+            "INSERT INTO doc_ids (doc_id, contract_id, item_key)
+             SELECT doc_id, contract_id, item_key FROM old.docs",
+            [],
+        )?;
+        // Ids of docs deleted before the migration stay unused.
+        tx.execute_batch(
+            "INSERT INTO sqlite_sequence (name, seq)
+             SELECT 'doc_ids', 0 WHERE NOT EXISTS
+                (SELECT 1 FROM sqlite_sequence WHERE name = 'doc_ids');
+             UPDATE sqlite_sequence SET seq = max(seq,
+                coalesce((SELECT seq FROM old.sqlite_sequence WHERE name = 'docs'), 0))
+             WHERE name = 'doc_ids';
+             INSERT INTO blocklist (contract_id, author, reason)
+                SELECT contract_id, author, reason FROM old.blocklist;
+             INSERT INTO pointer_floors SELECT pointer_id, version, code_hash
+                FROM old.pointer_floors;
+             INSERT INTO migrated_freebird_authors SELECT contract_id, author
+                FROM old.freebird_authors;
+             INSERT INTO migrated_river_rooms SELECT room_id, owner_vk FROM old.river_rooms;
+             INSERT INTO migrated_freenames_zones SELECT zone_id, persona
+                FROM old.freenames_zones;",
+        )?;
+        let code_searches = tx.execute(
+            "INSERT INTO code_search SELECT contract_id, searched_at, result_json
+             FROM old.code_search",
+            [],
+        )?;
+        tx.commit()?;
+        s.conn.execute("DETACH DATABASE old", [])?;
+        Ok(Migrated {
+            contracts,
+            doc_ids,
+            code_searches,
+        })
+    }
+
+    /// Load what `migrate-layout` carried over from the old layout into the processed
+    /// tables (rows already there win). A no-op for data crawled with this layout.
+    pub fn restore_migrated(&self) -> Result<()> {
+        self.conn.execute_batch(
+            "INSERT OR IGNORE INTO freebird_authors SELECT * FROM migrated_freebird_authors;
+             INSERT OR IGNORE INTO river_rooms SELECT * FROM migrated_river_rooms;
+             INSERT OR IGNORE INTO freenames_zones SELECT * FROM migrated_freenames_zones;",
+        )?;
+        Ok(())
     }
 
     /// Add a seed (depth 0, fetched before anything else). Revives a dropped contract.
@@ -369,11 +577,11 @@ impl Store {
     /// Contracts due at `now`, best first: seeds, then linked before candidates, then shallow first.
     pub fn due(&self, now: i64, limit: usize) -> Result<Vec<Due>> {
         let mut stmt = self.conn.prepare_cached(&format!(
-            "SELECT {DUE_COLUMNS} FROM contracts
-             WHERE status != 'dropped'
-               AND (next_fetch IS NULL OR next_fetch <= ?1)
-               AND id NOT IN (SELECT contract_id FROM blocklist WHERE contract_id IS NOT NULL)
-             ORDER BY seed DESC, status = 'candidate', depth, next_fetch NULLS FIRST
+            "{DUE_SELECT}
+             WHERE c.status != 'dropped'
+               AND (c.next_fetch IS NULL OR c.next_fetch <= ?1)
+               AND c.id NOT IN (SELECT contract_id FROM blocklist WHERE contract_id IS NOT NULL)
+             ORDER BY c.seed DESC, c.status = 'candidate', c.depth, c.next_fetch NULLS FIRST
              LIMIT ?2"
         ))?;
         let rows = stmt.query_map(params![now, limit as i64], due_row)?;
@@ -382,9 +590,9 @@ impl Store {
 
     /// The frontier entry of one contract, due or not.
     pub fn due_entry(&self, id: &str) -> Result<Option<Due>> {
-        let mut stmt = self.conn.prepare_cached(&format!(
-            "SELECT {DUE_COLUMNS} FROM contracts WHERE id = ?1"
-        ))?;
+        let mut stmt = self
+            .conn
+            .prepare_cached(&format!("{DUE_SELECT} WHERE c.id = ?1"))?;
         stmt.query_row([id], due_row).optional()?.transpose()
     }
 
@@ -409,13 +617,21 @@ impl Store {
         status.as_deref().map(Status::parse).transpose()
     }
 
-    /// The state hash matched the last fetch: only reschedule.
+    /// The state hash matched the processed one: only reschedule.
     pub fn record_unchanged(&self, id: &str, now: i64, next_fetch: i64) -> Result<()> {
-        self.conn.execute(
+        self.record_ok(id, now, next_fetch)
+    }
+
+    /// A successful fetch (its blobs are already recorded): reschedule, reset back-off.
+    pub fn record_ok(&self, id: &str, now: i64, next_fetch: i64) -> Result<()> {
+        let n = self.conn.execute(
             "UPDATE contracts SET fetched_at = ?2, next_fetch = ?3, status = 'ok', failures = 0
              WHERE id = ?1",
             params![id, now, next_fetch],
         )?;
+        if n != 1 {
+            bail!("{id} is not in the frontier");
+        }
         Ok(())
     }
 
@@ -464,33 +680,28 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Stable doc id for each item key, allocating new ids as needed. A newly allocated doc
-    /// gets an empty hash, so it counts as changed until [`Store::record_fetch`] stores its
-    /// real hash.
-    pub fn assign_doc_ids(
-        &mut self,
-        contract_id: &str,
-        items: &[(String, String)],
-    ) -> Result<Vec<u64>> {
+    /// Stable doc id for each item key, from the registry in the crawl database: an id is
+    /// allocated the first time a `(contract, item key)` is seen and kept from then on, also
+    /// across reprocessing.
+    pub fn assign_doc_ids(&mut self, contract_id: &str, item_keys: &[String]) -> Result<Vec<u64>> {
         let tx = self.conn.transaction()?;
         let ids = {
             // Look up before inserting: an upsert would advance the AUTOINCREMENT counter
             // even when it hits an existing row, leaving holes in the id space.
             let mut find = tx.prepare_cached(
-                "SELECT doc_id FROM docs WHERE contract_id = ?1 AND item_key = ?2",
+                "SELECT doc_id FROM doc_ids WHERE contract_id = ?1 AND item_key = ?2",
             )?;
             let mut insert = tx.prepare_cached(
-                "INSERT INTO docs (contract_id, item_key, kind, hash) VALUES (?1, ?2, ?3, '')
-                 RETURNING doc_id",
+                "INSERT INTO doc_ids (contract_id, item_key) VALUES (?1, ?2) RETURNING doc_id",
             )?;
-            let mut ids = Vec::with_capacity(items.len());
-            for (item_key, kind) in items {
+            let mut ids = Vec::with_capacity(item_keys.len());
+            for item_key in item_keys {
                 let id: i64 = match find
                     .query_row(params![contract_id, item_key], |r| r.get(0))
                     .optional()?
                 {
                     Some(id) => id,
-                    None => insert.query_row(params![contract_id, item_key, kind], |r| r.get(0))?,
+                    None => insert.query_row(params![contract_id, item_key], |r| r.get(0))?,
                 };
                 ids.push(id as u64);
             }
@@ -500,68 +711,50 @@ impl Store {
         Ok(ids)
     }
 
-    /// Store a successful fetch: contract row, doc hashes (docs not listed are deleted),
-    /// outgoing edges (replaced), newly discovered contracts, and the aliases, code links
-    /// and app code the contract gives (all replaced). Returns how many `unknown` contracts
-    /// were made due for re-classification because their code now belongs to this app.
-    pub fn record_fetch(&mut self, f: &FetchOutcome) -> Result<usize> {
+    /// Store what was derived from a contract's state, replacing what it gave before: its
+    /// kind and state hash, doc hashes (docs not listed are deleted), outgoing edges, and
+    /// the aliases, code links and app code it gives. Then contracts already processed as
+    /// `unknown` whose code now belongs to this app are marked for re-processing and made
+    /// due at `now`; returns how many.
+    pub fn record_processed(&mut self, f: &ProcessedOutcome) -> Result<usize> {
         let tx = self.conn.transaction()?;
         tx.execute(
-            "UPDATE contracts SET code_hash = ?2, kind = ?3, state_hash = ?4, fetched_at = ?5,
-                next_fetch = ?6, status = 'ok', failures = 0
-             WHERE id = ?1",
-            params![f.id, f.code_hash, f.kind, f.state_hash, f.now, f.next_fetch],
+            "INSERT INTO processed (contract_id, kind, state_hash, title) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (contract_id) DO UPDATE SET
+                kind = excluded.kind, state_hash = excluded.state_hash, title = excluded.title",
+            params![f.id, f.kind, f.state_hash, f.title],
         )?;
 
         tx.execute(
-            "CREATE TEMP TABLE IF NOT EXISTS current_keys (item_key TEXT PRIMARY KEY)",
+            "CREATE TEMP TABLE IF NOT EXISTS current_docs (doc_id INTEGER PRIMARY KEY)",
             [],
         )?;
-        tx.execute("DELETE FROM current_keys", [])?;
+        tx.execute("DELETE FROM current_docs", [])?;
         {
-            let mut keep = tx.prepare_cached("INSERT INTO current_keys VALUES (?1)")?;
-            let mut upd = tx.prepare_cached(
-                "UPDATE docs SET kind = ?3, hash = ?4 WHERE contract_id = ?1 AND item_key = ?2",
+            let mut keep = tx.prepare_cached("INSERT INTO current_docs VALUES (?1)")?;
+            let mut upsert = tx.prepare_cached(
+                "INSERT INTO docs (doc_id, contract_id, item_key, kind, hash)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (doc_id) DO UPDATE SET kind = excluded.kind, hash = excluded.hash",
             )?;
-            for (item_key, kind, hash) in f.docs {
-                keep.execute([item_key])?;
-                if upd.execute(params![f.id, item_key, kind, hash])? != 1 {
-                    bail!("doc {item_key:?} of {} has no doc id", f.id);
-                }
+            for d in f.docs {
+                keep.execute([d.doc_id as i64])?;
+                upsert.execute(params![d.doc_id as i64, f.id, d.item_key, d.kind, d.hash])?;
             }
         }
         tx.execute(
             "DELETE FROM docs WHERE contract_id = ?1
-             AND item_key NOT IN (SELECT item_key FROM current_keys)",
+             AND doc_id NOT IN (SELECT doc_id FROM current_docs)",
             [f.id],
         )?;
 
         tx.execute("DELETE FROM edges WHERE src_contract = ?1", [f.id])?;
-        let depth: u32 =
-            tx.query_row("SELECT depth FROM contracts WHERE id = ?1", [f.id], |r| {
-                r.get(0)
-            })?;
         {
-            let mut enqueue = tx.prepare_cached(ENQUEUE)?;
             let mut edge = tx.prepare_cached("INSERT OR IGNORE INTO edges VALUES (?1, ?2)")?;
-            for d in f.discovered {
-                if d.id == f.id {
-                    continue;
-                }
-                let status = if d.candidate {
-                    Status::Candidate
-                } else {
-                    Status::Pending
-                };
-                enqueue.execute(params![d.id, depth + 1, f.id, status.as_str()])?;
+            for d in f.links.iter().filter(|d| d.id != f.id) {
                 edge.execute(params![f.id, d.id])?;
             }
         }
-
-        tx.execute(
-            "UPDATE contracts SET title = ?2 WHERE id = ?1",
-            params![f.id, f.title],
-        )?;
         tx.execute("DELETE FROM aliases WHERE source_contract = ?1", [f.id])?;
         {
             let mut ins = tx.prepare_cached("INSERT OR IGNORE INTO aliases VALUES (?1, ?2, ?3)")?;
@@ -584,26 +777,47 @@ impl Store {
                 ins.execute(params![c.code_hash, f.id, c.file])?;
             }
         }
-        // Contracts already classified `unknown` whose code now belongs to an app: forget
-        // their state hash so the next fetch re-extracts them, and make them due now.
-        let reclassified = tx.execute(
-            "UPDATE contracts SET next_fetch = ?2, state_hash = NULL
-             WHERE kind = 'unknown'
-               AND code_hash IN (SELECT code_hash FROM app_code WHERE site_id = ?1)",
-            params![f.id, f.now],
-        )?;
+        let reclassify: Vec<String> = {
+            let mut stmt = tx.prepare_cached(
+                "SELECT p.contract_id FROM processed p JOIN contracts c ON c.id = p.contract_id
+                 WHERE p.kind = 'unknown'
+                   AND c.code_hash IN (SELECT code_hash FROM app_code WHERE site_id = ?1)",
+            )?;
+            stmt.query_map([f.id], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?
+        };
         tx.commit()?;
-        Ok(reclassified)
+        self.redo(&reclassify, f.now)?;
+        Ok(reclassify.len())
+    }
+
+    /// Forget the processed state hash of these contracts, so their next fetch re-processes
+    /// them even when unchanged, and make them due at `now`.
+    fn redo(&mut self, ids: &[String], now: i64) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut forget =
+                tx.prepare_cached("UPDATE processed SET state_hash = NULL WHERE contract_id = ?1")?;
+            let mut due =
+                tx.prepare_cached("UPDATE contracts SET next_fetch = ?2 WHERE id = ?1")?;
+            for id in ids {
+                forget.execute([id])?;
+                due.execute(params![id, now])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Point a contract at its latest raw blobs (before extraction, so the bytes are kept
-    /// even when extraction fails). `code` is `(code_hash, code_blob)` when the code was
-    /// fetched. Returns the blobs that nothing references any more; the caller deletes them.
+    /// even when extraction fails). `code` is `(code_hash, code_blob, params)` when the code
+    /// was fetched. Returns the blobs that nothing references any more; the caller deletes
+    /// them.
     pub fn record_blobs(
         &mut self,
         id: &str,
         state_blob: &str,
-        code: Option<(&str, &str)>,
+        code: Option<(&str, &str, &[u8])>,
     ) -> Result<Vec<String>> {
         let tx = self.conn.transaction()?;
         let (old_state, old_code): (Option<String>, Option<String>) = tx.query_row(
@@ -615,10 +829,10 @@ impl Store {
             "UPDATE contracts SET state_blob = ?2 WHERE id = ?1",
             params![id, state_blob],
         )?;
-        if let Some((code_hash, code_blob)) = code {
+        if let Some((code_hash, code_blob, params)) = code {
             tx.execute(
-                "UPDATE contracts SET code_hash = ?2, code_blob = ?3 WHERE id = ?1",
-                params![id, code_hash, code_blob],
+                "UPDATE contracts SET code_hash = ?2, code_blob = ?3, params = ?4 WHERE id = ?1",
+                params![id, code_hash, code_blob, params],
             )?;
         }
         let mut orphans = Vec::new();
@@ -647,10 +861,52 @@ impl Store {
             .optional()?)
     }
 
-    /// Enqueue contracts one level below `src` without recording edges from it: ids found in
-    /// its code (shared by every instance, not a link made by this contract) or derived from
-    /// it (River rooms under a new room code hash).
+    /// The instance parameters stored from the GET that returned the code.
+    pub fn params_of(&self, id: &str) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .conn
+            .query_row("SELECT params FROM contracts WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .flatten())
+    }
+
+    /// The stored original data of one contract, if it has a state.
+    pub fn stored(&self, id: &str) -> Result<Option<Stored>> {
+        Ok(self.stored_where("WHERE id = ?1", [id])?.into_iter().next())
+    }
+
+    /// Every contract with a stored state, by id.
+    pub fn all_stored(&self) -> Result<Vec<Stored>> {
+        self.stored_where("", [])
+    }
+
+    fn stored_where<P: rusqlite::Params>(&self, filter: &str, p: P) -> Result<Vec<Stored>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT id, code_hash, state_blob, params FROM contracts
+             {} {} state_blob IS NOT NULL ORDER BY id",
+            filter,
+            if filter.is_empty() { "WHERE" } else { "AND" }
+        ))?;
+        let rows = stmt.query_map(p, |r| {
+            Ok(Stored {
+                id: r.get(0)?,
+                code_hash: r.get(1)?,
+                state_blob: r.get(2)?,
+                params: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Enqueue contracts one level below `src` (or revive them). Edges are recorded
+    /// separately, with the processed data; ids found in a contract's code (shared by every
+    /// instance) or derived from it (River rooms under a new room code hash) get none.
     pub fn enqueue_unlinked(&mut self, src: &str, found: &[Discovered]) -> Result<()> {
+        if found.is_empty() {
+            return Ok(());
+        }
         let tx = self.conn.transaction()?;
         let depth: u32 = tx.query_row("SELECT depth FROM contracts WHERE id = ?1", [src], |r| {
             r.get(0)
@@ -694,11 +950,15 @@ impl Store {
                 |r| r.get(0),
             )
             .optional()?;
-        let title: Option<String> = self.conn.query_row(
-            "SELECT title FROM contracts WHERE id = ?1",
-            [&site_id],
-            |r| r.get(0),
-        )?;
+        let title: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT title FROM processed WHERE contract_id = ?1",
+                [&site_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
         let label = alias
             .or(title.filter(|t| !t.trim().is_empty()))
             .unwrap_or_else(|| site_id.chars().take(8).collect());
@@ -744,12 +1004,17 @@ impl Store {
         Ok(())
     }
 
-    /// Make every fetched contract of `kind` re-extract on a fetch due now.
-    pub fn redo_kind(&self, kind: &str, now: i64) -> Result<usize> {
-        Ok(self.conn.execute(
-            "UPDATE contracts SET next_fetch = ?2, state_hash = NULL WHERE kind = ?1",
-            params![kind, now],
-        )?)
+    /// Make every processed contract of `kind` re-process on a fetch due now.
+    pub fn redo_kind(&mut self, kind: &str, now: i64) -> Result<usize> {
+        let ids: Vec<String> = {
+            let mut stmt = self
+                .conn
+                .prepare_cached("SELECT contract_id FROM processed WHERE kind = ?1")?;
+            stmt.query_map([kind], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        self.redo(&ids, now)?;
+        Ok(ids.len())
     }
 
     /// Pending contract (not a seed) for a pointer record, fetched at the start of every run.
@@ -956,8 +1221,10 @@ impl Store {
     /// never searched first, then seeds and shallow ones.
     pub fn code_search_due(&self, searched_before: i64, limit: usize) -> Result<Vec<String>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT c.id FROM contracts c LEFT JOIN code_search s ON s.contract_id = c.id
-             WHERE c.kind = 'website' AND c.status = 'ok'
+            "SELECT c.id FROM contracts c
+                JOIN processed p ON p.contract_id = c.id
+                LEFT JOIN code_search s ON s.contract_id = c.id
+             WHERE p.kind = 'website' AND c.status = 'ok'
                AND (s.searched_at IS NULL OR s.searched_at < ?1)
              ORDER BY s.searched_at NULLS FIRST, c.seed DESC, c.depth, c.id
              LIMIT ?2",
@@ -1006,13 +1273,47 @@ impl Store {
             .optional()?)
     }
 
+    /// Every row of every processed table, as text, sorted per table.
+    #[cfg(test)]
+    pub fn snapshot_processed(&self) -> Result<std::collections::BTreeMap<String, Vec<String>>> {
+        let tables: Vec<String> = {
+            let mut stmt = self.conn.prepare(&format!(
+                "SELECT name FROM {PROCESSED_SCHEMA}.sqlite_master WHERE type = 'table'"
+            ))?;
+            stmt.query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let mut out = std::collections::BTreeMap::new();
+        for t in tables {
+            let mut stmt = self
+                .conn
+                .prepare(&format!("SELECT * FROM {PROCESSED_SCHEMA}.{t}"))?;
+            let n = stmt.column_count();
+            let mut rows: Vec<String> = stmt
+                .query_map([], |r| {
+                    (0..n)
+                        .map(|i| Ok(format!("{:?}", r.get_ref(i)?)))
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                        .map(|v| v.join(" | "))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            rows.sort();
+            out.insert(t, rows);
+        }
+        Ok(out)
+    }
+
+    /// The kind a contract was last processed as.
     #[cfg(test)]
     pub fn kind(&self, id: &str) -> Result<Option<String>> {
         Ok(self
             .conn
-            .query_row("SELECT kind FROM contracts WHERE id = ?1", [id], |r| {
-                r.get(0)
-            })?)
+            .query_row(
+                "SELECT kind FROM processed WHERE contract_id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?)
     }
 
     #[cfg(test)]
@@ -1051,6 +1352,21 @@ mod tests {
         }
     }
 
+    fn processed<'a>(id: &'a str, state_hash: &'a str, docs: &'a [DocRow]) -> ProcessedOutcome<'a> {
+        ProcessedOutcome {
+            id,
+            kind: "website",
+            state_hash,
+            now: 10,
+            docs,
+            links: &[],
+            title: None,
+            aliases: &[],
+            code_links: &[],
+            app_code: &[],
+        }
+    }
+
     #[test]
     fn hosted_contracts_rank_after_seeds() {
         let s = Store::open_in_memory().unwrap();
@@ -1064,97 +1380,152 @@ mod tests {
 
     #[test]
     fn migrations_are_valid() {
-        MIGRATIONS.validate().unwrap();
+        CRAWL_MIGRATIONS.validate().unwrap();
+        PROCESSED_MIGRATIONS.validate().unwrap();
     }
 
     #[test]
-    fn doc_ids_are_stable_and_dense() {
+    fn doc_ids_are_stable_and_never_reused() {
         let mut s = Store::open_in_memory().unwrap();
         s.add_seed("A").unwrap();
-        let items = |keys: &[&str]| -> Vec<(String, String)> {
-            keys.iter()
-                .map(|k| (k.to_string(), "page".into()))
-                .collect()
-        };
-        let first = s.assign_doc_ids("A", &items(&["/a", "/b"])).unwrap();
+        let keys = |keys: &[&str]| -> Vec<String> { keys.iter().map(|k| k.to_string()).collect() };
+        let first = s.assign_doc_ids("A", &keys(&["/a", "/b"])).unwrap();
         assert_eq!(first, vec![1, 2]);
-        // Re-upsert in another order, plus one new key.
-        let again = s.assign_doc_ids("A", &items(&["/c", "/b", "/a"])).unwrap();
+        // Again in another order, plus one new key.
+        let again = s.assign_doc_ids("A", &keys(&["/c", "/b", "/a"])).unwrap();
         assert_eq!(again, vec![3, 2, 1]);
 
-        let docs = [("/a".to_string(), "page".to_string(), "h1".to_string())];
-        s.record_fetch(&FetchOutcome {
-            id: "A",
-            code_hash: "C",
-            kind: "website",
-            state_hash: "S",
-            now: 10,
-            next_fetch: 20,
-            docs: &docs,
-            discovered: &[],
-            title: None,
-            aliases: &[],
-            code_links: &[],
-            app_code: &[],
-        })
-        .unwrap();
-        let rows = s.docs_of("A").unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!((rows[0].doc_id, rows[0].hash.as_str()), (1, "h1"));
-        // Freed ids are not reused.
-        assert_eq!(s.assign_doc_ids("A", &items(&["/d"])).unwrap(), vec![4]);
+        let docs = [DocRow {
+            doc_id: 1,
+            item_key: "/a".into(),
+            kind: "page".into(),
+            hash: "h1".into(),
+        }];
+        s.record_processed(&processed("A", "S", &docs)).unwrap();
+        assert_eq!(s.docs_of("A").unwrap(), docs);
+        assert_eq!(s.kind("A").unwrap().as_deref(), Some("website"));
+        // A new key gets a new id; a key seen before keeps its id even after its doc went.
+        assert_eq!(
+            s.assign_doc_ids("A", &keys(&["/d", "/b"])).unwrap(),
+            vec![4, 2]
+        );
     }
 
     #[test]
     fn frontier_order_and_discovery() {
         let mut s = Store::open_in_memory().unwrap();
         s.add_seed("A").unwrap();
-        s.assign_doc_ids("A", &[]).unwrap();
-        s.record_fetch(&FetchOutcome {
-            id: "A",
-            code_hash: "C",
-            kind: "unknown",
-            state_hash: "S",
-            now: 0,
-            next_fetch: 100,
-            docs: &[],
-            discovered: &[discovered("Z", true), discovered("B", false)],
-            title: None,
-            aliases: &[],
-            code_links: &[],
-            app_code: &[],
-        })
-        .unwrap();
+        s.enqueue_unlinked("A", &[discovered("Z", true), discovered("B", false)])
+            .unwrap();
+        s.record_ok("A", 0, 100).unwrap();
         let due: Vec<_> = s.due(0, 10).unwrap().into_iter().map(|d| d.id).collect();
         assert_eq!(due, vec!["B", "Z"]);
         assert_eq!(s.depth("B").unwrap(), Some(1));
-        assert_eq!(s.edges_from("A").unwrap(), vec!["B", "Z"]);
         assert_eq!(s.status("Z").unwrap(), Some(Status::Candidate));
 
         s.drop_candidate("Z").unwrap();
         assert_eq!(s.due(0, 10).unwrap().len(), 1);
         // A real link revives a dropped candidate.
-        s.record_fetch(&FetchOutcome {
-            id: "A",
-            code_hash: "C",
-            kind: "unknown",
-            state_hash: "S2",
-            now: 0,
-            next_fetch: 100,
-            docs: &[],
-            discovered: &[discovered("Z", false)],
-            title: None,
-            aliases: &[],
-            code_links: &[],
-            app_code: &[],
-        })
-        .unwrap();
+        s.enqueue_unlinked("A", &[discovered("Z", false)]).unwrap();
         assert_eq!(s.status("Z").unwrap(), Some(Status::Pending));
-        assert_eq!(s.edges_from("A").unwrap(), vec!["Z"]);
 
         s.block_contract("B", "test").unwrap();
         let due: Vec<_> = s.due(0, 10).unwrap().into_iter().map(|d| d.id).collect();
         assert_eq!(due, vec!["Z"]);
         assert_eq!(s.due(100, 10).unwrap()[0].id, "A");
+    }
+
+    #[test]
+    fn edges_are_replaced_per_processing() {
+        let mut s = Store::open_in_memory().unwrap();
+        let links = [
+            discovered("Z", true),
+            discovered("B", false),
+            discovered("A", false),
+        ];
+        s.record_processed(&ProcessedOutcome {
+            links: &links,
+            ..processed("A", "S", &[])
+        })
+        .unwrap();
+        assert_eq!(s.edges_from("A").unwrap(), vec!["B", "Z"]);
+        s.record_processed(&ProcessedOutcome {
+            links: &links[..1],
+            ..processed("A", "S2", &[])
+        })
+        .unwrap();
+        assert_eq!(s.edges_from("A").unwrap(), vec!["Z"]);
+    }
+
+    /// The last single-database schema (version 3), as `migrate-layout` finds it.
+    const OLD_SCHEMA: &str = "
+        CREATE TABLE contracts (id TEXT PRIMARY KEY NOT NULL, code_hash TEXT, kind TEXT,
+            state_hash TEXT, fetched_at INTEGER, next_fetch INTEGER, depth INTEGER NOT NULL,
+            found_via TEXT, status TEXT NOT NULL, seed INTEGER NOT NULL DEFAULT 0,
+            failures INTEGER NOT NULL DEFAULT 0, state_blob TEXT, code_blob TEXT, title TEXT);
+        CREATE TABLE docs (doc_id INTEGER PRIMARY KEY AUTOINCREMENT, contract_id TEXT NOT NULL,
+            item_key TEXT NOT NULL, kind TEXT NOT NULL, hash TEXT NOT NULL,
+            UNIQUE (contract_id, item_key));
+        CREATE TABLE blocklist (contract_id TEXT, author TEXT, reason TEXT NOT NULL);
+        CREATE TABLE freebird_authors (contract_id TEXT PRIMARY KEY NOT NULL, author TEXT NOT NULL);
+        CREATE TABLE river_rooms (room_id TEXT PRIMARY KEY NOT NULL, owner_vk TEXT NOT NULL);
+        CREATE TABLE freenames_zones (zone_id TEXT PRIMARY KEY NOT NULL, persona TEXT NOT NULL);
+        CREATE TABLE pointer_floors (pointer_id TEXT PRIMARY KEY NOT NULL,
+            version INTEGER NOT NULL, code_hash TEXT NOT NULL);
+        CREATE TABLE code_search (contract_id TEXT PRIMARY KEY NOT NULL,
+            searched_at INTEGER NOT NULL, result_json TEXT NOT NULL);
+        PRAGMA user_version = 3;";
+
+    #[test]
+    fn migrate_layout_keeps_the_original_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("clover.sqlite");
+        let conn = Connection::open(&old).unwrap();
+        conn.execute_batch(OLD_SCHEMA).unwrap();
+        let floor_hash = "ab".repeat(32);
+        conn.execute_batch(&format!(
+            "INSERT INTO contracts VALUES ('A', 'C', 'website', 'S', 5, 9, 0, NULL, 'ok', 1, 0,
+                'sb', 'cb', 'Title');
+             INSERT INTO docs (contract_id, item_key, kind, hash) VALUES ('A', '/a', 'page', 'h');
+             INSERT INTO docs (contract_id, item_key, kind, hash) VALUES ('A', '/b', 'page', 'h');
+             DELETE FROM docs WHERE item_key = '/b';
+             INSERT INTO blocklist VALUES (NULL, 'spammer', 'spam');
+             INSERT INTO freebird_authors VALUES ('F', 'aa');
+             INSERT INTO pointer_floors VALUES ('P', 2, '{floor_hash}');
+             INSERT INTO code_search VALUES ('A', 7, '{{}}');"
+        ))
+        .unwrap();
+        drop(conn);
+        let crawl = dir.path().join("crawl").join("crawl.sqlite");
+        let m = Store::migrate_layout(&old, &crawl).unwrap();
+        assert_eq!(
+            m,
+            Migrated {
+                contracts: 1,
+                doc_ids: 1,
+                code_searches: 1
+            }
+        );
+        assert!(Store::migrate_layout(&old, &crawl).is_err(), "never twice");
+
+        let mut s = Store::open(&crawl, &dir.path().join("processed.sqlite")).unwrap();
+        assert_eq!(s.status("A").unwrap(), Some(Status::Ok));
+        assert_eq!(
+            s.blobs_of("A").unwrap(),
+            Some((Some("sb".into()), Some("cb".into())))
+        );
+        assert_eq!(s.pointer_floor("P").unwrap().unwrap().0, 2);
+        assert_eq!(
+            s.code_search_results().unwrap(),
+            [("A".into(), "{}".into())]
+        );
+        // Kept ids stay; deleted ids are not reused.
+        let ids = s.assign_doc_ids("A", &["/a".into(), "/b".into()]).unwrap();
+        assert_eq!(ids, vec![1, 3]);
+        // Nothing derived until processed again, except what the old crawl learnt.
+        assert_eq!(s.kind("A").unwrap(), None);
+        assert_eq!(s.freebird_author("F").unwrap(), None);
+        s.restore_migrated().unwrap();
+        assert_eq!(s.freebird_author("F").unwrap().as_deref(), Some("aa"));
     }
 }

@@ -9,6 +9,7 @@ use clap::{Args, Parser, Subcommand};
 use clover_crawl::blobs::Blobs;
 use clover_crawl::crawl::{self, Options};
 use clover_crawl::node::{self, Node};
+use clover_crawl::reprocess;
 use clover_crawl::seeds;
 use clover_crawl::store::Store;
 use clover_crawl::text_index::TextIndex;
@@ -18,17 +19,63 @@ use tracing_subscriber::EnvFilter;
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
-    /// SQLite crawl state [default: data/clover.sqlite]
+    /// Data directory, holding crawl/, processed/, build/ and build.sqlite.
+    #[arg(long, global = true, default_value = "data")]
+    data_dir: PathBuf,
+    /// Original crawl data: crawl.sqlite and blobs/ [default: <data-dir>/crawl]
     #[arg(long, global = true)]
-    db: Option<PathBuf>,
-    /// Local tantivy index [default: data/index]
+    crawl_dir: Option<PathBuf>,
+    /// Derived data, rebuilt by `reprocess`: processed.sqlite and index/
+    /// [default: <data-dir>/processed]
     #[arg(long, global = true)]
-    index_dir: Option<PathBuf>,
-    /// Raw state and code blobs [default: data/blobs]
+    processed_dir: Option<PathBuf>,
+    /// Build output (shards and report) [default: <data-dir>/build]
     #[arg(long, global = true)]
-    blobs_dir: Option<PathBuf>,
+    build_dir: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
+}
+
+impl Cli {
+    fn crawl_dir(&self) -> PathBuf {
+        self.crawl_dir
+            .clone()
+            .unwrap_or_else(|| self.data_dir.join("crawl"))
+    }
+    fn processed_dir(&self) -> PathBuf {
+        self.processed_dir
+            .clone()
+            .unwrap_or_else(|| self.data_dir.join("processed"))
+    }
+    fn build_dir(&self) -> PathBuf {
+        self.build_dir
+            .clone()
+            .unwrap_or_else(|| self.data_dir.join("build"))
+    }
+    fn crawl_db(&self) -> PathBuf {
+        self.crawl_dir().join("crawl.sqlite")
+    }
+    fn processed_db(&self) -> PathBuf {
+        self.processed_dir().join("processed.sqlite")
+    }
+    fn index_dir(&self) -> PathBuf {
+        self.processed_dir().join("index")
+    }
+    fn blobs_dir(&self) -> PathBuf {
+        self.crawl_dir().join("blobs")
+    }
+    /// The single-database layout's files (`migrate-layout`).
+    fn old_db(&self) -> PathBuf {
+        self.data_dir.join("clover.sqlite")
+    }
+    fn old_blobs_dir(&self) -> PathBuf {
+        self.data_dir.join("blobs")
+    }
+    fn build_db(&self, explicit: &Option<PathBuf>) -> PathBuf {
+        explicit
+            .clone()
+            .unwrap_or_else(|| self.data_dir.join("build.sqlite"))
+    }
 }
 
 #[derive(Args)]
@@ -56,7 +103,8 @@ impl NodeArgs {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Crawl from the seeds and the frontier, indexing into the local index.
+    /// Crawl from the seeds and the frontier: raw data into the crawl dir, extracted docs
+    /// into the processed dir.
     Crawl {
         #[command(flatten)]
         node: NodeArgs,
@@ -93,25 +141,32 @@ enum Command {
         #[arg(long)]
         built: Option<PathBuf>,
     },
-    /// Build the published shards (manifest, t/, f/, d/) from the crawl.
+    /// Rebuild the processed dir from the crawl dir, offline (no node needed).
+    Reprocess {
+        /// Seed list: its [[source]] and [[river_room]] entries are applied.
+        #[arg(long, default_value = "seeds.toml")]
+        seeds: PathBuf,
+        /// Delete a non-empty processed dir first.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Move a single-database data dir (<data-dir>/clover.sqlite, blobs/) to the
+    /// crawl/processed layout. Keeps the original data; run `reprocess` afterwards.
+    MigrateLayout,
+    /// Build the published shards (manifest, t/, f/, d/) from the processed data into the
+    /// build dir; a previous build there is replaced.
     Build {
-        /// Output directory; a previous build there is replaced.
-        #[arg(long, default_value = "data/build")]
-        out: PathBuf,
-        /// Build and publish state.
-        #[arg(long, default_value = "data/build.sqlite")]
-        build_db: PathBuf,
+        /// Build and publish state [default: <data-dir>/build.sqlite]
+        #[arg(long)]
+        build_db: Option<PathBuf>,
     },
     /// Sign and PUT the shards of a build that changed since the last publish.
     Publish {
         #[command(flatten)]
         node: NodeArgs,
-        /// Build output to publish.
-        #[arg(long, default_value = "data/build")]
-        dir: PathBuf,
-        /// Build and publish state.
-        #[arg(long, default_value = "data/build.sqlite")]
-        build_db: PathBuf,
+        /// Build and publish state [default: <data-dir>/build.sqlite]
+        #[arg(long)]
+        build_db: Option<PathBuf>,
         /// ed25519 signing key file (from `clover-search keygen`).
         #[arg(long, env = "CLOVER_SIGNING_KEY")]
         key: PathBuf,
@@ -191,26 +246,115 @@ enum BlobsCommand {
     },
 }
 
-fn data_path(explicit: &Option<PathBuf>, default: &str) -> PathBuf {
-    explicit
-        .clone()
-        .unwrap_or_else(|| Path::new("data").join(default))
+/// Refuse to start a fresh crawl dir next to an old single-database one.
+fn check_layout(cli: &Cli) -> Result<()> {
+    if !cli.crawl_db().exists() && cli.old_db().exists() {
+        bail!(
+            "{} is the old single-database layout and {} does not exist: \
+             run `clover-search migrate-layout` first",
+            cli.old_db().display(),
+            cli.crawl_db().display()
+        );
+    }
+    Ok(())
 }
 
+/// Crawl and processed databases.
 fn open_store(cli: &Cli) -> Result<Store> {
-    let path = data_path(&cli.db, "clover.sqlite");
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    }
-    Store::open(&path)
+    check_layout(cli)?;
+    Store::open(&cli.crawl_db(), &cli.processed_db())
+}
+
+/// The crawl database alone.
+fn open_crawl_store(cli: &Cli) -> Result<Store> {
+    check_layout(cli)?;
+    Store::open_crawl(&cli.crawl_db())
 }
 
 fn open_index(cli: &Cli) -> Result<TextIndex> {
-    TextIndex::open(&data_path(&cli.index_dir, "index"))
+    TextIndex::open(&cli.index_dir())
 }
 
 fn open_blobs(cli: &Cli) -> Result<Blobs> {
-    Blobs::open(&data_path(&cli.blobs_dir, "blobs"))
+    Blobs::open(&cli.blobs_dir())
+}
+
+fn reprocess(cli: &Cli, seeds_path: &Path, force: bool) -> Result<()> {
+    let dir = cli.processed_dir();
+    if !cli.crawl_db().is_file() {
+        bail!(
+            "{} does not exist: nothing to reprocess",
+            cli.crawl_db().display()
+        );
+    }
+    let non_empty = dir.exists()
+        && std::fs::read_dir(&dir)
+            .with_context(|| format!("listing {}", dir.display()))?
+            .next()
+            .is_some();
+    if non_empty {
+        if !force {
+            bail!(
+                "{} is not empty; `reprocess --force` deletes it and rebuilds it",
+                dir.display()
+            );
+        }
+        let processed = dir.canonicalize()?;
+        let crawl = cli.crawl_dir().canonicalize()?;
+        if crawl.starts_with(&processed) {
+            bail!(
+                "the crawl dir {} is inside the processed dir {}; not deleting it",
+                crawl.display(),
+                processed.display()
+            );
+        }
+        std::fs::remove_dir_all(&dir).with_context(|| format!("deleting {}", dir.display()))?;
+    }
+    let seeds = seeds::load(seeds_path)?;
+    let mut store = open_store(cli)?;
+    let index = open_index(cli)?;
+    let stats = reprocess::reprocess(&mut store, &index, &open_blobs(cli)?, &seeds)?;
+    println!("{stats:?}");
+    Ok(())
+}
+
+fn migrate_layout(cli: &Cli) -> Result<()> {
+    let (old_db, old_blobs) = (cli.old_db(), cli.old_blobs_dir());
+    let (crawl_db, blobs) = (cli.crawl_db(), cli.blobs_dir());
+    if !old_db.is_file() {
+        bail!("{} does not exist: nothing to migrate", old_db.display());
+    }
+    for new in [&crawl_db, &blobs] {
+        if new.exists() {
+            bail!("{} already exists; nothing migrated", new.display());
+        }
+    }
+    let m = Store::migrate_layout(&old_db, &crawl_db)?;
+    println!(
+        "{}: {} contracts, {} doc ids, {} code searches",
+        crawl_db.display(),
+        m.contracts,
+        m.doc_ids,
+        m.code_searches
+    );
+    if old_blobs.exists() {
+        std::fs::rename(&old_blobs, &blobs).with_context(|| {
+            format!(
+                "moving {} to {} (the database is migrated; move the blobs by hand)",
+                old_blobs.display(),
+                blobs.display()
+            )
+        })?;
+        println!("moved {} to {}", old_blobs.display(), blobs.display());
+    }
+    println!(
+        "next: `clover-search reprocess` rebuilds {}; afterwards {} and {} \
+         (the old derived data) can be deleted",
+        cli.processed_dir().display(),
+        old_db.display(),
+        cli.data_dir.join("index").display()
+    );
+    Ok(())
 }
 
 fn unix_ms() -> u64 {
@@ -305,13 +449,13 @@ async fn main() -> Result<()> {
             command: SeedsCommand::Add { id_or_link },
         } => {
             let id = seeds::parse_id(id_or_link)?;
-            open_store(&cli)?.add_seed(&id)?;
+            open_crawl_store(&cli)?.add_seed(&id)?;
             println!("added seed {id}");
         }
         Command::Seeds {
             command: SeedsCommand::Node { node },
         } => {
-            let store = open_store(&cli)?;
+            let store = open_crawl_store(&cli)?;
             let (listed, new) = crawl::seed_from_node(&store, &node.connect()).await?;
             println!("node hosts {listed} contracts, {new} new to the frontier");
         }
@@ -325,7 +469,7 @@ async fn main() -> Result<()> {
             command: BlobsCommand::Get { id_or_link, code },
         } => {
             let id = seeds::parse_id(id_or_link)?;
-            let Some((state_blob, code_blob)) = open_store(&cli)?.blobs_of(&id)? else {
+            let Some((state_blob, code_blob)) = open_crawl_store(&cli)?.blobs_of(&id)? else {
                 bail!("{id} is not a known contract");
             };
             let (what, blob) = if *code {
@@ -359,13 +503,18 @@ async fn main() -> Result<()> {
                 );
             }
         }
-        Command::Build { out, build_db } => {
-            let state = clover_crawl::build::BuildState::open(build_db)?;
+        Command::Reprocess { seeds, force } => reprocess(&cli, seeds, *force)?,
+        Command::MigrateLayout => migrate_layout(&cli)?,
+        Command::Build { build_db } => {
+            check_layout(&cli)?;
+            let out = &cli.build_dir();
+            let state = clover_crawl::build::BuildState::open(&cli.build_db(build_db))?;
             let report = clover_crawl::build::build(
                 &state,
                 &clover_crawl::build::Options {
-                    db: &data_path(&cli.db, "clover.sqlite"),
-                    index_dir: &data_path(&cli.index_dir, "index"),
+                    crawl_db: &cli.crawl_db(),
+                    processed_db: &cli.processed_db(),
+                    index_dir: &cli.index_dir(),
                     out,
                     now_ms: unix_ms(),
                 },
@@ -388,7 +537,6 @@ async fn main() -> Result<()> {
         }
         Command::Publish {
             node,
-            dir,
             build_db,
             key,
             contract_wasm,
@@ -397,8 +545,8 @@ async fn main() -> Result<()> {
         } => {
             publish(
                 node,
-                dir,
-                build_db,
+                &cli.build_dir(),
+                &cli.build_db(build_db),
                 key,
                 contract_wasm.as_deref(),
                 *dry_run,
