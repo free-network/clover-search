@@ -3,6 +3,7 @@
 //! `pub fn extract(state: &[u8], params: &[u8]) -> anyhow::Result<Extracted>`.
 
 pub mod atlas;
+pub mod delta;
 pub mod freebird;
 pub mod freenames;
 
@@ -59,6 +60,9 @@ pub struct Extracted {
     pub app_code: Vec<AppCode>,
     /// FreeNames-style links (`freenet:name[/sub]`, `fn:name[/sub]`) as found; resolved by the crawler.
     pub name_links: Vec<String>,
+    /// Delta site prefixes linked to (`<Delta container>/#<prefix>`), as found; the crawler
+    /// derives their site ids from the current site contract code hash.
+    pub delta_sites: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

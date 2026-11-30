@@ -19,7 +19,7 @@ use crate::blobs::{self, Blobs};
 use crate::classify::{self, Kind, Resolved, classify};
 use crate::extract::freebird::{self, FreebirdKind};
 use crate::extract::{
-    Alias, Discovered, Doc, Extracted, atlas, freenames, generic, links, river, unknown, website,
+    Alias, Discovered, Doc, Extracted, atlas, delta, freenames, generic, links, river, unknown, website,
 };
 use crate::node::{Fetched, Node, is_unavailable};
 use crate::seeds::{Seeds, parse_id};
@@ -152,9 +152,10 @@ pub(crate) fn unix_now() -> i64 {
 fn recrawl_interval(kind: &str) -> Result<i64> {
     use classify::*;
     Ok(match kind {
-        WEBSITE | APP_OWNED | UNKNOWN | FREEBIRD_INBOX | RIVER_ROOM | ATLAS_INDEX => DAY,
+        WEBSITE | APP_OWNED | UNKNOWN | FREEBIRD_INBOX | RIVER_ROOM | ATLAS_INDEX
+        | DELTA_SITE => DAY,
         // Also re-resolved at the start of every run.
-        RIVER_POINTER | ATLAS_POINTER => DAY,
+        RIVER_POINTER | ATLAS_POINTER | DELTA_POINTER => DAY,
         FREENAMES_REGISTRY | FREENAMES_ZONE | FREEBIRD_FEED | FREEBIRD_DIRECTORY => HOUR,
         other => bail!("unknown contract kind {other:?}"),
     })
@@ -336,7 +337,11 @@ pub(crate) enum Outcome {
 }
 
 /// The pointer records resolved before anything else, River's first.
-pub(crate) const POINTERS: [&str; 2] = [river::ROOM_POINTER_ID, atlas::INDEX_POINTER_ID];
+pub(crate) const POINTERS: [&str; 3] = [
+    river::ROOM_POINTER_ID,
+    atlas::INDEX_POINTER_ID,
+    delta::SITE_POINTER_ID,
+];
 
 impl<'a> Crawler<'a> {
     pub(crate) fn new(
@@ -357,8 +362,9 @@ impl<'a> Crawler<'a> {
     }
 
     /// Start of a run: enqueue the seeds and Freebird's directories, record the known
-    /// sources, resolve the River and Atlas pointers (fatal if either fails: rooms and the
-    /// Atlas index could not be classified), then enqueue the seeded River rooms.
+    /// sources, resolve the River, Atlas and Delta pointers (fatal if any fails: rooms, the
+    /// Atlas index and Delta sites could not be classified), then enqueue the seeded River
+    /// rooms.
     async fn start<F: Fetcher>(&mut self, fetcher: &F, seeds: &Seeds) -> Result<()> {
         for id in seeds.contracts.iter().chain(&freebird::directory_ids()) {
             self.store.add_seed(id)?;
@@ -416,9 +422,12 @@ impl<'a> Crawler<'a> {
         Ok(())
     }
 
-    /// Fails unless both pointers resolved: without the current code hashes, rooms and the
-    /// Atlas index can't be classified.
-    pub(crate) fn check_resolved(&self) -> Result<()> {
+    /// Fails unless every pointer resolved: without the current code hashes, rooms, the
+    /// Atlas index and Delta sites can't be classified or found. The one exception is a
+    /// Delta pointer never seen on the network (no stored state): Delta signs its pointer
+    /// records but publishes them by hand, and Delta's `FREENET.md` allows a baked-in
+    /// code hash only for a never-published pointer, so the pinned one is used.
+    pub(crate) fn check_resolved(&mut self) -> Result<()> {
         if self.resolved.river_room.is_none() {
             bail!(
                 "the River room pointer {} did not resolve (see the warning above); \
@@ -430,6 +439,23 @@ impl<'a> Crawler<'a> {
             bail!(
                 "the Atlas index pointer {} did not resolve (see the warning above)",
                 atlas::INDEX_POINTER_ID
+            );
+        }
+        if self.resolved.delta_site.is_none()
+            && self.store.stored(delta::SITE_POINTER_ID)?.is_none()
+        {
+            let pinned = delta::KNOWN_SITE_CODE_HASHES_B58[0].clone();
+            warn!(
+                pointer = delta::SITE_POINTER_ID,
+                code_hash = %pinned,
+                "the Delta site pointer has never been found; using the pinned site code hash"
+            );
+            self.resolved.delta_site = Some(pinned);
+        }
+        if self.resolved.delta_site.is_none() {
+            bail!(
+                "the Delta site pointer {} did not resolve (see the warning above)",
+                delta::SITE_POINTER_ID
             );
         }
         Ok(())
@@ -449,7 +475,7 @@ impl<'a> Crawler<'a> {
     }
 
     /// What an Atlas index leads to: its entries and app containers, its River rooms (owners
-    /// recorded), and, for the `current` generation only, the Atlas sources (retired
+    /// recorded), its Delta sites, and, for the `current` generation only, the Atlas sources (retired
     /// generations are frozen snapshots and must not replace them).
     fn atlas_index(
         &mut self,
@@ -468,7 +494,8 @@ impl<'a> Crawler<'a> {
             .map(|r| key32(&r.owner_vk))
             .collect::<Result<Vec<_>>>()?;
         let rooms = self.add_river_owners(&owners)?;
-        for found in containers.chain(rooms) {
+        let sites = self.delta_site_ids(&index.delta_sites)?;
+        for found in containers.chain(rooms).chain(sites) {
             push_discovered(
                 &mut ex.discovered,
                 Discovered {
@@ -502,6 +529,7 @@ impl<'a> Crawler<'a> {
             current,
             links = ex.discovered.len(),
             rooms = index.rooms.len(),
+            delta_sites = index.delta_sites.len(),
             sources = index.sources.len(),
             "Atlas index"
         );
@@ -521,6 +549,19 @@ impl<'a> Crawler<'a> {
             .collect::<Result<Vec<_>>>()?;
         self.store.add_river_rooms(&rows)?;
         Ok(rows.into_iter().map(|(room, _)| room).collect())
+    }
+
+    /// The site ids of Delta site prefixes under the current site code hash.
+    fn delta_site_ids(&self, prefixes: &[String]) -> Result<Vec<String>> {
+        if prefixes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let hash = self
+            .resolved
+            .delta_site
+            .as_deref()
+            .context("Delta site code hash not resolved")?;
+        prefixes.iter().map(|p| delta::site_id(p, hash)).collect()
     }
 
     /// Record which author every feed and inbox of `authors` belongs to.
@@ -794,6 +835,19 @@ impl<'a> Crawler<'a> {
                 self.store.add_seed(&r.index_id)?;
                 Extracted::default()
             }
+            Kind::DeltaPointer => {
+                let floor = match self.store.pointer_floor(id)? {
+                    Some((version, hash)) => PointerFloor::at(version, hash)
+                        .map_err(|e| anyhow::anyhow!("stored floor of {id}: {e}"))?,
+                    None => PointerFloor::never_resolved(),
+                };
+                let r = delta::resolve_site_pointer(state, floor)?;
+                self.store.set_pointer_floor(id, r.version, &r.code_hash)?;
+                let hash = bs58::encode(r.code_hash).into_string();
+                info!(version = r.version, code_hash = %hash, "Delta site contract code hash");
+                self.resolved.delta_site = Some(hash);
+                Extracted::default()
+            }
             Kind::Freebird(fb) => {
                 let (ex, authors) = match fb {
                     FreebirdKind::Directory(_) => freebird::extract_directory(state)?,
@@ -814,6 +868,7 @@ impl<'a> Crawler<'a> {
                 let current = self.resolved.atlas_index.as_deref() == Some(code_hash);
                 self.atlas_index(id, atlas::read_index(state)?, current)?
             }
+            Kind::DeltaSite => delta::extract_site(id, code_hash, state)?,
             Kind::Website => website::extract(id, state)?,
             Kind::Unknown => unknown::extract(id, state),
             Kind::AppOwned { site_id, label } => generic::extract(id, site_id, label, state),
@@ -847,6 +902,19 @@ impl<'a> Crawler<'a> {
                 ),
                 Some(_) => {}
                 None => debug!(%id, link, "name link not resolved"),
+            }
+        }
+        // Links into Delta sites lead to the sites.
+        let prefixes = std::mem::take(&mut ex.delta_sites);
+        for site in self.delta_site_ids(&prefixes)? {
+            if site != id {
+                push_discovered(
+                    &mut ex.discovered,
+                    Discovered {
+                        id: site,
+                        candidate: false,
+                    },
+                );
             }
         }
         // River room links and invites in any doc's text lead to rooms.
@@ -1197,16 +1265,17 @@ mod tests {
     const ATLAS_POINTER_STATE: &str = "00000001ee6713f87a43f870f8c697f1749b4e367cb3dd2d5affb9d7a51cd27dce12647ba12555d602e821fb61fd06984ad31fe76d3bb794683937278450097fc5957f8ca7af237c8c3bc2223222810fb15bb5fe51c1cd74d3175e6ac67b9cd767b82c0e";
     /// The index id that record resolves to.
     const ATLAS_INDEX_ID: &str = "2fX8DTqY59Gi4DhUNUF5WuoKwk9vDQStM4ibaP5wqqCt";
-    /// GETs every run makes before the frontier: the two pointers.
-    const POINTER_GETS: usize = 2;
+    /// GETs every run makes before the frontier: the three pointers.
+    const POINTER_GETS: usize = 3;
 
-    /// A node serving River's and Atlas's real pointer records. The Atlas index they name
-    /// is not served (fetching it fails).
+    /// A node serving River's, Atlas's and Delta's real pointer records. The Atlas index
+    /// they name is not served (fetching it fails).
     fn fake_node() -> FakeNode {
         let mut node = FakeNode::default();
         for (id, hex_state) in [
             (river::ROOM_POINTER_ID, RIVER_POINTER_STATE),
             (atlas::INDEX_POINTER_ID, ATLAS_POINTER_STATE),
+            (delta::SITE_POINTER_ID, delta::tests::POINTER_STATE_HEX),
         ] {
             node.states
                 .insert(id.to_string(), Some(hex::decode(hex_state).unwrap()));
@@ -1216,6 +1285,10 @@ mod tests {
 
     fn room_hash() -> String {
         river::room_code_hash_from_pointer(&hex::decode(RIVER_POINTER_STATE).unwrap()).unwrap()
+    }
+
+    fn delta_hash() -> String {
+        delta::tests::current_hash()
     }
 
     fn opts() -> Options {
@@ -1854,14 +1927,25 @@ mod tests {
             rooms: vec![atlas::RiverRoom {
                 owner_vk: owner_b58.clone(),
             }],
+            delta_sites: vec!["CRAJo2T4Hr".into()],
         };
         let mut c = Crawler::new(&mut e.store, &e.index, &e.blobs).unwrap();
         c.resolved.river_room = Some(room_hash());
+        c.resolved.delta_site = Some(delta_hash());
         // A retired generation leads to the same contracts but gives no sources.
         let ex = c.atlas_index("I", index.clone(), false).unwrap();
         let room = river::room_id(&owner, &room_hash()).unwrap();
+        let delta_site = delta::site_id("CRAJo2T4Hr", &delta_hash()).unwrap();
         let ids: Vec<&str> = ex.discovered.iter().map(|d| d.id.as_str()).collect();
-        assert_eq!(ids, [site.as_str(), container.as_str(), room.as_str()]);
+        assert_eq!(
+            ids,
+            [
+                site.as_str(),
+                container.as_str(),
+                room.as_str(),
+                delta_site.as_str()
+            ]
+        );
         assert!(c.store.best_source(&site).unwrap().is_none());
         c.atlas_index("I", index, true).unwrap();
         c.writer.commit().unwrap();
@@ -1872,6 +1956,41 @@ mod tests {
         );
         assert_eq!(c.store.river_room_owner(&room).unwrap(), Some(owner_b58));
         assert_eq!(e.index.query("atlasowner", 10).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn delta_pointer_never_found_falls_back_and_forged_is_fatal() {
+        // Never found: the pinned site code hash is used and the run goes on.
+        let mut e = env();
+        let mut node = fake_node();
+        node.states.remove(delta::SITE_POINTER_ID);
+        e.crawl(&node).await;
+        assert_eq!(
+            e.store.status(delta::SITE_POINTER_ID).unwrap(),
+            Some(Status::Failed)
+        );
+        // Found but forged: fatal, now and once its state is stored.
+        let mut bad = hex::decode(delta::tests::POINTER_STATE_HEX).unwrap();
+        bad[10] ^= 1;
+        let mut e = env();
+        for _ in 0..2 {
+            node.states
+                .insert(delta::SITE_POINTER_ID.to_string(), Some(bad.clone()));
+            let err = crawl(&mut e.store, &e.index, &e.blobs, &node, &opts())
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("Delta site pointer"), "{err:#}");
+        }
+        // Resolved: the floor is persisted.
+        let mut e = env();
+        e.crawl(&fake_node()).await;
+        let floor = e
+            .store
+            .pointer_floor(delta::SITE_POINTER_ID)
+            .unwrap()
+            .unwrap();
+        assert_eq!(floor.0, 1);
+        assert_eq!(hex::encode(floor.1), delta::KNOWN_SITE_CODE_HASHES[0]);
     }
 
     #[tokio::test]
@@ -2000,6 +2119,15 @@ mod tests {
         let app_wasm = b"\0asm freefold shard".to_vec();
         let app_hash = website::wasm_code_hash(&app_wasm).unwrap();
         let mut node = fake_node();
+        // Delta: the site links to a Delta site through Delta's container.
+        let delta_owner = SigningKey::from_bytes(&[7; 32]);
+        let delta_prefix = delta::tests::prefix_of(&delta_owner);
+        let (delta_site, delta_state) = delta::tests::site_fixture(
+            &delta_owner,
+            &[(1, "Clover Notes", "A *clover* meadow diary.")],
+        );
+        node.states.insert(delta_site.clone(), Some(delta_state));
+        node.code_hashes.insert(delta_site.clone(), delta_hash());
         let page = |title: &str, body: String| {
             format!("<html><head><title>{title}</title></head><body>{body}</body></html>")
                 .into_bytes()
@@ -2013,7 +2141,9 @@ mod tests {
                         "Freefold",
                         format!(
                             "clover meadow forum <a href='freenet:{other_site}'>x</a>
-                             <a href='https://github.com/siteowner/freefold'>code</a>"
+                             <a href='https://github.com/siteowner/freefold'>code</a>
+                             <a href='/v1/contract/web/{}/#{delta_prefix}/1'>notes</a>",
+                            delta::CONTAINER_ID
                         ),
                     ),
                 ),
@@ -2130,6 +2260,12 @@ mod tests {
         );
         assert_eq!(store.kind(&feed).unwrap().as_deref(), Some("freebird-feed"));
         assert_eq!(store.kind(&room).unwrap().as_deref(), Some("river-room"));
+        assert_eq!(
+            store.kind(&delta_site).unwrap().as_deref(),
+            Some("delta-site")
+        );
+        assert!(store.edges_from(&site).unwrap().contains(&delta_site));
+        assert_eq!(index.query("diary", 10).unwrap().len(), 1);
         assert_eq!(store.aliases_of(&other_site, None).unwrap(), ["picard"]);
         assert!(store.best_source(&site).unwrap().is_some());
         let before = store.snapshot_processed().unwrap();

@@ -7,6 +7,7 @@
 //! FreeNames links (`freenet:<name>[/sub]`, `freenet://<name>[/sub]`, `fn:<name>[/sub]`)
 //! are collected as found, one per `(name, sub)`, for the crawler to resolve.
 //! Code-host URLs (GitHub, GitLab, Codeberg) are collected as repo roots.
+//! Links into Delta sites (`<Delta container>/#<prefix>`) are collected as site prefixes.
 //!
 //! [`scan`] takes any bytes: HTML, JS, JSON, raw state, or a contract's wasm code
 //! (string literals sit verbatim in a wasm module's data section).
@@ -16,7 +17,7 @@ use std::sync::LazyLock;
 
 use regex::bytes::{Captures, Regex};
 
-use super::{Discovered, Extracted, freenames};
+use super::{Discovered, Extracted, delta, freenames};
 
 /// ponytail: at most this many candidates per source contract, so a minified
 /// bundle full of random keys can't flood the frontier.
@@ -61,6 +62,7 @@ pub struct LinkSet {
     code_seen: HashSet<String>,
     name_links: Vec<String>,
     name_seen: HashSet<(String, String)>,
+    delta_sites: Vec<String>,
 }
 
 impl LinkSet {
@@ -75,11 +77,12 @@ impl LinkSet {
             code_seen: HashSet::new(),
             name_links: Vec::new(),
             name_seen: HashSet::new(),
+            delta_sites: Vec::new(),
         }
     }
 
-    /// Scans `bytes` for link patterns, bare base58 and hex ids, FreeNames links
-    /// and code-host URLs.
+    /// Scans `bytes` for link patterns, bare base58 and hex ids, FreeNames links,
+    /// code-host URLs and links into Delta sites.
     pub fn scan(&mut self, bytes: &[u8]) {
         for cap in LINK.captures_iter(bytes) {
             let m = cap.get(1).unwrap();
@@ -117,6 +120,11 @@ impl LinkSet {
                 self.add_code_link(url);
             }
         }
+        for prefix in delta::scan_site_links(bytes) {
+            if !self.delta_sites.iter().any(|p| p == prefix) {
+                self.delta_sites.push(prefix.to_owned());
+            }
+        }
     }
 
     /// Adds a 32-byte binary value (e.g. from decoded JSON or CBOR) as a candidate id.
@@ -137,6 +145,7 @@ impl LinkSet {
             discovered: self.found,
             code_links: self.code_links,
             name_links: self.name_links,
+            delta_sites: self.delta_sites,
             ..Default::default()
         }
     }

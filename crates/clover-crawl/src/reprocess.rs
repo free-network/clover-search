@@ -3,14 +3,14 @@
 //! access. Every contract goes through the same [`Crawler::process`] as in the crawl.
 //!
 //! Order matters where one contract's processing needs what another's gives:
-//! 1. the River and Atlas pointers (the current room and index code hashes), then the
-//!    `seeds.toml` River owners;
+//! 1. the River, Atlas and Delta pointers (the current room, index and site code hashes),
+//!    then the `seeds.toml` River owners;
 //! 2. websites, so the app map exists before app-owned contracts are classified;
 //! 3. the FreeNames registry, then zones (zone labels come from registry names);
 //! 4. Freebird directories and inboxes, then feeds (a feed's author, when its parameters
 //!    were not kept, comes from a directory);
 //! 5. Atlas indexes (sources, River owners);
-//! 6. app-owned and unknown contracts;
+//! 6. app-owned, unknown and Delta site contracts;
 //! 7. River rooms last: an owner, when the parameters were not kept, comes from invites
 //!    anywhere in the content above.
 //!
@@ -23,6 +23,7 @@ use tracing::{info, warn};
 use crate::blobs::Blobs;
 use crate::classify::{self, Kind, classify};
 use crate::crawl::{Crawler, Outcome, POINTERS, unix_now};
+use crate::extract::delta;
 use crate::extract::freebird::FreebirdKind;
 use crate::seeds::Seeds;
 use crate::sources;
@@ -40,14 +41,14 @@ pub struct Stats {
 /// The step a contract of this kind is processed in (see the module docs).
 fn step(kind: &Kind) -> u8 {
     match kind {
-        Kind::RiverPointer | Kind::AtlasPointer => 0,
+        Kind::RiverPointer | Kind::AtlasPointer | Kind::DeltaPointer => 0,
         Kind::Website => 1,
         Kind::FreenamesRegistry => 2,
         Kind::FreenamesZone => 3,
         Kind::Freebird(FreebirdKind::Directory(_) | FreebirdKind::Inbox(_)) => 4,
         Kind::Freebird(FreebirdKind::Feed(_)) => 5,
         Kind::AtlasIndex => 6,
-        Kind::AppOwned { .. } | Kind::Unknown => 7,
+        Kind::AppOwned { .. } | Kind::Unknown | Kind::DeltaSite => 7,
         Kind::RiverRoom => 8,
     }
 }
@@ -65,6 +66,10 @@ pub fn reprocess(
     let mut stats = Stats::default();
     c.known_sources(seeds)?;
     for pointer in POINTERS {
+        // A Delta pointer never found falls back to the pinned hash (`check_resolved`).
+        if pointer == delta::SITE_POINTER_ID && c.store.stored(pointer)?.is_none() {
+            continue;
+        }
         let s = c.store.stored(pointer)?.with_context(|| {
             format!("pointer {pointer} has no stored state; crawl at least once first")
         })?;

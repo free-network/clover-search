@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 use anyhow::Result;
 
 use crate::extract::freebird::{self, FreebirdKind};
-use crate::extract::{atlas, freenames, river, website};
+use crate::extract::{atlas, delta, freenames, river, website};
 use crate::store::App;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,6 +15,8 @@ pub enum Kind {
     RiverPointer,
     /// Atlas's `atlas.index-contract` pointer record ([`atlas::INDEX_POINTER_ID`]).
     AtlasPointer,
+    /// Delta's `delta.site-contract` pointer record ([`delta::SITE_POINTER_ID`]).
+    DeltaPointer,
     Website,
     /// Code hash in the app map: attributed to the app at `site_id`, labelled `label`.
     AppOwned {
@@ -26,11 +28,13 @@ pub enum Kind {
     Freebird(FreebirdKind),
     RiverRoom,
     AtlasIndex,
+    DeltaSite,
     Unknown,
 }
 
 pub const RIVER_POINTER: &str = "river-pointer";
 pub const ATLAS_POINTER: &str = "atlas-pointer";
+pub const DELTA_POINTER: &str = "delta-pointer";
 pub const WEBSITE: &str = "website";
 pub const APP_OWNED: &str = "app-owned";
 pub const FREENAMES_REGISTRY: &str = "freenames-registry";
@@ -40,6 +44,7 @@ pub const FREEBIRD_FEED: &str = "freebird-feed";
 pub const FREEBIRD_INBOX: &str = "freebird-inbox";
 pub const RIVER_ROOM: &str = "river-room";
 pub const ATLAS_INDEX: &str = "atlas-index";
+pub const DELTA_SITE: &str = "delta-site";
 pub const UNKNOWN: &str = "unknown";
 
 impl Kind {
@@ -48,6 +53,7 @@ impl Kind {
         match self {
             Kind::RiverPointer => RIVER_POINTER,
             Kind::AtlasPointer => ATLAS_POINTER,
+            Kind::DeltaPointer => DELTA_POINTER,
             Kind::Website => WEBSITE,
             Kind::AppOwned { .. } => APP_OWNED,
             Kind::FreenamesRegistry => FREENAMES_REGISTRY,
@@ -57,12 +63,13 @@ impl Kind {
             Kind::Freebird(FreebirdKind::Inbox(_)) => FREEBIRD_INBOX,
             Kind::RiverRoom => RIVER_ROOM,
             Kind::AtlasIndex => ATLAS_INDEX,
+            Kind::DeltaSite => DELTA_SITE,
             Kind::Unknown => UNKNOWN,
         }
     }
 
     pub fn is_pointer(&self) -> bool {
-        matches!(self, Kind::RiverPointer | Kind::AtlasPointer)
+        matches!(self, Kind::RiverPointer | Kind::AtlasPointer | Kind::DeltaPointer)
     }
 }
 
@@ -72,6 +79,8 @@ pub fn pointer_kind(id: &str) -> Option<Kind> {
         Some(Kind::RiverPointer)
     } else if id == atlas::INDEX_POINTER_ID {
         Some(Kind::AtlasPointer)
+    } else if id == delta::SITE_POINTER_ID {
+        Some(Kind::DeltaPointer)
     } else {
         None
     }
@@ -96,6 +105,8 @@ pub struct Resolved {
     pub river_room: Option<String>,
     /// The index contract code hash Atlas's pointer names.
     pub atlas_index: Option<String>,
+    /// The site contract code hash Delta's pointer names.
+    pub delta_site: Option<String>,
 }
 
 /// `app` looks the code hash up in the app map; it is only asked when nothing else matched.
@@ -127,6 +138,11 @@ pub fn classify(
         || atlas::LEGACY_INDEX_CODE_HASHES.contains(&code_hash)
     {
         return Ok(Kind::AtlasIndex);
+    }
+    if resolved.delta_site.as_deref() == Some(code_hash)
+        || delta::KNOWN_SITE_CODE_HASHES_B58.iter().any(|h| h == code_hash)
+    {
+        return Ok(Kind::DeltaSite);
     }
     // Layout before the app map: a site archive may well ship the web container's own wasm.
     if website::is_webapp(state) {
@@ -166,6 +182,7 @@ mod tests {
         let r = Resolved {
             river_room: Some("ROOM".into()),
             atlas_index: Some("INDEX".into()),
+            delta_site: Some("SITE".into()),
         };
         let c = |id: &str, hash: &str, state: &[u8]| classify(id, hash, state, &r, app).unwrap();
         assert_eq!(c("X", &ZONE_CODE_HASH, b"{}"), Kind::FreenamesZone);
@@ -177,6 +194,11 @@ mod tests {
 
         assert_eq!(c(river::ROOM_POINTER_ID, "X", b""), Kind::RiverPointer);
         assert_eq!(c(atlas::INDEX_POINTER_ID, "X", b""), Kind::AtlasPointer);
+        assert_eq!(c(delta::SITE_POINTER_ID, "X", b""), Kind::DeltaPointer);
+        assert_eq!(c("X", "SITE", b""), Kind::DeltaSite);
+        for hash in delta::KNOWN_SITE_CODE_HASHES_B58.iter() {
+            assert_eq!(c("X", hash, &web), Kind::DeltaSite);
+        }
         assert_eq!(c("X", "ROOM", b""), Kind::RiverRoom);
         let legacy = river::legacy_room_code_hashes();
         assert_eq!(c("X", &legacy[0], b""), Kind::RiverRoom);

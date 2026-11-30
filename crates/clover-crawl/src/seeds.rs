@@ -55,7 +55,7 @@ pub struct Seeds {
     pub river_owners: Vec<String>,
     /// `[[source]]` entries: `(contract id, normalized repo URL)`, confidence high.
     pub sources: Vec<(String, String)>,
-    /// `[[pointer]]` ids. Documentation: the crawler resolves the ids the River and Atlas
+    /// `[[pointer]]` ids. Documentation: the crawler resolves the ids the River, Atlas and Delta
     /// extractors pin, and a test checks they match these.
     pub pointers: Vec<String>,
 }
@@ -162,10 +162,7 @@ mod tests {
             seeds.river_owners,
             [crate::extract::river::OFFICIAL_ROOM_OWNER]
         );
-        for p in [
-            crate::extract::river::ROOM_POINTER_ID,
-            crate::extract::atlas::INDEX_POINTER_ID,
-        ] {
+        for p in crate::crawl::POINTERS {
             assert!(seeds.pointers.iter().any(|x| x == p), "{p}");
         }
         assert_eq!(seeds.sources.len(), 5);
