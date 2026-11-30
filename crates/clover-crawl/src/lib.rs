@@ -1,5 +1,6 @@
 //! Crawler: frontier, fetcher, extractors, store.
 
+pub mod blobs;
 pub mod classify;
 pub mod crawl;
 pub mod extract;
