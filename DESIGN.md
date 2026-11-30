@@ -922,6 +922,9 @@ contracts, but the node doesn't implement it yet.)
 
 ## 11. Decisions log
 
+All groups below were approved by the user on 2026-11-30 ("approve all as
+built"). Veto any item and it will be changed.
+
 Smaller choices made during implementation and accepted in bulk
 (2026-11-30). Veto any of them and it gets changed.
 
@@ -930,7 +933,7 @@ Smaller choices made during implementation and accepted in bulk
   query-time BM25 (format v2, user decision, 2026-11-30, §4). Postings carry
   `tf` and the proxy as `u16`s (on the wire, byte strings of big-endian
   `u16`s), the proxy quantized linearly over `[0, 1]`.
-* Query-time BM25 details (2026-11-30, awaiting approval): field weights
+* Query-time BM25 details (2026-11-30, approved by the user 2026-11-30): field weights
   title 2, text 1, aliases 2, source 1 (integers, so `tf` and `dl` stay exact);
   the proxy is stored in each posting next to `tf` (the term shard alone must
   rank candidates, and `dl` is only in the factor shards), +2 bytes per posting
@@ -950,7 +953,7 @@ Smaller choices made during implementation and accepted in bulk
 * Snippets are truncated to 200 chars by the builder; the format doesn't
   enforce it.
 * Prefix search (user decision, 2026-11-30: prefix shards, autocomplete,
-  expansion of the last word, format v3). Details awaiting approval:
+  expansion of the last word, format v3). Details approved by the user (2026-11-30):
   * Prefixes and completions are index terms (stems), so the list shows
     `librari` and `run`, and an inflected partial word like `runni` finds
     nothing (its stem `run` doesn't start with it); surface forms would need
@@ -971,8 +974,8 @@ Smaller choices made during implementation and accepted in bulk
 * `DocKind` lives in `clover-index`; `clover-crawl` re-exports it.
 * `type:` search (user decisions 2026-11-30: kinds plus source apps,
   OR-ed includes, `-type:` excludes, an unknown-type notice, type terms for
-  `type:` alone, format v4; §5 "Types", §6 "Types"). Details awaiting
-  approval:
+  `type:` alone, format v4; §5 "Types", §6 "Types"). Details approved by
+  the user (2026-11-30):
   * `Factors.app` is an `Option<u16>` index into `Manifest.apps` (not a
     string): 1–3 bytes per doc before compression. `None` for app-owned docs
     whose app is gone (the crawler does not reclassify those contracts); the
@@ -1038,7 +1041,7 @@ Smaller choices made during implementation and accepted in bulk
   verified; we only use the names as labels.
 * Two records pointing at the same target give that target both aliases.
 
-**Delta** (2026-11-30, awaiting approval)
+**Delta** (2026-11-30, approved by the user 2026-11-30)
 * `delta-core` is a git dependency pinned to `freenet/delta@bcf0f22`. It brings
   a second `freenet-stdlib` (0.8.x, next to our 0.12) into the build.
 * Markdown is parsed with `pulldown-cmark` (GFM tables, strikethrough, task
@@ -1120,7 +1123,7 @@ Smaller choices made during implementation and accepted in bulk
   building.
 * `--once` stops when nothing is due.
 
-**Processor versions** (2026-11-30, awaiting approval; §3)
+**Processor versions** (2026-11-30, approved by the user 2026-11-30; §3)
 * All versions start at 1; rows from before the migration have 0, so the
   first run after the upgrade re-does every contract once (offline).
 * The version constants live together in `classify.rs`, keyed by kind name,
@@ -1137,7 +1140,7 @@ Smaller choices made during implementation and accepted in bulk
   re-doing a site still marks the `unknown` contracts its app code covers, as
   processing always has; those follow-ups go through the network.
 
-**Parallel reprocessing** (2026-11-30, awaiting approval; §3)
+**Parallel reprocessing** (2026-11-30, approved by the user 2026-11-30; §3)
 * Batches of 512 contracts per commit (index first, then one SQLite
   transaction over both databases, crawl writes included). A crash loses at
   most the batch in progress; its contracts have no processed data and are
@@ -1153,7 +1156,7 @@ Smaller choices made during implementation and accepted in bulk
 * Re-aliasing and source re-indexing rewrite committed docs only, so in batch
   mode the index is committed first whenever they happen.
 
-**Rediscovery in reprocess** (2026-11-30, awaiting approval; §3)
+**Rediscovery in reprocess** (2026-11-30, approved by the user 2026-11-30; §3)
 * The crawl-start processor-version pass revives dropped candidates too (it
   re-extracts stored content, like `reprocess`), but does not rescan code
   blobs; only the `reprocess` command does.
@@ -1164,7 +1167,7 @@ Smaller choices made during implementation and accepted in bulk
 * On a copy of the live data (2026-11-30): 2909 ids seen, 0 new, 143 of the
   144 dropped candidates revived.
 
-**Operations (NixOS module, 2026-11-30, awaiting approval)**
+**Operations (NixOS module, 2026-11-30, approved by the user 2026-11-30)**
 * System units with a configurable `user`, not user units or home-manager:
   the machine has no home-manager, and the Freenet node only needs to be
   reachable on 127.0.0.1:7509, whoever runs it. The default user
@@ -1181,7 +1184,7 @@ Smaller choices made during implementation and accepted in bulk
 * `build` and `publish` share one oneshot unit; a failed build skips the
   publish.
 
-**Several indexes (UI, user decision 2026-11-30 to build it; details awaiting approval)**
+**Several indexes (UI, user decision 2026-11-30 to build it; details approved by the user 2026-11-30)**
 * The built-in publisher is always searched and can't be removed; `idx=`
   lists only the added ones.
 * Persistence is the URL hash only (no storage works in the sandboxed
@@ -1203,7 +1206,7 @@ Smaller choices made during implementation and accepted in bulk
   index, and no merging of completion lists. Completions that only an added
   index has are not suggested, though the search still expands with them.
 
-**asocial** (2026-11-30, awaiting approval)
+**asocial** (2026-11-30, approved by the user 2026-11-30)
 * asocial's own crates are a git dependency pinned to commit `44b6b92`
   (rather than trimmed copies of the wire types as for Freebird): the
   formats, hide and deletion rules and the store checks are theirs. It adds
