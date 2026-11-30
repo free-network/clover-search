@@ -6,6 +6,14 @@ license = "AGPL-3.0-or-later"
 
 [dependencies]
 anyhow.workspace = true
+# asocial record formats (MIT OR Apache-2.0), pinned: the readers of its stores and the
+# parameters every store and site address derives from.
+asocial-catalog = { git = "https://gitlab.com/porky11/asocial", rev = "44b6b92d6de2266e7b097d17e44fa6a378bedd7f" }
+asocial-identity = { git = "https://gitlab.com/porky11/asocial", rev = "44b6b92d6de2266e7b097d17e44fa6a378bedd7f" }
+asocial-playlist = { git = "https://gitlab.com/porky11/asocial", rev = "44b6b92d6de2266e7b097d17e44fa6a378bedd7f" }
+asocial-profile = { git = "https://gitlab.com/porky11/asocial", rev = "44b6b92d6de2266e7b097d17e44fa6a378bedd7f" }
+asocial-records = { git = "https://gitlab.com/porky11/asocial", rev = "44b6b92d6de2266e7b097d17e44fa6a378bedd7f" }
+asocial-thread = { git = "https://gitlab.com/porky11/asocial", rev = "44b6b92d6de2266e7b097d17e44fa6a378bedd7f" }
 # Atlas wire types (LGPL-3.0-only), pinned: the index re-keys on any change to them.
 atlas-common = { package = "fn-atlas-common", git = "https://github.com/freenet/atlas", rev = "df78fa3607fe9025d54fa5bd66d26c1f743878f6" }
 blake3 = "1.8.8"
