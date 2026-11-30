@@ -42,6 +42,8 @@ static MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
             generation INTEGER NOT NULL
         ) WITHOUT ROWID;",
         ),
+        // Format v3: prefix shards. 0 for builds before them (no previous count).
+        M::up("ALTER TABLE builds ADD COLUMN n_prefix_shards INTEGER NOT NULL DEFAULT 0;"),
     ])
 });
 
@@ -51,6 +53,7 @@ pub struct Counts {
     pub term: u32,
     pub factor: u32,
     pub doc: u32,
+    pub prefix: u32,
 }
 
 /// One shard of a build: the hash of its content (everything but the generation
@@ -106,7 +109,8 @@ impl BuildState {
         Ok(self
             .conn
             .query_row(
-                "SELECT generation, n_term_shards, n_factor_shards, n_doc_shards FROM builds
+                "SELECT generation, n_term_shards, n_factor_shards, n_doc_shards, n_prefix_shards
+                 FROM builds
                  ORDER BY generation DESC LIMIT 1",
                 [],
                 |r| {
@@ -116,6 +120,7 @@ impl BuildState {
                             term: r.get(1)?,
                             factor: r.get(2)?,
                             doc: r.get(3)?,
+                            prefix: r.get(4)?,
                         },
                     })
                 },
@@ -154,7 +159,9 @@ impl BuildState {
     ) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
-            "INSERT INTO builds VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO builds (generation, built_at, n_term_shards, n_factor_shards,
+                n_doc_shards, n_docs, out_dir, n_prefix_shards)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 generation as i64,
                 built_at as i64,
@@ -162,7 +169,8 @@ impl BuildState {
                 counts.factor,
                 counts.doc,
                 n_docs as i64,
-                out_dir.display().to_string()
+                out_dir.display().to_string(),
+                counts.prefix
             ],
         )?;
         tx.execute("DELETE FROM shard_contents", [])?;
@@ -229,6 +237,7 @@ mod tests {
             term: 4,
             factor: 1,
             doc: 2,
+            prefix: 1,
         };
         let content = |h: &str, g| ShardContent {
             content_hash: h.into(),

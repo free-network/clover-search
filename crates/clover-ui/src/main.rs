@@ -9,6 +9,7 @@ mod engine;
 mod link;
 mod multi;
 mod shard;
+mod suggest;
 mod trust;
 
 #[cfg(target_arch = "wasm32")]

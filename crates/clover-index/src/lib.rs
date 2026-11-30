@@ -1,20 +1,26 @@
 //! Index format, tokenizer, query and ranking. Shared by builder, CLI and UI (wasm).
 
 mod format;
+mod prefix;
 mod query;
 mod tokenize;
 
 pub use format::{
     BM25_B, BM25_K1, DecodeError, DocKind, DocMeta, DocShard, FORMAT_VERSION, FactorShard, Factors,
     MANIFEST_SHARD, MAX_DECODED, MAX_POSTINGS, Manifest, ManifestError, PROXY_REF_DL, Posting,
-    Postings, ShardGenerations, TermEntry, TermShard, Weights, bm25_tf, decode, decode_manifest,
-    dequantize_pagerank, dequantize_proxy, doc_shard_name, doc_shard_of, factor_shard_name,
-    factor_shard_of, idf, proxy, quantize_pagerank, quantize_proxy, term_shard_name, term_shard_of,
+    Postings, PrefixShard, ShardGenerations, TermEntry, TermShard, Weights, bm25_tf, decode,
+    decode_manifest, dequantize_pagerank, dequantize_proxy, doc_shard_name, doc_shard_of,
+    factor_shard_name, factor_shard_of, idf, prefix_shard_name, prefix_shard_of, proxy,
+    quantize_pagerank, quantize_proxy, term_shard_name, term_shard_of,
 };
 #[cfg(feature = "build")]
 pub use format::{ZSTD_LEVEL, encode};
-pub use query::{
-    Candidate, Candidates, Hits, N_CANDIDATES, candidates, doc_shards, factor_shards, freshness,
-    rerank, term_shards,
+pub use prefix::{
+    Completions, Expanded, MAX_COMPLETIONS, MAX_EXPANSIONS, PREFIX_MAX_CHARS, PREFIX_MIN_CHARS,
+    PREFIX_WEIGHT, completion_table, completions, expand, prefix_key, prefix_shard,
 };
-pub use tokenize::{TOKENIZER_VERSION, tokenize, tokenize_query};
+pub use query::{
+    Candidate, Candidates, Hits, N_CANDIDATES, candidates, candidates_weighted, doc_shards,
+    factor_shards, freshness, rerank, term_shards,
+};
+pub use tokenize::{TOKENIZER_VERSION, query_prefix, tokenize, tokenize_query};

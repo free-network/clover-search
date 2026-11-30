@@ -1,11 +1,13 @@
-//! The page: search box, results, index settings, footer (DESIGN §6 "Look",
-//! "Several indexes").
+//! The page: search box with autocomplete, results, index settings, footer
+//! (DESIGN §6 "Look", "Several indexes", "Prefix search"). Every index in the
+//! trust list is searched (each expands the last word with its own prefix
+//! shards); suggestions come from the built-in index only.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use clover_index::{DocKind, Manifest, tokenize_query};
+use clover_index::{DocKind, Manifest, query_prefix, tokenize_query};
 use dioxus::prelude::*;
 use ed25519_dalek::VerifyingKey;
 use wasm_bindgen::JsCast;
@@ -17,6 +19,10 @@ use crate::engine::{Engine, SearchError, Stage};
 use crate::link::{self, Target};
 use crate::multi::{self, MergedHit, Search};
 use crate::node::Node;
+use crate::suggest::{
+    DEBOUNCE_MS, KeyOutcome, LISTBOX_ID, Nav, Suggestions, complete_last_word, option_id,
+    split_completion,
+};
 use crate::trust::{Publisher, TrustList};
 
 const CSS: &str = include_str!("../assets/main.css");
@@ -79,6 +85,11 @@ pub fn App() -> Element {
     // Per index, in trust-list order.
     let mut progress = use_signal(Vec::<Option<Stage>>::new);
     let mut status = use_signal(HashMap::<[u8; 32], IndexStatus>::new);
+    let mut suggestions = use_signal(Suggestions::default);
+    let mut suggest_error = use_signal(|| None::<SearchError>);
+    // Bumped on every keystroke and search: a completion fetch started for an
+    // older value is dropped.
+    let mut typed = use_signal(|| 0u64);
 
     // The query and the trust list live in the URL hash: from the node's
     // shell on load and on back/forward (postMessage), or from our own hash
@@ -96,9 +107,13 @@ pub fn App() -> Element {
             if *query.peek() != q {
                 draft.set(q.clone());
                 query.set(q);
+                suggestions.write().close();
             }
         })
     });
+
+    // Suggestions come from the built-in index only (DESIGN §11).
+    let complete_engine = engines.get(&PUBLISHER_VK);
 
     let mut results = use_resource(move || {
         let engines = engines.clone();
@@ -138,15 +153,84 @@ pub fn App() -> Element {
         trust.set(t);
     };
 
-    let submit = move |e: FormEvent| {
-        e.prevent_default();
-        let q = draft.peek().trim().to_owned();
+    // A trailing space is kept: it marks the last word as finished, so it is
+    // not also matched as a prefix.
+    let mut run = move |q: String| {
+        let q = q.trim_start().to_owned();
+        typed += 1;
+        suggestions.write().close();
         set_hash(&link::state_hash(&q, trust.peek().hash_value().as_deref()));
         if *query.peek() == q {
             // Searching the same words again retries a failed search.
             results.restart();
         } else {
             query.set(q);
+        }
+    };
+    let submit = move |e: FormEvent| {
+        e.prevent_default();
+        run(draft.peek().clone());
+    };
+    let mut choose = move |completion: String| {
+        let q = complete_last_word(&draft.peek(), &completion);
+        draft.set(q.clone());
+        run(q);
+    };
+
+    let on_input = move |e: FormEvent| {
+        let value = e.value();
+        draft.set(value.clone());
+        typed += 1;
+        let n = *typed.peek();
+        let engine = complete_engine.clone();
+        spawn(async move {
+            sleep(DEBOUNCE_MS).await;
+            if *typed.peek() != n {
+                return;
+            }
+            let Some(prefix) = query_prefix(&value) else {
+                suggestions.set(Suggestions::default());
+                suggest_error.set(None);
+                return;
+            };
+            let result = engine.complete(&value).await;
+            if *typed.peek() != n {
+                return;
+            }
+            match result {
+                Ok(items) => {
+                    suggestions.set(Suggestions::show(prefix, items));
+                    suggest_error.set(None);
+                }
+                Err(e) => {
+                    suggestions.set(Suggestions::default());
+                    suggest_error.set(Some(e));
+                }
+            }
+            // Show the built-in index in the footer before the first search.
+            if status.peek().get(&PUBLISHER_VK).is_none_or(|s| s.manifest.is_none())
+                && let Some(m) = engine.manifest()
+            {
+                status.write().entry(PUBLISHER_VK).or_default().manifest = Some(m);
+            }
+        });
+    };
+    let on_key = move |e: KeyboardEvent| {
+        let nav = match e.key() {
+            Key::ArrowDown => Nav::Down,
+            Key::ArrowUp => Nav::Up,
+            Key::Enter => Nav::Enter,
+            Key::Escape => Nav::Escape,
+            _ => return,
+        };
+        let outcome = suggestions.write().key(nav);
+        match outcome {
+            KeyOutcome::Ignored => {}
+            KeyOutcome::Handled => e.prevent_default(),
+            KeyOutcome::Choose(c) => {
+                e.prevent_default();
+                choose(c);
+            }
         }
     };
 
@@ -169,6 +253,8 @@ pub fn App() -> Element {
                     onclick: move |e| {
                         e.prevent_default();
                         set_hash(&link::state_hash("", trust.peek().hash_value().as_deref()));
+                        typed += 1;
+                        suggestions.write().close();
                         draft.set(String::new());
                         query.set(String::new());
                     },
@@ -180,19 +266,32 @@ pub fn App() -> Element {
                 }
                 form { class: "search", role: "search", onsubmit: submit,
                     label { r#for: "q", class: "visually-hidden", "Search Freenet" }
-                    input {
-                        id: "q",
-                        r#type: "search",
-                        name: "q",
-                        autofocus: true,
-                        autocomplete: "off",
-                        spellcheck: false,
-                        placeholder: "Search Freenet",
-                        value: "{draft}",
-                        oninput: move |e| draft.set(e.value()),
-                        onmounted: move |e| async move {
-                            let _ = e.set_focus(true).await;
-                        },
+                    div { class: "combo",
+                        input {
+                            id: "q",
+                            r#type: "search",
+                            name: "q",
+                            role: "combobox",
+                            aria_autocomplete: "list",
+                            aria_controls: LISTBOX_ID,
+                            aria_expanded: "{suggestions.read().is_open()}",
+                            aria_activedescendant: suggestions.read().active_id(),
+                            autofocus: true,
+                            autocomplete: "off",
+                            spellcheck: false,
+                            placeholder: "Search Freenet",
+                            value: "{draft}",
+                            oninput: on_input,
+                            onkeydown: on_key,
+                            onblur: move |_| suggestions.write().close(),
+                            onmounted: move |e| async move {
+                                let _ = e.set_focus(true).await;
+                            },
+                        }
+                        SuggestionList { suggestions: suggestions(), choose }
+                        if let Some(err) = suggest_error() {
+                            div { class: "suggest-error", role: "status", "Suggestions unavailable. {err}" }
+                        }
                     }
                     button { class: "button", r#type: "submit", "Search" }
                 }
@@ -287,6 +386,7 @@ fn stage_text(stage: Option<Stage>) -> String {
     match stage {
         None => "Connecting to your Freenet node…".to_owned(),
         Some(Stage::Manifest) => "Fetching the index manifest…".to_owned(),
+        Some(Stage::Prefix) => "Completing your last word…".to_owned(),
         Some(Stage::Terms(n)) => format!("Looking up your words in {n} term shard{}…", plural(n)),
         Some(Stage::Factors(n)) => format!("Ranking with {n} factor shard{}…", plural(n)),
         Some(Stage::Docs(n)) => format!("Fetching titles and snippets from {n} doc shard{}…", plural(n)),
@@ -314,6 +414,43 @@ fn Progress(stages: Vec<Option<Stage>>, names: Vec<String>) -> Element {
         ul { class: "index-progress",
             for (i, name) in names.iter().enumerate() {
                 li { key: "{i}", strong { "{name}: " } {stage_text(stages.get(i).copied().flatten())} }
+            }
+        }
+    }
+}
+
+/// The autocomplete listbox. Always rendered (the input's `aria-controls`
+/// names it), hidden while closed. Options are chosen by click; mousedown is
+/// cancelled so the input keeps focus and the list isn't closed by its blur.
+#[component]
+fn SuggestionList(suggestions: Suggestions, choose: EventHandler<String>) -> Element {
+    let open = suggestions.is_open();
+    rsx! {
+        ul {
+            id: LISTBOX_ID,
+            class: "suggestions",
+            role: "listbox",
+            aria_label: "Suggestions",
+            hidden: !open,
+            for (i, item) in suggestions.items.iter().enumerate() {
+                {
+                    let (typed, rest) = split_completion(&suggestions.prefix, item);
+                    let active = suggestions.active == Some(i);
+                    let item = item.clone();
+                    rsx! {
+                        li {
+                            key: "{item}",
+                            id: option_id(i),
+                            role: "option",
+                            class: if active { "active" },
+                            aria_selected: "{active}",
+                            onmousedown: move |e| e.prevent_default(),
+                            onclick: move |_| choose.call(item.clone()),
+                            strong { "{typed}" }
+                            "{rest}"
+                        }
+                    }
+                }
             }
         }
     }
@@ -676,6 +813,17 @@ fn Footer(manifest: Option<Manifest>, others: usize) -> Element {
 fn capitalized(s: &str) -> String {
     let mut c = s.chars();
     c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
+/// Resolve after `ms` milliseconds (a `setTimeout`).
+async fn sleep(ms: i32) {
+    let promise = js_sys::Promise::new(&mut |resolve, _reject| {
+        web_sys::window()
+            .expect("no window")
+            .set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms)
+            .expect("setTimeout failed");
+    });
+    let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
 }
 
 fn current_hash() -> Option<String> {

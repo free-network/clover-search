@@ -21,8 +21,9 @@ pub const MANIFEST_SHARD: &str = "manifest";
 /// Version of the shard format and of the ranking it encodes. Readers reject any other
 /// version. 1 (implied by a manifest without `format_version`): postings carried BM25
 /// scores quantized against `score_max`. 2: postings carry weighted term frequencies
-/// and a doc-local proxy, and BM25 is computed at query time (DESIGN §4).
-pub const FORMAT_VERSION: u32 = 2;
+/// and a doc-local proxy, and BM25 is computed at query time (DESIGN §4). 3: adds the
+/// prefix shards `p/<i>` (completions for prefix search) and their manifest entries.
+pub const FORMAT_VERSION: u32 = 3;
 
 /// Format version of a manifest that predates the `format_version` field.
 fn format_version_1() -> u32 {
@@ -41,9 +42,19 @@ pub fn factor_shard_name(k: u32) -> String {
     format!("f/{k}")
 }
 
+pub fn prefix_shard_name(i: u32) -> String {
+    format!("p/{i}")
+}
+
 /// Term shard holding `term`. `n` is `Manifest::n_term_shards` (non-zero).
 pub fn term_shard_of(term: &str, n: u32) -> u32 {
     (xxh3_64(term.as_bytes()) % u64::from(n)) as u32
+}
+
+/// Prefix shard holding `prefix` (a key from [`crate::prefix_key`]). `n` is
+/// `Manifest::n_prefix_shards` (non-zero).
+pub fn prefix_shard_of(prefix: &str, n: u32) -> u32 {
+    (xxh3_64(prefix.as_bytes()) % u64::from(n)) as u32
 }
 
 /// Doc shard holding `doc_id`. `n` is `Manifest::n_doc_shards` (non-zero).
@@ -67,6 +78,7 @@ pub struct Manifest {
     pub n_term_shards: u32,
     pub n_doc_shards: u32,
     pub n_factor_shards: u32,
+    pub n_prefix_shards: u32,
     /// Corpus stats for query-time BM25: the number of indexed docs and their mean
     /// weighted length ([`Factors::dl`]).
     pub n_docs: u64,
@@ -88,6 +100,7 @@ pub struct ShardGenerations {
     pub term: Vec<u64>,
     pub factor: Vec<u64>,
     pub doc: Vec<u64>,
+    pub prefix: Vec<u64>,
 }
 
 impl Manifest {
@@ -102,6 +115,11 @@ impl Manifest {
                 &self.shard_generations.factor,
             ),
             ("doc", self.n_doc_shards, &self.shard_generations.doc),
+            (
+                "prefix",
+                self.n_prefix_shards,
+                &self.shard_generations.prefix,
+            ),
         ];
         for (kind, n, gens) in kinds {
             if n == 0 {
@@ -136,6 +154,11 @@ impl Manifest {
     /// See [`Self::term_current`].
     pub fn doc_current(&self, j: u32, generation: u64) -> bool {
         self.shard_generations.doc.get(j as usize) == Some(&generation)
+    }
+
+    /// See [`Self::term_current`].
+    pub fn prefix_current(&self, i: u32, generation: u64) -> bool {
+        self.shard_generations.prefix.get(i as usize) == Some(&generation)
     }
 }
 
@@ -261,6 +284,16 @@ impl TryFrom<PostingsWire> for Postings {
     }
 }
 
+/// Completions for prefix search (DESIGN §5): each prefix key ([`crate::prefix_key`])
+/// → up to [`crate::MAX_COMPLETIONS`] index terms starting with it, most frequent
+/// (highest `df`) first, ties by term. Built by [`crate::completion_table`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PrefixShard {
+    /// Generation in which this shard's content last changed.
+    pub generation: u64,
+    pub prefixes: BTreeMap<String, Vec<String>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DocShard {
     /// Generation in which this shard's content last changed.
@@ -379,8 +412,8 @@ pub enum DecodeError {
 #[cfg(feature = "build")]
 pub const ZSTD_LEVEL: i32 = 19;
 
-/// Serialize a shard payload ([`Manifest`], [`TermShard`], [`FactorShard`] or
-/// [`DocShard`]) with the native C zstd at [`ZSTD_LEVEL`]. Builder only
+/// Serialize a shard payload ([`Manifest`], [`TermShard`], [`FactorShard`],
+/// [`DocShard`] or [`PrefixShard`]) with the native C zstd at [`ZSTD_LEVEL`]. Builder only
 /// (feature `build`); [`decode`] reads it with pure-Rust ruzstd.
 #[cfg(feature = "build")]
 pub fn encode<T: Serialize>(payload: &T) -> Vec<u8> {
@@ -441,6 +474,7 @@ mod tests {
             n_term_shards: 64,
             n_doc_shards: 16,
             n_factor_shards: 4,
+            n_prefix_shards: 2,
             n_docs: 12345,
             avgdl: 321.5,
             weights: Weights::default(),
@@ -449,6 +483,7 @@ mod tests {
                 term: (1..=64).map(|i| i % 8).collect(),
                 factor: vec![7, 3, 1, 7],
                 doc: vec![2; 16],
+                prefix: vec![5, 6],
             },
         };
         assert_eq!(decode::<Manifest>(&encode(&m)).unwrap(), m);
@@ -456,6 +491,7 @@ mod tests {
         m.check().unwrap();
         assert!(m.term_current(2, 3) && !m.term_current(2, 7) && !m.term_current(64, 0));
         assert!(m.factor_current(1, 3) && m.doc_current(15, 2) && !m.doc_current(16, 2));
+        assert!(m.prefix_current(1, 6) && !m.prefix_current(0, 6) && !m.prefix_current(2, 6));
 
         let mut bad = m.clone();
         bad.shard_generations.doc.pop();
@@ -467,6 +503,13 @@ mod tests {
         let mut bad = m.clone();
         bad.shard_generations.factor[0] = 8;
         assert!(bad.check().is_err());
+        let mut bad = m.clone();
+        bad.shard_generations.prefix.push(1);
+        assert!(
+            bad.check()
+                .unwrap_err()
+                .contains("3 prefix shard generations for 2")
+        );
         let mut bad = m;
         bad.n_term_shards = 0;
         assert!(bad.check().is_err());
@@ -557,6 +600,19 @@ mod tests {
         );
         assert_eq!(p.as_slice().len(), MAX_POSTINGS);
         assert_eq!(p.as_slice()[0], posting(1199, 1, 1199));
+    }
+
+    #[cfg(feature = "build")]
+    #[test]
+    fn prefix_shard_roundtrip() {
+        let shard = PrefixShard {
+            generation: 4,
+            prefixes: BTreeMap::from([
+                ("fr".into(), vec!["freenet".into(), "free".into()]),
+                ("сво".into(), vec!["свобода".into()]),
+            ]),
+        };
+        assert_eq!(decode::<PrefixShard>(&encode(&shard)).unwrap(), shard);
     }
 
     #[cfg(feature = "build")]
@@ -716,5 +772,7 @@ mod tests {
         assert_eq!(doc_shard_name(5), "d/5");
         assert_eq!(factor_shard_of(37, 4), 1);
         assert_eq!(factor_shard_name(1), "f/1");
+        assert_eq!(prefix_shard_name(2), "p/2");
+        assert!((0..1000).all(|i| prefix_shard_of(&i.to_string(), 4) < 4));
     }
 }
