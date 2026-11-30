@@ -55,12 +55,15 @@ pub enum Stage {
     Manifest,
     /// The term ranges of the unfinished last word.
     Ranges(usize),
-    /// Wave 1: the term buckets' heads (and the passage dictionary).
+    /// Wave 1: the term buckets' heads and, the first time, the passage dictionary
+    /// (counted in).
     Heads(usize),
     /// More postings, for an exact order.
     Tiers(usize),
     /// Wave 2: titles and passages of the page.
     Passages(usize),
+    /// One GET of the round trip last announced has completed (for progress bars).
+    Fetched,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -286,13 +289,16 @@ impl<F: Fetch> Engine<F> {
         now_ms: u64,
         page: usize,
         mode: Mode,
-        mut progress: impl FnMut(Stage),
+        progress: impl FnMut(Stage),
     ) -> Result<Ranked, SearchError> {
-        let manifest = self.manifest_or_load(&mut progress).await?;
+        // Shared by the GETs of a wave, each reporting its completion.
+        let progress = RefCell::new(progress);
+        let report = |s: Stage| (progress.borrow_mut())(s);
+        let manifest = self.manifest_or_load(&mut |s| report(s)).await?;
         let parsed = parse_query(query);
         let prefix = expansion_prefix(&parsed.text);
         if let Some(p) = &prefix {
-            self.load_ranges(&manifest, p, &mut progress).await?;
+            self.load_ranges(&manifest, p, &mut |s| report(s)).await?;
         }
         let terms = {
             let cache = self.cache.borrow();
@@ -321,16 +327,20 @@ impl<F: Fetch> Engine<F> {
             .contains_key(&manifest.dictionary))
         .then_some(manifest.dictionary);
         if !heads.is_empty() || dict.is_some() {
-            progress(Stage::Heads(heads.len()));
+            report(Stage::Heads(heads.len() + usize::from(dict.is_some())));
             let (loaded, d) = futures::future::try_join(
-                try_join_all(
-                    heads
-                        .iter()
-                        .map(|h| self.load::<HeadChunk>(*h, ChunkKind::Head)),
-                ),
+                try_join_all(heads.iter().map(|h| async {
+                    let r = self.load::<HeadChunk>(*h, ChunkKind::Head).await;
+                    report(Stage::Fetched);
+                    r
+                })),
                 async {
                     match dict {
-                        Some(h) => self.chunk(h, ChunkKind::Dictionary).await.map(Some),
+                        Some(h) => {
+                            let r = self.chunk(h, ChunkKind::Dictionary).await.map(Some);
+                            report(Stage::Fetched);
+                            r
+                        }
                         None => Ok(None),
                     }
                 },
@@ -370,11 +380,12 @@ impl<F: Fetch> Engine<F> {
                     words: q.highlight_terms(),
                 });
             }
-            progress(Stage::Tiers(want.len()));
-            let loaded = try_join_all(
-                want.iter()
-                    .map(|h| self.load::<TierChunk>(*h, ChunkKind::Tier)),
-            )
+            report(Stage::Tiers(want.len()));
+            let loaded = try_join_all(want.iter().map(|h| async {
+                let r = self.load::<TierChunk>(*h, ChunkKind::Tier).await;
+                report(Stage::Fetched);
+                r
+            }))
             .await?;
             self.cache
                 .borrow_mut()
@@ -391,8 +402,10 @@ impl<F: Fetch> Engine<F> {
         manifest: &Manifest,
         hits: &[RankedHit],
         blocks: bool,
-        mut progress: impl FnMut(Stage),
+        progress: impl FnMut(Stage),
     ) -> Result<Vec<Hit>, SearchError> {
+        let progress = RefCell::new(progress);
+        let report = |s: Stage| (progress.borrow_mut())(s);
         if !blocks {
             return Ok(hits.iter().map(|r| row(r, None)).collect());
         }
@@ -420,7 +433,7 @@ impl<F: Fetch> Engine<F> {
             }
         }
         if !missing_blocks.is_empty() {
-            progress(Stage::Passages(missing_blocks.len()));
+            report(Stage::Passages(missing_blocks.len()));
             let dict = self
                 .cache
                 .borrow()
@@ -428,11 +441,11 @@ impl<F: Fetch> Engine<F> {
                 .get(&manifest.dictionary)
                 .cloned()
                 .ok_or_else(|| missing(ChunkKind::Dictionary, manifest.dictionary))?;
-            let states = try_join_all(
-                missing_blocks
-                    .iter()
-                    .map(|c| self.chunk(*c, ChunkKind::Passages)),
-            )
+            let states = try_join_all(missing_blocks.iter().map(|c| async {
+                let r = self.chunk(*c, ChunkKind::Passages).await;
+                report(Stage::Fetched);
+                r
+            }))
             .await?;
             for (c, state) in missing_blocks.into_iter().zip(states) {
                 let block: PassageBlock =
@@ -499,12 +512,17 @@ impl<F: Fetch> Engine<F> {
             return Ok(());
         }
         progress(Stage::Ranges(wanted.len()));
-        let loaded = try_join_all(
+        let mut loaded = Vec::with_capacity(wanted.len());
+        for r in futures::future::join_all(
             wanted
                 .iter()
                 .map(|h| self.load::<RangeChunk>(*h, ChunkKind::Range)),
         )
-        .await?;
+        .await
+        {
+            progress(Stage::Fetched);
+            loaded.push(r?);
+        }
         self.cache
             .borrow_mut()
             .ranges
@@ -529,6 +547,7 @@ impl<F: Fetch> Engine<F> {
                     shard: MANIFEST_SHARD.into(),
                     reason,
                 })?;
+        progress(Stage::Fetched);
         let verified =
             shard::verify(&self.vk, MANIFEST_SHARD, &state).map_err(|e| SearchError::Invalid {
                 shard: MANIFEST_SHARD.into(),

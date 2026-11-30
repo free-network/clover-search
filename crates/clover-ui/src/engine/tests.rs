@@ -96,10 +96,26 @@ fn two_waves_and_a_session_cache() {
         ["freenet node", "freenet freenet blog", "freenet search"]
     );
     assert!(!o.approximate && o.total_exact);
+    // Each wave is announced with its GETs (the head and the dictionary), and each GET
+    // reports when it is done.
     assert_eq!(
         stages,
-        [Stage::Manifest, Stage::Heads(1), Stage::Passages(1)]
+        [
+            Stage::Manifest,
+            Stage::Fetched,
+            Stage::Heads(2),
+            Stage::Fetched,
+            Stage::Fetched,
+            Stage::Passages(1),
+            Stage::Fetched
+        ]
     );
+    // Fed to the progress bar: every planned GET done.
+    let mut bar = crate::progress::Bar::new(1);
+    for s in &stages {
+        bar.event(0, *s);
+    }
+    assert_eq!(bar.value(), Some((4, 4)));
     // The rows come with their metadata and best passage.
     let top = &o.hits[0];
     assert_eq!(top.meta.as_ref().unwrap().kind, DocKind::Page);
@@ -245,7 +261,8 @@ fn completes_and_expands_the_last_word() {
     let e = engine(&mem);
     let mut stages = vec![];
     block_on(e.search("cook", NOW, 1, Mode::Exact, |s| stages.push(s))).unwrap();
-    assert!(matches!(stages[1], Stage::Ranges(_)), "{stages:?}");
+    assert_eq!(stages[..2], [Stage::Manifest, Stage::Fetched]);
+    assert!(matches!(stages[2], Stage::Ranges(_)), "{stages:?}");
 }
 
 #[test]

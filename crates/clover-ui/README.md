@@ -1,9 +1,10 @@
 # clover-ui
 
 The search UI of clover-search: a Dioxus web app served by the user's own
-Freenet node. It GETs signed index shards over the node's WebSocket API,
-verifies them against the publisher key compiled into it, and ranks in the
-browser (DESIGN §6).
+Freenet node. It GETs the signed index manifest and the content-addressed
+chunks it lists over the node's WebSocket API, verifies them (the manifest
+against the publisher key compiled into it, every chunk against its hash), and
+ranks in the browser (DESIGN §6, §12).
 
 Besides the compiled-in publisher, the user can add other publishers' keys in
 the settings panel (gear icon); every index is searched and the results are
@@ -13,21 +14,23 @@ storage: bookmark the page to keep it.
 
 ## Build configuration
 
-Two values are compiled in. Both are **base58** (Bitcoin alphabet, the way
+Three values are compiled in. Both are **base58** (Bitcoin alphabet, the way
 Freenet prints contract ids and code hashes), 32 bytes each, and have no
 default: a wasm build without them fails.
 
 | Variable | Value |
 |---|---|
 | `CLOVER_PUBLISHER_VK` | ed25519 public key that signs the shards |
-| `CLOVER_SHARD_CODE_HASH` | BLAKE3 of `signed_shard_contract.wasm` |
+| `CLOVER_SHARD_CODE_HASH` | BLAKE3 of `signed_shard_contract.wasm` (the manifest) |
+| `CLOVER_CHUNK_CODE_HASH` | BLAKE3 of `chunk_contract.wasm` (every other chunk; freenet-shared `0a03cbe`: `Gbex8Wq2neZHeFv5nGdiDnvKSWvyQHimqphvEtrx2A6d`) |
 
-A shard's contract id is `blake3(code_hash ‖ publisher_vk ‖ shard_name)`, so a
+The manifest's contract id is `blake3(shard_code_hash ‖ publisher_vk ‖
+"manifest")`, a chunk's `blake3(chunk_code_hash ‖ content_hash ‖ kind)`, so a
 wrong value makes every GET miss.
 
 For local work, `dev.env` holds dev values: the public key of the well-known
-seed `[1; 32]` and an all-zero code hash (replace it with the hash of the wasm
-you publish test shards with). Never deploy a UI built with them.
+seed `[1; 32]` and all-zero code hashes (replace them with the hashes of the
+wasm you publish a test index with). Never deploy a UI built with them.
 
 ```sh
 set -a; . crates/clover-ui/dev.env; set +a
@@ -39,7 +42,7 @@ Native builds (`cargo test -p clover-ui`) need neither: only the pure modules
 ## Build and deploy
 
 ```sh
-export CLOVER_PUBLISHER_VK=… CLOVER_SHARD_CODE_HASH=…
+export CLOVER_PUBLISHER_VK=… CLOVER_SHARD_CODE_HASH=… CLOVER_CHUNK_CODE_HASH=…
 cargo check -p clover-ui --target wasm32-unknown-unknown
 dx build --package clover-ui --release            # what deploy-tool runs, plus --base-path
 deploy-tool initial-web-deploy                    # once: keys + web container (publishes!)

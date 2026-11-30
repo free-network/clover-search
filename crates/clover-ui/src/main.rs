@@ -10,6 +10,7 @@ mod engine;
 mod link;
 mod multi;
 mod pager;
+mod progress;
 mod shard;
 mod suggest;
 mod trust;

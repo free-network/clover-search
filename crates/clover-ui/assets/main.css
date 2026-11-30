@@ -237,6 +237,39 @@ main { flex: 1; }
 @keyframes spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .status .logo { animation: none; } }
 
+/* The search's progress bar: a red -> green fill on the card colour. */
+.progress-body { flex: 1; display: flex; flex-direction: column; gap: 0.3rem; min-width: 0; }
+.progress-label { color: var(--muted); font-size: 0.88rem; overflow-wrap: anywhere; }
+.progress progress {
+  appearance: none;
+  width: 100%;
+  height: 0.55rem;
+  border: 1px solid var(--card-border);
+  border-radius: 999px;
+  background: var(--card);
+  overflow: hidden;
+}
+.progress progress::-webkit-progress-bar { background: var(--card); }
+.progress progress::-webkit-progress-value {
+  background: linear-gradient(90deg, var(--leaf), var(--stem));
+  border-radius: 999px;
+}
+.progress progress::-moz-progress-bar {
+  background: linear-gradient(90deg, var(--leaf), var(--stem));
+  border-radius: 999px;
+}
+/* Indeterminate (before the manifest): a sliding clover stripe, still when motion is reduced. */
+.progress progress:indeterminate {
+  background: linear-gradient(90deg, transparent 0%, var(--leaf) 30%, var(--stem) 60%, transparent 90%) var(--card);
+  background-size: 200% 100%;
+  animation: progress-slide 1.4s linear infinite;
+}
+.progress progress:indeterminate::-moz-progress-bar { background: transparent; }
+@keyframes progress-slide { from { background-position: 100% 0; } to { background-position: -100% 0; } }
+@media (prefers-reduced-motion: reduce) {
+  .progress progress:indeterminate { animation: none; background-position: 50% 0; }
+}
+
 .notice, .error {
   border-radius: 0.8rem;
   padding: 0.75rem 1rem;
@@ -431,7 +464,6 @@ a.source:hover { text-decoration: underline; }
 
 .notice.index-error { border-left-color: var(--leaf); overflow-wrap: anywhere; }
 
-.index-progress { list-style: none; margin: -0.6rem 0 1rem 1.95rem; padding: 0; color: var(--muted); font-size: 0.88rem; }
 
 /* ---- type filter chips and the search tips link ---- */
 

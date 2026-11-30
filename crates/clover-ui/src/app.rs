@@ -24,6 +24,7 @@ use crate::link::{self, Target};
 use crate::multi::{self, MergedHit, Search};
 use crate::node::Node;
 use crate::pager::page_items;
+use crate::progress::Bar;
 use crate::suggest::{
     DEBOUNCE_MS, KeyOutcome, LISTBOX_ID, Nav, Suggestions, apply_choice, option_id,
     split_completion, type_suggestions,
@@ -99,7 +100,8 @@ pub fn App() -> Element {
     let mut settings_open = use_signal(|| false);
     let mut help = use_signal(|| link::is_help(&initial_hash));
     // Per index, in trust-list order.
-    let mut progress = use_signal(Vec::<Option<Stage>>::new);
+    // The GETs of the search under way, for the progress bar.
+    let mut progress = use_signal(Bar::default);
     let mut status = use_signal(HashMap::<[u8; 32], IndexStatus>::new);
     let mut suggestions = use_signal(Suggestions::default);
     let mut suggest_error = use_signal(|| None::<SearchError>);
@@ -161,14 +163,10 @@ pub fn App() -> Element {
                 .into_iter()
                 .map(|p| (p.clone(), engines.get(&p.vk)))
                 .collect();
-            progress.set(vec![None; indexes.len()]);
+            progress.set(Bar::new(indexes.len()));
             let now = js_sys::Date::now() as u64;
             let refs: Vec<_> = indexes.iter().map(|(p, e)| (p.clone(), &**e)).collect();
-            let report = move |i: usize, s: Stage| {
-                if let Some(slot) = progress.write().get_mut(i) {
-                    *slot = Some(s);
-                }
-            };
+            let report = move |i: usize, s: Stage| progress.write().event(i, s);
             let search = if refs.len() == 1 {
                 // Wave 1 renders the page from the heads' titles and teasers; wave 2
                 // adds the passages; then, if the order isn't proven, more postings.
@@ -497,6 +495,7 @@ pub fn App() -> Element {
                     match &*results.read() {
                         None => match partial() {
                             Some((pq, pp, s)) if pq == q && pp == page() => rsx! {
+                                Progress { bar: progress(), names: names.clone() }
                                 Results {
                                     search: s,
                                     query: q.clone(),
@@ -505,7 +504,7 @@ pub fn App() -> Element {
                                     on_page: go_page,
                                 }
                             },
-                            _ => rsx! { Progress { stages: progress(), names: names.clone() } },
+                            _ => rsx! { Progress { bar: progress(), names: names.clone() } },
                         },
                         Some(None) => rsx! {},
                         Some(Some(s)) => match s.all_failed() {
@@ -577,44 +576,39 @@ fn Clover(class: &'static str, stem: bool) -> Element {
     }
 }
 
-fn stage_text(stage: Option<Stage>) -> String {
-    let plural = |n: usize| if n == 1 { "" } else { "s" };
-    match stage {
-        None => "Connecting to your Freenet node…".to_owned(),
-        Some(Stage::Manifest) => "Fetching the index manifest…".to_owned(),
-        Some(Stage::Ranges(_)) => "Completing your last word…".to_owned(),
-        Some(Stage::Heads(n)) => format!("Looking up your words in {n} index chunk{}…", plural(n)),
-        Some(Stage::Tiers(n)) => format!(
-            "Reading {n} more posting chunk{} to rank this page exactly…",
-            plural(n)
-        ),
-        Some(Stage::Passages(n)) => {
-            format!("Fetching titles and passages from {n} block{}…", plural(n))
-        }
-    }
-}
-
-/// `stages[i]` is where index `names[i]` is.
+/// The progress bar of the search under way (nothing when every chunk it needs is
+/// cached). `names` are the indexes' names, in trust-list order.
 #[component]
-fn Progress(stages: Vec<Option<Stage>>, names: Vec<String>) -> Element {
-    if names.len() <= 1 {
-        let text = stage_text(stages.first().copied().flatten());
-        return rsx! {
-            div { class: "status", role: "status", aria_live: "polite",
-                Clover { class: "logo", stem: false }
-                span { "{text}" }
-            }
-        };
+fn Progress(bar: Bar, names: Vec<String>) -> Element {
+    if !bar.visible() {
+        return rsx! {};
     }
+    let label = bar.label(&names);
     let n = names.len();
+    let title = if n > 1 {
+        format!("Searching {n} indexes")
+    } else {
+        "Searching".to_owned()
+    };
     rsx! {
-        div { class: "status", role: "status", aria_live: "polite",
+        div { class: "status progress", role: "status", aria_live: "polite",
             Clover { class: "logo", stem: false }
-            span { "Searching {n} indexes…" }
-        }
-        ul { class: "index-progress",
-            for (i, name) in names.iter().enumerate() {
-                li { key: "{i}", strong { "{name}: " } {stage_text(stages.get(i).copied().flatten())} }
+            div { class: "progress-body",
+                match bar.value() {
+                    Some((done, planned)) => rsx! {
+                        progress {
+                            max: "{planned.max(1)}",
+                            value: "{done}",
+                            aria_label: "{title}",
+                            aria_valuetext: "{label}",
+                        }
+                    },
+                    // The plan is not known before the manifest: no value.
+                    None => rsx! {
+                        progress { aria_label: "{title}", aria_valuetext: "{label}" }
+                    },
+                }
+                span { class: "progress-label", "{label}" }
             }
         }
     }

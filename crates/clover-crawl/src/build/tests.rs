@@ -704,3 +704,70 @@ fn new_doc_changes_only_the_last_block() {
     assert_eq!(m.block_of(id, 0), Some(m.passages.len() - 1));
     assert_eq!(links(&c, "zebra "), ["freenet:A/zebra"]);
 }
+
+/// Real-data check (DESIGN §11 "No caps"): `CLOVER_BUILD_DIR=<a build output> cargo
+/// test --release -p clover-crawl -- --ignored real_build` pages through every page of
+/// `type:website` and `type:freefold-freenet` and checks each doc is listed once and
+/// the count is the total, and prints the waves and snippets of sample queries.
+#[test]
+#[ignore = "needs CLOVER_BUILD_DIR, a build of real data"]
+fn real_build_lists_everything() {
+    let dir = PathBuf::from(std::env::var("CLOVER_BUILD_DIR").expect("CLOVER_BUILD_DIR"));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    for q in ["type:website", "type:freefold-freenet"] {
+        let first = query_built(&dir, q, 1, now).unwrap();
+        let mut seen = std::collections::HashSet::new();
+        for p in 1..=first.pages {
+            let r = query_built(&dir, q, p, now).unwrap();
+            assert_eq!(r.page, p);
+            for h in r.hits {
+                assert!(seen.insert(h.doc_id), "{q}: doc {} twice", h.doc_id);
+            }
+        }
+        let last = query_built(&dir, q, first.pages, now).unwrap();
+        println!(
+            "{q}: {} docs over {} pages (first page total {}, exact {}; last page total {}, exact {})",
+            seen.len(),
+            first.pages,
+            first.total,
+            first.total_exact,
+            last.total,
+            last.total_exact
+        );
+        assert_eq!(seen.len(), last.total);
+    }
+    for q in [
+        "freenet ",
+        "river chat ",
+        "search engine ",
+        "freen",
+        "type:peep freenet ",
+        "privacy ",
+    ] {
+        for p in [1, 2, 10] {
+            let r = query_built(&dir, q, p, now).unwrap();
+            println!(
+                "{q:?} page {p}: total {}{} · waves: manifest, {} · {} chunks, {} bytes",
+                if r.total_exact { "" } else { "≤" },
+                r.total,
+                r.waves.join(", "),
+                r.chunks_read,
+                r.bytes_read
+            );
+            if p == 1 {
+                for h in r.hits.iter().take(3) {
+                    let s: String = h
+                        .highlighted
+                        .iter()
+                        .map(|(t, hit)| if *hit { format!("[{t}]") } else { t.clone() })
+                        .collect();
+                    let s: String = s.chars().take(300).collect();
+                    println!("    {:.3} {} — {}\n      {s}", h.score, h.doc.title, h.doc.link);
+                }
+            }
+        }
+    }
+}

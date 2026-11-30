@@ -1,5 +1,6 @@
 # NixOS module: the crawler as a long-running service, a timer that builds and publishes,
-# and (with an environment file holding GITHUB_TOKEN) a timer for GitHub source search.
+# a long-running seeder that keeps the published chunks hosted, and (with an environment
+# file holding GITHUB_TOKEN) a timer for GitHub source search.
 # See README.md "Running it" and DESIGN.md §5 "Operations".
 self:
 { config, lib, pkgs, ... }:
@@ -26,6 +27,13 @@ let
   };
 in
 {
+  imports = [
+    (lib.mkRemovedOptionModule [ "services" "clover-search" "republishOlderThan" ] ''
+      Index v6 keeps published chunks hosted with the clover-search-seed service
+      (subscriptions) instead of re-publishing them; see services.clover-search.seed.
+    '')
+  ];
+
   options.services.clover-search = {
     enable = mkEnableOption "the clover-search crawler and daily build + publish";
 
@@ -80,13 +88,20 @@ in
       description = "systemd OnCalendar= of `build` + `publish`.";
     };
 
-    republishOlderThan = mkOption {
-      type = types.str;
-      default = "3d";
-      description = ''
-        `publish --republish-older-than`: unchanged shards last published longer ago
-        than this are PUT again, to keep them resident (DESIGN.md §5).
-      '';
+    seed = {
+      grace = mkOption {
+        type = types.str;
+        default = "1d";
+        description = ''
+          `seed --grace`: chunks of a superseded snapshot stay subscribed this long
+          after a newer one is published (DESIGN.md §12).
+        '';
+      };
+      refresh = mkOption {
+        type = types.str;
+        default = "10m";
+        description = "`seed --refresh`: how often the seeder re-reads the published chunks.";
+      };
     };
 
     environmentFile = mkOption {
@@ -154,11 +169,24 @@ in
         LoadCredential = "signing-key:${cfg.signingKeyFile}";
         ExecStart = [
           (cli "build" "")
-          (cli "publish"
-            "--key %d/signing-key --republish-older-than ${escapeShellArg cfg.republishOlderThan} ${nodeFlag}")
+          (cli "publish" "--key %d/signing-key ${nodeFlag}")
         ];
       };
     };
+    # Subscriptions last while their connection is open: the seeder runs for good and
+    # picks up every newly published snapshot from build.sqlite on its own.
+    systemd.services.clover-search-seed = {
+      description = "clover-search seeder (keeps the published index hosted)";
+      wantedBy = [ "multi-user.target" ];
+      after = [ "network.target" ];
+      serviceConfig = common // {
+        ExecStart = cli "seed"
+          "--grace ${escapeShellArg cfg.seed.grace} --refresh ${escapeShellArg cfg.seed.refresh} ${nodeFlag}";
+        Restart = "always";
+        RestartSec = "60s";
+      };
+    };
+
     systemd.timers.clover-search-publish = {
       wantedBy = [ "timers.target" ];
       timerConfig = {

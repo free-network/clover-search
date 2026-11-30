@@ -96,6 +96,7 @@
                 "clover-search-crawl.service"
                 "clover-search-publish.service"
                 "clover-search-publish.timer"
+                "clover-search-seed.service"
                 "clover-search-sources.service"
                 "clover-search-sources.timer"
               ];
@@ -107,6 +108,8 @@
               grep -q 'ExecStart=.*crawl --seeds /nix/store/.*-seeds.toml' $out/clover-search-crawl.service
               grep -q 'LoadCredential=signing-key:/etc/clover-search/publisher.key' $out/clover-search-publish.service
               grep -q 'Conflicts=clover-search-crawl.service' $out/clover-search-sources.service
+              grep -q 'ExecStart=.*seed --grace 1d --refresh 10m' $out/clover-search-seed.service
+              ! grep -q 'republish' $out/clover-search-publish.service
             '';
         };
 
