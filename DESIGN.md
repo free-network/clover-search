@@ -1189,8 +1189,13 @@ Smaller choices made during implementation and accepted in bulk
   lists only the added ones.
 * Persistence is the URL hash only (no storage works in the sandboxed
   iframe; a delegate would work but needs its own wasm and deployment).
-* Merge: scores divided by each index's top score; dedupe by resolved link,
-  best score wins; ties by number of indexes, then rank, then list order.
+* Merge: scores divided by each index's top score. Hits of different indexes
+  are deduplicated by resolved link, best score wins, and ties go to the
+  number of indexes, then rank, then list order. A link that some index uses
+  for several docs (every record of an app without source links to the app's
+  root) doesn't name a doc, so the title joins the key there. Hits of one
+  index are never merged. (Fix 2026-11-30: before this, all records of an
+  app collapsed into one result, e.g. `type:freefold-freenet`.)
 * A failing index is a per-index notice, not a failed search (an exception
   to "fail the whole search": the indexes are independent). All failing is a
   failed search.

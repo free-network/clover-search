@@ -7,11 +7,14 @@
 //!
 //! **Merge rule.** BM25 scores of different indexes are not comparable (their
 //! `N`, `avgdl` and weights differ), so each index's scores are divided by
-//! that index's top score: every index's best hit scores 1. Results are then
-//! deduplicated by link (the resolved target, so `freenet:X` and
-//! `freenet://X/` are one), keeping the best normalized score and the
-//! metadata of the index that gave it, and recording every index that found
-//! the link. Order: normalized score, then the number of indexes that found
+//! that index's top score: every index's best hit scores 1. Results of
+//! *different* indexes are then deduplicated by link (the resolved target, so
+//! `freenet:X` and `freenet://X/` are one; plus the title when an index has
+//! several docs with that link, as the link alone doesn't name a doc then), keeping the best
+//! normalized score and the metadata of the index that gave it, and recording
+//! every index that found it. Hits of one index are never merged: they are
+//! distinct docs, even when they share a link (every record of an app without
+//! source links to the app's site root). Order: normalized score, then the number of indexes that found
 //! the link, then the rank within the index that gave the score, then
 //! trust-list order. The top [`RESULTS`] are kept.
 //!
@@ -134,6 +137,19 @@ pub fn merge(per_index: &[&[Hit]], limit: usize) -> Vec<MergedHit> {
     }
     let mut entries: Vec<Entry> = vec![];
     let mut by_key: HashMap<String, usize> = HashMap::new();
+    // Links some index uses for several docs (every record of an app without
+    // source links to the app's root) don't name a doc: the title joins the key,
+    // in every index, so the same record still matches across indexes.
+    let mut shared = std::collections::HashSet::new();
+    for hits in per_index {
+        let mut seen = std::collections::HashSet::new();
+        for h in hits.iter() {
+            let link = link_key(&h.meta.link);
+            if !seen.insert(link.clone()) {
+                shared.insert(link);
+            }
+        }
+    }
     for (i, hits) in per_index.iter().enumerate() {
         let top = hits.iter().map(|h| h.score).fold(0.0f32, f32::max);
         for (rank, h) in hits.iter().enumerate() {
@@ -142,8 +158,13 @@ pub fn merge(per_index: &[&[Hit]], limit: usize) -> Vec<MergedHit> {
             } else {
                 0.0
             };
-            let key = link_key(&h.meta.link);
-            match by_key.get(&key) {
+            let link = link_key(&h.meta.link);
+            let key = if shared.contains(&link) {
+                format!("{link}\n{}", h.meta.title)
+            } else {
+                link
+            };
+            match by_key.get(&key).filter(|&&e| !entries[e].hit.found_by.contains(&i)) {
                 Some(&e) => {
                     let e = &mut entries[e];
                     if !e.hit.found_by.contains(&i) {
@@ -156,9 +177,16 @@ pub fn merge(per_index: &[&[Hit]], limit: usize) -> Vec<MergedHit> {
                     }
                 }
                 None => {
-                    by_key.insert(key.clone(), entries.len());
+                    // A second hit of the same index with this key keeps its own entry
+                    // (and a unique key for rendering); the key map points at the latest.
+                    let unique = if by_key.contains_key(&key) {
+                        format!("{key}\n{i}:{rank}")
+                    } else {
+                        key.clone()
+                    };
+                    by_key.insert(key, entries.len());
                     let hit = MergedHit {
-                        key,
+                        key: unique,
                         meta: h.meta.clone(),
                         score,
                         found_by: vec![i],
@@ -218,6 +246,22 @@ mod tests {
         m.iter()
             .map(|h| (h.meta.title.as_str(), h.score, h.found_by.clone()))
             .collect()
+    }
+
+    #[test]
+    fn hits_of_one_index_sharing_a_link_stay_separate() {
+        // Records of an app without source all link to the app's site root.
+        let root = format!("freenet:{A}/");
+        let one = [hit(&root, "Post one", 3.0), hit(&root, "Post two", 2.0), hit(&root, "Post two", 1.0)];
+        let merged = merge(&[&one], 10);
+        assert_eq!(merged.len(), 3);
+        let keys: std::collections::HashSet<_> = merged.iter().map(|m| m.key.clone()).collect();
+        assert_eq!(keys.len(), 3, "render keys stay unique");
+        // The same page in two indexes is still one result.
+        let other = [hit(&root, "Post one", 1.0)];
+        let merged = merge(&[&one, &other], 10);
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].found_by, vec![0, 1]);
     }
 
     #[test]
@@ -320,10 +364,12 @@ mod tests {
             Err(SearchError::Fetch { .. })
         ));
         assert_eq!(s.indexes[2].result.as_ref().unwrap().manifest.generation, 7);
-        // Every doc in the test index links to the same page, so all of them
-        // are one result, found by both working indexes.
-        assert_eq!(s.hits.len(), 1);
-        assert_eq!(s.hits[0].found_by, [0, 2]);
+        // Every test doc links to the same page, but they are different docs (the
+        // title tells them apart): two from the good index, one from the other.
+        assert_eq!(s.hits.len(), 3);
+        let mut found: Vec<_> = s.hits.iter().map(|h| h.found_by.clone()).collect();
+        found.sort();
+        assert_eq!(found, [vec![0], vec![0], vec![2]]);
         assert_eq!(s.hits[0].score, 1.0);
 
         let all_broken = [(p(1, "broken"), &e_broken)];
