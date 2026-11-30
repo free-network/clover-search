@@ -432,6 +432,14 @@ Smaller choices made during implementation and accepted in bulk
 * Only candidates are dropped on not-found. Other contracts back off,
   starting at 10 minutes, doubling, and capped at 7 days.
 * Websites and unknown contracts are re-crawled daily.
+* Back-off is per contract: 10 minutes, doubling, capped at 7 days, reset
+  on success.
+* **A node outage is not a contract failure.** If the local node can't be
+  reached (connection refused, connect timeout, handshake failure), the
+  crawler pauses, retries the connection from 5 s doubling to 5 min, and
+  resumes on its own. No contract's failure count changes. Per-request
+  timeouts after connecting still back off the contract (user decision,
+  2026-11-30).
 * Node-cache contracts are queued at depth 0, behind the seeds. A failed
   node-cache query is fatal.
 * Errors fetching or extracting one contract are logged and backed off.
