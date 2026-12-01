@@ -190,7 +190,7 @@ fn hex32(s: &str) -> Result<[u8; 32]> {
 }
 
 /// Exponential back-off after the `failures`-th consecutive failure (0-based).
-fn backoff(failures: u32) -> i64 {
+pub(crate) fn backoff(failures: u32) -> i64 {
     BACKOFF_BASE
         .saturating_mul(1i64 << failures.min(32))
         .min(BACKOFF_MAX)

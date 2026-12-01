@@ -216,9 +216,34 @@ enum Command {
         #[arg(long, default_value = "10m", value_parser = clover_crawl::publish::parse_duration)]
         refresh: Duration,
     },
+    /// Render due websites in headless Chromium behind a read-only proxy to the node and
+    /// store the renders for the crawler to merge (DESIGN.md §13). Runs until stopped.
+    Render {
+        #[command(flatten)]
+        node: NodeArgs,
+        /// Chromium binary [default: $CHROME, else chromium / google-chrome on PATH]
+        #[arg(long)]
+        chrome: Option<PathBuf>,
+        /// Never render these contracts (default: the clover-search UI, whose views are
+        /// search results of this index).
+        #[arg(long, default_value = CLOVER_UI_SITE, value_delimiter = ',')]
+        skip: Vec<String>,
+        /// Most views per site.
+        #[arg(long, default_value_t = 50)]
+        max_views: usize,
+        /// Most time per site.
+        #[arg(long, default_value = "5m", value_parser = clover_crawl::publish::parse_duration)]
+        max_time: Duration,
+        /// Stop when nothing is due.
+        #[arg(long)]
+        once: bool,
+    },
     /// Create a new signing key file for `clover-search publish`.
     Keygen { path: PathBuf },
 }
+
+/// The clover-search UI's site contract (not rendered: see `render --skip`).
+const CLOVER_UI_SITE: &str = "933fpshxJ83kA3CAPRqLqqPJge1bbdbZtqLwDAfZsEvN";
 
 #[derive(Subcommand)]
 enum SourcesCommand {
@@ -682,6 +707,30 @@ async fn main() -> Result<()> {
             grace,
             refresh,
         } => seed(node, &cli.build_db(build_db), *grace, *refresh).await?,
+        Command::Render {
+            node,
+            chrome,
+            skip,
+            max_views,
+            max_time,
+            once,
+        } => {
+            use clover_crawl::render;
+            let opts = render::Options {
+                node: node.node.clone(),
+                chrome: chrome.clone(),
+                limits: clover_render::driver::Limits {
+                    max_views: *max_views,
+                    max_time: *max_time,
+                    ..Default::default()
+                },
+                skip: skip.iter().cloned().collect(),
+                once: *once,
+            };
+            let mut store = open_store(&cli)?;
+            let stats = render::run(&mut store, &open_blobs(&cli)?, &opts).await?;
+            println!("{stats:?}");
+        }
         Command::Query {
             terms, built: None, ..
         } => {

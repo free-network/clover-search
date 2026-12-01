@@ -8,6 +8,7 @@ license = "AGPL-3.0-or-later"
 anyhow.workspace = true
 clover-index.workspace = true
 clover-crawl.workspace = true
+clover-render.workspace = true
 clap = { version = "4.6.10", features = ["derive", "env"] }
 dotenvy = "0.15"
 hex = "0.4"

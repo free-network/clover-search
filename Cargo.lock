@@ -796,6 +796,7 @@ dependencies = [
  "clap",
  "clover-crawl",
  "clover-index",
+ "clover-render",
  "dotenvy",
  "hex",
  "serde_json",

@@ -7,6 +7,7 @@ pub mod crawl;
 pub mod extract;
 pub mod node;
 pub mod publish;
+pub mod render;
 pub mod reprocess;
 pub mod seed;
 pub mod seeds;
