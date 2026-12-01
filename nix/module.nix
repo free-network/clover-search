@@ -1,6 +1,7 @@
 # NixOS module: the crawler as a long-running service, a timer that builds and publishes,
 # a long-running seeder that keeps the published chunks hosted, and (with an environment
-# file holding GITHUB_TOKEN) a timer for GitHub source search.
+# file holding GITHUB_TOKEN) a timer for GitHub source search; optionally a long-running
+# renderer that loads every website in headless Chromium (DESIGN.md §13).
 # See README.md "Running it" and DESIGN.md §5 "Operations".
 self:
 { config, lib, pkgs, ... }:
@@ -104,6 +105,21 @@ in
       };
     };
 
+    render = {
+      enable = mkEnableOption "the headless Chromium renderer (`clover-search render`, DESIGN.md §13)";
+      chromium = mkOption {
+        type = types.package;
+        default = pkgs.chromium;
+        defaultText = lib.literalExpression "pkgs.chromium";
+        description = "Chromium used by `render --chrome`.";
+      };
+      memoryMax = mkOption {
+        type = types.str;
+        default = "1536M";
+        description = "MemoryMax= of the renderer (Chromium included).";
+      };
+    };
+
     environmentFile = mkOption {
       type = types.nullOr types.str;
       default = null;
@@ -145,7 +161,8 @@ in
     };
     users.groups = mkIf (cfg.user == "clover-search") { clover-search = { }; };
 
-    systemd.tmpfiles.rules = [ "d ${cfg.dataDir} 0750 ${cfg.user} ${group} -" ];
+    systemd.tmpfiles.rules = [ "d ${cfg.dataDir} 0750 ${cfg.user} ${group} -" ]
+      ++ lib.optional cfg.render.enable "d ${cfg.dataDir}/render-home 0700 ${cfg.user} ${group} -";
 
     systemd.services.clover-search-crawl = {
       description = "clover-search crawler";
@@ -189,6 +206,22 @@ in
           "--grace ${escapeShellArg cfg.seed.grace} --refresh ${escapeShellArg cfg.seed.refresh} ${nodeFlag}";
         Restart = "always";
         RestartSec = "60s";
+      };
+    };
+
+    # Separate from the crawler so a Chromium crash or memory spike never stalls crawling;
+    # it only writes renders to crawl.sqlite and the blob store, the crawler merges them.
+    systemd.services.clover-search-render = mkIf cfg.render.enable {
+      description = "clover-search renderer (websites in headless Chromium)";
+      wantedBy = [ "multi-user.target" ];
+      after = [ "network.target" crawlUnit ];
+      serviceConfig = common // {
+        ExecStart = cli "render" "--chrome ${lib.getExe cfg.render.chromium} ${nodeFlag}";
+        Restart = "always";
+        RestartSec = "60s";
+        MemoryMax = cfg.render.memoryMax;
+        # Chromium keeps its profile under $HOME.
+        Environment = [ "HOME=${cfg.dataDir}/render-home" ];
       };
     };
 
