@@ -84,6 +84,8 @@ pub struct LinkSet {
     name_links: Vec<String>,
     name_seen: HashSet<(String, String)>,
     delta_sites: Vec<String>,
+    /// Whether [`LinkSet::scan`] collects code-host URLs (on by default).
+    pub scan_code: bool,
 }
 
 impl LinkSet {
@@ -98,6 +100,7 @@ impl LinkSet {
             name_links: Vec::new(),
             name_seen: HashSet::new(),
             delta_sites: Vec::new(),
+            scan_code: true,
         }
     }
 
@@ -135,9 +138,11 @@ impl LinkSet {
                 self.name_links.push(raw.to_owned());
             }
         }
-        for cap in CODE.captures_iter(bytes) {
-            if let Some(url) = code_repo(bytes, &cap) {
-                self.add_code_link(url);
+        if self.scan_code {
+            for cap in CODE.captures_iter(bytes) {
+                if let Some(url) = code_repo(bytes, &cap) {
+                    self.add_code_link(url);
+                }
             }
         }
         for prefix in delta::scan_site_links(bytes) {
@@ -219,6 +224,19 @@ pub fn normalize_code_url(s: &str) -> Option<String> {
     };
     let hay = expanded.as_bytes();
     CODE.captures_iter(hay).find_map(|cap| code_repo(hay, &cap))
+}
+
+/// The normalized code-host repo URLs in `bytes`, deduplicated, in order.
+pub fn code_links_in(bytes: &[u8]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for cap in CODE.captures_iter(bytes) {
+        if let Some(url) = code_repo(bytes, &cap)
+            && !out.contains(&url)
+        {
+            out.push(url);
+        }
+    }
+    out
 }
 
 fn code_repo(hay: &[u8], cap: &Captures) -> Option<String> {

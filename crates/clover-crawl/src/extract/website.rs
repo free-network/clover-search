@@ -2,7 +2,8 @@
 //! `[u64 BE metadata_len][CBOR metadata][u64 BE web_len][tar.xz]`.
 //!
 //! One doc per HTML page, plus `.md` and `.txt` files. Every file is scanned for
-//! links. Opt-out: `<meta name="robots" content="noindex">` per page, or a root
+//! links; code-host URLs count only on the root `index.html` and in the `.js`/`.wasm`
+//! files it references by `src`/`href`. Opt-out: `<meta name="robots" content="noindex">` per page, or a root
 //! `robots.txt` with `Disallow: /` for the whole site. A root `package.json`
 //! `repository` field adds a code link.
 //!
@@ -68,6 +69,9 @@ pub fn extract(contract_id: &str, state: &[u8]) -> anyhow::Result<Extracted> {
     let mut disallow_all = false;
     let mut app_code = Vec::new();
     let mut script_runs = Vec::new();
+    // `src`/`href` values on index.html, and code links of each script/wasm asset.
+    let mut index_refs = Vec::new();
+    let mut asset_code = Vec::new();
 
     let unpacked = Capped {
         inner: XzDecoder::new(web),
@@ -103,7 +107,16 @@ pub fn extract(contract_id: &str, state: &[u8]) -> anyhow::Result<Extracted> {
             .read_to_end(&mut bytes)
             .context("reading web archive")?;
 
+        // Only the main page (and scripts/wasm it loads, see below) names the site's
+        // source; code-host URLs in other pages and docs are whatever the site mentions.
+        links.scan_code = path == "index.html";
         links.scan(&bytes);
+        if matches!(ext.as_str(), "js" | "mjs" | "cjs" | "wasm") {
+            let urls = links::code_links_in(&bytes);
+            if !urls.is_empty() {
+                asset_code.push((path.clone(), urls));
+            }
+        }
         if path == "robots.txt" {
             disallow_all = disallows_all(&bytes);
         } else if path == "package.json" {
@@ -111,7 +124,11 @@ pub fn extract(contract_id: &str, state: &[u8]) -> anyhow::Result<Extracted> {
                 links.add_code_link(url);
             }
         } else if ext == "html" || ext == "htm" {
-            docs.push(page(contract_id, &path, &bytes, &mut links));
+            let mut refs = Vec::new();
+            docs.push(page(contract_id, &path, &bytes, &mut links, &mut refs));
+            if path == "index.html" {
+                index_refs = refs;
+            }
         } else if ext == "md" || ext == "txt" {
             let text = normalize(&String::from_utf8_lossy(&bytes));
             docs.push(doc(contract_id, &path, path.clone(), text, false));
@@ -130,6 +147,11 @@ pub fn extract(contract_id: &str, state: &[u8]) -> anyhow::Result<Extracted> {
         }
         if matches!(ext.as_str(), "js" | "mjs" | "cjs" | "html" | "htm") {
             script_runs.push((path, hash_runs(&bytes)));
+        }
+    }
+    for (path, urls) in asset_code {
+        if index_refs.iter().any(|r| references(r, &path)) {
+            urls.into_iter().for_each(|u| links.add_code_link(u));
         }
     }
     if disallow_all {
@@ -221,7 +243,21 @@ fn package_repository(bytes: &[u8]) -> Option<String> {
     links::normalize_code_url(url)
 }
 
-fn page(contract_id: &str, path: &str, bytes: &[u8], links: &mut LinkSet) -> Doc {
+/// Whether an index.html `src`/`href` value (`app.js`, `./app.js`, `/assets/app.js`,
+/// `/v1/contract/web/<id>/app.js?v=1`) points at archive path `path`.
+fn references(r: &str, path: &str) -> bool {
+    let r = r.split(['?', '#']).next().unwrap_or_default();
+    let r = r.trim_start_matches("./");
+    r == path || r.strip_suffix(path).is_some_and(|p| p.ends_with('/'))
+}
+
+fn page(
+    contract_id: &str,
+    path: &str,
+    bytes: &[u8],
+    links: &mut LinkSet,
+    refs: &mut Vec<String>,
+) -> Doc {
     let html = Html::parse_document(&String::from_utf8_lossy(bytes));
     let (mut title, mut h1, mut description) = (None, None, None);
     let mut noindex = false;
@@ -233,6 +269,7 @@ fn page(contract_id: &str, path: &str, bytes: &[u8], links: &mut LinkSet) -> Doc
                 for attr in ["href", "src", "action"] {
                     if let Some(v) = el.attr(attr) {
                         links.scan(v.as_bytes());
+                        refs.push(v.to_owned());
                     }
                 }
                 let text_of =
@@ -375,16 +412,21 @@ pub(crate) mod tests {
             <a href="/v1/contract/web/{OWN}/about.html">same site</a>
             <a href="freenet:{FREENET_ORG}">freenet.org</a></p>
             <script>const blog = "freenet:{BLOG}"; const key = "{bare}";</script>
+            <script type="module" src="./app.js?v=2"></script>
             <style>p {{ color: red }}</style></body></html>"#
         );
         let about = r#"<html><head><meta name="ROBOTS" content="nofollow, noindex"></head>
-            <body><h1>About us</h1></body></html>"#
+            <body><h1>About us</h1>
+            <a href="https://github.com/random/mention">x</a></body></html>"#
             .to_owned();
-        let js = format!(r#"fetch("/v1/contract/web/{ATLAS}/");"#);
+        let js = format!(
+            r#"fetch("/v1/contract/web/{ATLAS}/"); // https://github.com/owner/source"#
+        );
         let files = [
             ("./index.html", index),
             ("about.html", about),
             ("app.js", js),
+            ("other.js", "// https://github.com/bundled/dep".to_owned()),
             ("docs/notes.md", "# Notes\nplain text".to_owned()),
             (
                 "package.json",
@@ -430,7 +472,15 @@ pub(crate) mod tests {
                 link(ATLAS)
             ]
         );
-        assert_eq!(out.code_links, ["https://github.com/scobru/freenames"]);
+        assert_eq!(
+            out.code_links,
+            [
+                "https://github.com/scobru/freenames",
+                "https://github.com/owner/source"
+            ]
+        );
+        assert!(references("/v1/contract/web/X/assets/app.js", "assets/app.js"));
+        assert!(!references("/v1/contract/web/X/myapp.js", "app.js"));
         assert!(out.aliases.is_empty());
         assert_eq!(
             package_repository(br#"{"repository": "git+https://github.com/a/b.git"}"#).as_deref(),
