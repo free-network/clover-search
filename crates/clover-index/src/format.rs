@@ -113,15 +113,18 @@ pub enum ChunkKind {
     Range = 4,
     /// The zstd dictionary of the passage blocks (raw dictionary bytes).
     Dictionary = 5,
+    /// The [`TopSites`] list.
+    TopSites = 6,
 }
 
 impl ChunkKind {
-    pub const ALL: [ChunkKind; 5] = [
+    pub const ALL: [ChunkKind; 6] = [
         ChunkKind::Head,
         ChunkKind::Tier,
         ChunkKind::Passages,
         ChunkKind::Range,
         ChunkKind::Dictionary,
+        ChunkKind::TopSites,
     ];
 
     pub fn byte(self) -> u8 {
@@ -139,6 +142,7 @@ impl ChunkKind {
             ChunkKind::Passages => "passages",
             ChunkKind::Range => "range",
             ChunkKind::Dictionary => "dictionary",
+            ChunkKind::TopSites => "top-sites",
         }
     }
 }
@@ -176,6 +180,34 @@ pub struct Manifest {
     pub passages: Vec<BlockRef>,
     /// The zstd dictionary of the passage blocks.
     pub dictionary: ChunkHash,
+    /// The [`TopSites`] chunk; absent in older builds (readers that predate it ignore
+    /// the field).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_sites: Option<ChunkHash>,
+}
+
+/// The most linked-to websites (DESIGN.md §6 "Top sites"), best first.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TopSites {
+    pub sites: Vec<TopSite>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TopSite {
+    /// Contract id (base58).
+    pub id: String,
+    /// The site's main page title.
+    pub title: String,
+    /// Opening text of the main page.
+    pub description: String,
+    /// `freenet:<id>/`.
+    pub link: String,
+    /// FreeNames names pointing at the site.
+    pub aliases: Vec<String>,
+    /// Source repository URL.
+    pub source: Option<String>,
+    /// Indexed docs (pages and rendered views).
+    pub pages: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -244,6 +276,7 @@ impl Manifest {
     pub fn chunks(&self) -> Vec<(ChunkHash, ChunkKind)> {
         let mut out: Vec<(ChunkHash, ChunkKind)> = Vec::new();
         out.push((self.dictionary, ChunkKind::Dictionary));
+        out.extend(self.top_sites.map(|h| (h, ChunkKind::TopSites)));
         for b in &self.buckets {
             out.push((b.head, ChunkKind::Head));
             out.extend(b.tiers.iter().map(|&t| (t, ChunkKind::Tier)));
@@ -1023,6 +1056,7 @@ pub(crate) mod tests {
                 },
             ],
             dictionary: h(9),
+            top_sites: None,
         }
     }
 
@@ -1038,6 +1072,21 @@ pub(crate) mod tests {
         assert_eq!(m.block_of(9, 2), Some(0));
         assert_eq!(m.block_of(9, 3), Some(1));
         assert_eq!(m.block_of(100, 0), Some(1));
+
+        // The top sites chunk is optional: listed when present, and a manifest with it
+        // still decodes for a reader without the field (unknown fields are ignored).
+        let mut with = m.clone();
+        with.top_sites = Some(h(10));
+        let bytes = encode(&with);
+        assert_eq!(decode_manifest(&bytes).unwrap(), with);
+        assert_eq!(with.chunks()[1], (h(10), ChunkKind::TopSites));
+        #[derive(Deserialize)]
+        struct Older {
+            generation: u64,
+            dictionary: ChunkHash,
+        }
+        let older: Older = decode(&bytes).unwrap();
+        assert_eq!((older.generation, older.dictionary), (7, h(9)));
 
         let mut bad = m.clone();
         bad.ranges[0].first = "a".into();

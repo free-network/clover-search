@@ -36,9 +36,9 @@ use anyhow::{Context, Result, bail, ensure};
 use clover_index::{
     BUILTIN_APPS, BlockDoc, BlockRef, BucketRef, ChunkHash, ChunkKind, Display, DocInputs, DocKind,
     DocMeta, FORMAT_VERSION, MANIFEST_SHARD, Manifest, PassageBlock, Posting, RangeRef,
-    TOKENIZER_VERSION, TYPE_TERM_PREFIX, Weights, app_slug, bucket_of, cut_ranges, cut_words,
-    encode, encode_with_dict, layout_bucket, quantize_pagerank, split_passages, teaser, to_cbor,
-    tokenize, train_dictionary, type_term,
+    TOKENIZER_VERSION, TYPE_TERM_PREFIX, TopSite, TopSites, Weights, app_slug, bucket_of,
+    cut_ranges, cut_words, encode, encode_with_dict, layout_bucket, quantize_pagerank,
+    split_passages, teaser, to_cbor, tokenize, train_dictionary, type_term,
 };
 use rayon::prelude::*;
 use rusqlite::{Connection, OptionalExtension};
@@ -427,6 +427,52 @@ struct Corpus {
     n_type_terms: u64,
     avgdl: f32,
     excluded: Excluded,
+    top_sites: Vec<TopSite>,
+}
+
+/// How many sites the top sites list holds.
+const TOP_SITES: usize = 100;
+
+/// The [`TOP_SITES`] websites with indexed docs ranked highest by link-graph PageRank
+/// (then more docs, then id). Each is described by its `index.html` doc, else its first.
+fn top_sites(
+    docs: &BTreeMap<u32, DocData>,
+    store: &StoreData,
+    pagerank: &HashMap<String, f32>,
+) -> Vec<TopSite> {
+    let mut sites: HashMap<&str, (u32, &DocData)> = HashMap::new();
+    for (id, d) in docs {
+        let Some(contract) = store.docs.get(&u64::from(*id)) else {
+            continue;
+        };
+        if store.apps.get(contract).and_then(Option::as_deref) != Some("website") {
+            continue;
+        }
+        let main = format!("freenet:{contract}/index.html");
+        let e = sites.entry(contract).or_insert((0, d));
+        e.0 += 1;
+        if d.meta.link == main {
+            e.1 = d;
+        }
+    }
+    let rank = |c: &str| pagerank.get(c).copied().unwrap_or(0.0);
+    let mut ranked: Vec<_> = sites.into_iter().collect();
+    ranked.sort_by(|(a, (na, _)), (b, (nb, _))| {
+        rank(b).total_cmp(&rank(a)).then(nb.cmp(na)).then(a.cmp(b))
+    });
+    ranked
+        .into_iter()
+        .take(TOP_SITES)
+        .map(|(c, (pages, d))| TopSite {
+            id: c.to_owned(),
+            title: d.meta.title.clone(),
+            description: d.teaser.clone(),
+            link: format!("freenet:{c}/"),
+            aliases: d.meta.aliases.clone(),
+            source: d.meta.source.clone(),
+            pages,
+        })
+        .collect()
 }
 
 fn read_corpus(searcher: &Searcher, schema: &Schema, store: &StoreData) -> Result<Corpus> {
@@ -691,6 +737,7 @@ fn read_corpus(searcher: &Searcher, schema: &Schema, store: &StoreData) -> Resul
     } else {
         (total_dl as f64 / docs.len() as f64) as f32
     };
+    let top_sites = top_sites(&docs, store, &pagerank);
     Ok(Corpus {
         docs,
         apps,
@@ -700,6 +747,7 @@ fn read_corpus(searcher: &Searcher, schema: &Schema, store: &StoreData) -> Resul
         n_type_terms,
         avgdl,
         excluded,
+        top_sites,
     })
 }
 
@@ -974,6 +1022,14 @@ pub fn build(state: &BuildState, opts: &Options) -> Result<Report> {
         );
     }
     let dictionary = Chunk::new(ChunkKind::Dictionary, dict.clone());
+    let top_sites = (!corpus.top_sites.is_empty()).then(|| {
+        Chunk::new(
+            ChunkKind::TopSites,
+            encode(&TopSites {
+                sites: corpus.top_sites.clone(),
+            }),
+        )
+    });
 
     let mut dfs: Vec<(String, u32)> = corpus
         .postings
@@ -1032,6 +1088,7 @@ pub fn build(state: &BuildState, opts: &Options) -> Result<Report> {
             })
             .collect(),
         dictionary: dictionary.hash,
+        top_sites: top_sites.as_ref().map(|c| c.hash),
     };
     manifest
         .check()
@@ -1044,6 +1101,7 @@ pub fn build(state: &BuildState, opts: &Options) -> Result<Report> {
     );
 
     let mut all: Vec<&Chunk> = vec![&dictionary];
+    all.extend(&top_sites);
     for (head, tiers) in &buckets {
         all.push(head);
         all.extend(tiers);

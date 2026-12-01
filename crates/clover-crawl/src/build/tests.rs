@@ -353,9 +353,19 @@ fn build_then_query_locally() {
     );
     assert_eq!(report.n_buckets, 1);
     assert!(report.dictionary_trained);
-    for kind in ["head", "range", "passages", "dictionary"] {
+    for kind in ["head", "range", "passages", "dictionary", "top-sites"] {
         assert_eq!(report.chunks[kind].count, 1, "{kind}");
     }
+    // Top sites: websites with indexed docs, by PageRank (B links to A); C is blocked,
+    // D's only doc is excluded.
+    let top: clover_index::TopSites = chunk(&c, &manifest(&c).top_sites.unwrap());
+    let sites: Vec<(&str, &str, u32)> = top
+        .sites
+        .iter()
+        .map(|s| (s.id.as_str(), s.link.as_str(), s.pages))
+        .collect();
+    assert_eq!(sites, [("A", "freenet:A/", 2), ("B", "freenet:B/", 1)]);
+    assert_eq!(top.sites[0].source.as_deref(), Some("https://github.com/high/a"));
     assert_eq!(report.chunks["tier"].count, 0);
     // Every chunk file is named by its content's hash.
     let m = manifest(&c);

@@ -238,6 +238,7 @@ pub fn mini_build(docs: &[MiniDoc], n_buckets: u32, block_docs: usize, built_at:
         ranges,
         passages: blocks,
         dictionary,
+        top_sites: None,
     };
     manifest.check().expect("mini manifest");
     MiniIndex { manifest, chunks }
