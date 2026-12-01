@@ -247,6 +247,7 @@ struct Site {
     net: Arc<Mutex<Net>>,
     /// Isolated world in the current app document: (frame, loader) → context.
     world: Option<((FrameId, LoaderId), ExecutionContextId)>,
+    gate: Option<Gate>,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -266,6 +267,42 @@ struct Seen {
     href: String,
     /// `[raw, resolved]` per `a[href]`.
     links: Vec<(String, String)>,
+    /// The gate click was replayed to get here.
+    #[serde(skip)]
+    gated: bool,
+}
+
+/// A click on the landing view that unlocks the app (e.g. "Continue as a guest" while
+/// the proxy refuses the identity delegate), replayed whenever a load shows the gate.
+/// At most one per site: gates behind gates are not followed.
+struct Gate {
+    text: String,
+    words: HashSet<String>,
+    label: String,
+    nth: usize,
+}
+
+impl Gate {
+    /// The heuristic: a click on the landing view is the gate when the view it leads to
+    /// (same route) has at least 3× the landing's words and at least 80% of its words
+    /// do not occur in the landing text.
+    fn detect(landing: &str, after: &str) -> bool {
+        let gate: HashSet<&str> = landing.split(' ').collect();
+        let words: Vec<&str> = after.split(' ').collect();
+        let new = words.iter().filter(|w| !gate.contains(*w)).count();
+        words.len() >= 3 * landing.split(' ').count() && new * 5 >= words.len() * 4
+    }
+
+    /// A loaded view shows the gate: the gate's text, or its button label with at least
+    /// 80% of the words being the gate's (the gate with a changing detail).
+    fn shows(&self, text: &str) -> bool {
+        if text == self.text {
+            return true;
+        }
+        let words: Vec<&str> = text.split(' ').collect();
+        let known = words.iter().filter(|w| self.words.contains(**w)).count();
+        text.contains(&self.label) && known * 5 >= words.len() * 4
+    }
 }
 
 impl Site {
@@ -399,6 +436,7 @@ impl Site {
             deadline: Instant::now() + limits.max_time,
             net,
             world: None,
+            gate: None,
             tasks,
         })
     }
@@ -432,7 +470,13 @@ impl Site {
             let here = route_of(&self.prefix, &seen.href).unwrap_or_else(|| route.clone());
             queued.insert(here.clone());
             self.enqueue(&seen, &mut queue, &mut queued);
-            if !record(&mut render, &mut texts, &here, Vec::new(), seen) {
+            // Behind a gate the route's view is the state after the gate click.
+            let base: Vec<String> = match &self.gate {
+                Some(gate) if seen.gated => vec![gate.label.clone()],
+                _ => Vec::new(),
+            };
+            let route_text = seen.text.clone();
+            if !record(&mut render, &mut texts, &here, base.clone(), seen) {
                 continue;
             }
             // A click only counts when it shows words its route's view lacks; this drops
@@ -473,13 +517,26 @@ impl Site {
                     }
                     continue;
                 }
+                if landing && self.gate.is_none() && Gate::detect(&route_text, &after.text) {
+                    debug!("{}: gate click {label:?}", self.base);
+                    self.gate = Some(Gate {
+                        words: route_text.split(' ').map(str::to_string).collect(),
+                        text: route_text.clone(),
+                        label,
+                        nth,
+                    });
+                    // Explore the landing again, now behind the gate (it is recorded there).
+                    queue.push_front(route.clone());
+                    continue 'routes;
+                }
                 let words = after
                     .text
                     .split(' ')
                     .filter(|w| !route_words.contains(*w))
                     .count();
                 if words >= MIN_NEW_WORDS {
-                    record(&mut render, &mut texts, &here, vec![label], after);
+                    let clicks = base.iter().cloned().chain([label]).collect();
+                    record(&mut render, &mut texts, &here, clicks, after);
                 }
             }
         }
@@ -501,7 +558,7 @@ impl Site {
     }
 
     /// Loads `route` fresh (via `about:blank`, so a `#` route is a real reload), settles
-    /// and reads it; `None` when no app frame showed up.
+    /// and reads it, passing the gate when it shows; `None` when no app frame showed up.
     async fn load(&mut self, route: &str) -> Result<Option<Seen>> {
         self.page
             .execute(NavigateParams::new("about:blank"))
@@ -516,7 +573,22 @@ impl Site {
         if !self.settle().await? {
             debug!("{url}: not settled after {:?}", self.limits.view_timeout);
         }
-        self.read().await
+        let Some(seen) = self.read().await? else {
+            return Ok(None);
+        };
+        let Some(gate) = self.gate.as_ref().filter(|g| g.shows(&seen.text)) else {
+            return Ok(Some(seen));
+        };
+        let click = click_js(&gate.label, gate.nth)?;
+        if self.eval(&click).await? != Some(Value::Bool(true)) {
+            debug!("{url}: gate button not found");
+            return Ok(Some(seen));
+        }
+        self.settle().await?;
+        Ok(self.read().await?.map(|seen| Seen {
+            gated: true,
+            ..seen
+        }))
     }
 
     /// Waits until the app document is loaded, its text and DOM are unchanged and the

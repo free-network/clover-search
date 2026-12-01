@@ -35,6 +35,31 @@ document.getElementById('reveal').onclick = () => { document.getElementById('sec
 
 const PAGE2: &str = r#"<!doctype html><title>Page Two</title><p>This is page two</p>"#;
 
+const GATED: &str = "GatedSite333";
+
+/// Shows a gate on every load (as Freefold does while its identity delegate is refused);
+/// "Continue" reveals the app, whose `#inner` route has a button revealing more text.
+const GATE: &str = r##"<!doctype html><title>Gated</title><body>
+<div id="gate">Restoring identity... <button id="go">Continue</button></div>
+<div id="app" hidden></div>
+<script>
+const app = document.getElementById('app');
+function render() {
+  app.innerHTML = location.hash === '#inner'
+    ? '<p>Inner room with many words of real content written here for testing</p>'
+      + '<button id="more">Expand</button><p id="x" hidden>Hidden inner details revealed now</p>'
+    : '<p>Front page of the gated app with plenty of words about communities and posts</p>'
+      + '<a href="#inner">Inner room</a>';
+  const more = document.getElementById('more');
+  if (more) more.onclick = () => { document.getElementById('x').hidden = false; };
+}
+document.getElementById('go').onclick = () => {
+  document.getElementById('gate').remove();
+  app.hidden = false;
+  render();
+};
+</script></body></html>"##;
+
 /// Minimal HTTP/1.1 server (one request per connection) for the fake site.
 async fn serve() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -53,12 +78,16 @@ async fn serve() -> String {
                 let head = String::from_utf8_lossy(&buf[..len]);
                 let target = head.split(' ').nth(1).unwrap_or("/");
                 let (path, query) = target.split_once('?').unwrap_or((target, ""));
-                let prefix = format!("/v1/contract/web/{SITE}/");
-                let page = path.strip_prefix(&prefix);
-                let body = match (page, query.contains("__sandbox=1")) {
-                    (Some(""), true) => Some(INDEX),
-                    (Some("page2.html"), true) => Some(PAGE2),
-                    (Some(_), false) => Some(SHELL),
+                let page = |site: &str| {
+                    path.strip_prefix(&format!("/v1/contract/web/{site}/"))
+                        .map(str::to_string)
+                };
+                let sandbox = query.contains("__sandbox=1");
+                let body = match (page(SITE).as_deref(), page(GATED).as_deref(), sandbox) {
+                    (Some(""), _, true) => Some(INDEX),
+                    (Some("page2.html"), _, true) => Some(PAGE2),
+                    (_, Some(""), true) => Some(GATE),
+                    (Some(_), _, false) | (_, Some(_), false) => Some(SHELL),
                     _ => None,
                 };
                 let resp = match body {
@@ -155,6 +184,41 @@ async fn explores_fake_site() {
     driver.close().await.unwrap();
     assert_eq!(render.views.len(), 2);
     assert!(render.truncated);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replays_gate() {
+    if find_chrome().is_none() {
+        eprintln!("skipped: no Chromium (set CHROME or put chromium/google-chrome on PATH)");
+        return;
+    }
+    let node = serve().await;
+    let driver = Driver::launch(None).await.unwrap();
+    let limits = Limits {
+        settle: Duration::from_millis(600),
+        view_timeout: Duration::from_secs(10),
+        ..Limits::default()
+    };
+    let render = driver.render(&node, GATED, &limits).await.unwrap();
+    driver.close().await.unwrap();
+    summary(&render);
+
+    assert_eq!(find(&render, "", &[]).text, "Restoring identity... Continue");
+    assert!(
+        find(&render, "", &["Continue"])
+            .text
+            .starts_with("Front page of the gated app")
+    );
+    let inner = find(&render, "#inner", &["Continue"]);
+    assert!(
+        inner.text.starts_with("Inner room with many words"),
+        "{}",
+        inner.text
+    );
+    let expanded = find(&render, "#inner", &["Continue", "Expand"]);
+    assert!(expanded.text.contains("Hidden inner details revealed now"));
+    assert_eq!(render.views.len(), 4);
+    assert!(!render.truncated);
 }
 
 async fn live(site: &str) {
