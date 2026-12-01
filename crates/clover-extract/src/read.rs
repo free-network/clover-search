@@ -127,4 +127,65 @@ mod tests {
             "needs parameters"
         );
     }
+
+    /// Reads contracts of several kinds through the local node, as the UI does.
+    #[cfg(test)]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local Freenet node"]
+    async fn live_reader() {
+        use clover_crawl::node::{DEFAULT_URL, Node};
+        let node = Node::new(DEFAULT_URL, 2, std::time::Duration::from_secs(90));
+        let scobru = "464b576da4cc5bcf31febd41a863ac251d04024c19f1786b24ca6620a0cce53b";
+        let radica = crate::radica::feed_id(scobru).unwrap();
+        let cases = [
+            (
+                RADICA_FEED,
+                radica.as_str(),
+                "post/post_1795534632682_jaczs6",
+            ),
+            (
+                RIVER_ROOM,
+                "12Ee3PZYwhwJPNdsayaJ5wGZBcXgmL5NLrX4qyQcSJzc",
+                "room",
+            ),
+            (
+                FREEBIRD_FEED,
+                "2FktEfxJCLqpxpgsJtit9odXioQqiKDvdq8zHDvhRTp1",
+                "",
+            ),
+            (
+                WEBSITE,
+                "122f6AR7PyF8d8mhczuNQM4xrLtBf5t8g2iB7PEVT7KC",
+                "index.html",
+            ),
+            (
+                APP_OWNED,
+                "29VgmXdgZwLBmi9FM8cRjje74vTyL3Y112oyWWmEiaY5",
+                "",
+            ),
+            (UNKNOWN, "124dwqZZ2y5DdaA5cfP2xFAY5HpXzPnWa7zuN1dJJeGk", ""),
+        ];
+        for (kind, id, item) in cases {
+            let Some(f) = node.get(id, true).await.unwrap() else {
+                println!("{kind} {id}: not found");
+                continue;
+            };
+            let code = f.code.unwrap();
+            match read(kind, id, &code.hash, &f.state, &code.params) {
+                Ok(docs) => {
+                    let sel = select(&docs, item);
+                    println!(
+                        "{kind} {id}: {} docs, {} for {item:?}",
+                        docs.len(),
+                        sel.len()
+                    );
+                    for d in sel.iter().copied().chain(docs.iter().take(1)).take(3) {
+                        let t: String = d.text.chars().take(90).collect();
+                        println!("  [{}] {:?} {t:?}", d.item_key, d.title);
+                    }
+                }
+                Err(e) => println!("{kind} {id}: error {e:#}"),
+            }
+        }
+    }
 }

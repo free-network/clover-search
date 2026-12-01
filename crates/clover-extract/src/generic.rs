@@ -326,7 +326,12 @@ impl Collector {
         Some(Doc {
             item_key,
             kind: DocKind::App,
-            title: format!("{app_label}: {title}"),
+            // The reader passes no label (it shows the doc on its own).
+            title: if app_label.is_empty() {
+                title
+            } else {
+                format!("{app_label}: {title}")
+            },
             text,
             link: link.to_owned(),
             author: None,
