@@ -105,6 +105,27 @@ pub const DELTA_SITE_VERSION: u32 = 1;
 /// `extract/unknown.rs`. Bump when this extractor's output changes.
 pub const UNKNOWN_VERSION: u32 = 1;
 
+/// Every kind's stored name.
+pub const KIND_NAMES: [&str; 17] = [
+    RIVER_POINTER,
+    ATLAS_POINTER,
+    DELTA_POINTER,
+    WEBSITE,
+    APP_OWNED,
+    FREENAMES_REGISTRY,
+    FREENAMES_ZONE,
+    FREEBIRD_DIRECTORY,
+    FREEBIRD_FEED,
+    FREEBIRD_INBOX,
+    RADICA_FEED,
+    RADICA_LOG,
+    ASOCIAL_STORE,
+    RIVER_ROOM,
+    ATLAS_INDEX,
+    DELTA_SITE,
+    UNKNOWN,
+];
+
 /// The current extractor version of a kind, by its stored name.
 pub fn extractor_version(kind: &str) -> Result<u32> {
     Ok(match kind {

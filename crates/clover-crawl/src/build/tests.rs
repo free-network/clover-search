@@ -836,3 +836,11 @@ fn unfinished_word_expands_to_top_completions() {
     assert_eq!(all.total, (1..=12).sum::<usize>());
     assert_eq!(links(&c, "zeta11 "), ["freenet:Z/11/0"]);
 }
+
+/// Every kind the crawler stores has an app (or none) for the build.
+#[test]
+fn every_kind_has_an_app_rule() {
+    for k in crate::classify::KIND_NAMES {
+        builtin_app(k).unwrap();
+    }
+}

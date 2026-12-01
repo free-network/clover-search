@@ -168,7 +168,7 @@ fn recrawl_interval(kind: &str) -> Result<i64> {
         // Also re-resolved at the start of every run.
         RIVER_POINTER | ATLAS_POINTER | DELTA_POINTER => DAY,
         FREENAMES_REGISTRY | FREENAMES_ZONE | FREEBIRD_FEED | FREEBIRD_DIRECTORY => HOUR,
-        ASOCIAL_STORE => HOUR,
+        ASOCIAL_STORE | RADICA_FEED | RADICA_LOG => HOUR,
         other => bail!("unknown contract kind {other:?}"),
     })
 }
@@ -3000,6 +3000,15 @@ mod tests {
         assert_eq!(store.snapshot_processed().unwrap(), before);
         assert_eq!(search_snapshot(&index), hits_before);
         assert_eq!(store.doc_id_registry().unwrap(), parallel_doc_ids);
+    }
+
+    /// Every kind has a recrawl interval and an extractor version.
+    #[test]
+    fn every_kind_is_known_everywhere() {
+        for k in classify::KIND_NAMES {
+            recrawl_interval(k).unwrap();
+            classify::extractor_version(k).unwrap();
+        }
     }
 
     #[test]
