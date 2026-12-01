@@ -25,7 +25,7 @@ pub fn type_term(ty: &str) -> String {
 pub const NSFW: &str = "nsfw";
 
 /// The apps every index lists first in [`Manifest::apps`], in this order.
-pub const BUILTIN_APPS: [&str; 7] = [
+pub const BUILTIN_APPS: [&str; 8] = [
     "website",
     "freebird",
     "river",
@@ -33,6 +33,7 @@ pub const BUILTIN_APPS: [&str; 7] = [
     "delta",
     "freenames",
     "radica",
+    "calliope",
 ];
 
 /// The `type:` name of an app-owned contract's app label: ASCII letters and digits

@@ -312,6 +312,8 @@ How it is implemented:
 | **freebird directory** | Nothing | Each listing's `author` becomes feed and inbox keys. This is the main source of Freebird authors |
 | **radica feed** | One `Profile` (display name, bio; link `#user=<key>`), one `Peep` per post (caption without the article marker line, location, event date; time) and one per comment (by its own author), both linking to Radica's permalink `#post=<id>&author=<key>`. Deleted posts left out. `is_nsfw` posts and their comments are NSFW. `#noindex` in the bio marks every doc noindex. Only read if the id is the feed of the owner the state names (owner key ‖ app path), so the node checked every signature | Follows and commenters → their feeds. Links in captions, comments, bio |
 | **radica log** | Nothing | Every entry's author → that persona's feed. The `directory` log (seeded) lists every persona that said hello |
+| **calliope board** (kind by the slug in its parameters, `0x01 ‖ admin ‖ slug`) | Registry `@boards`: one `Page` per board (label, description; link `#/b/<slug>`), NSFW as its entry says. A board: one `Page` per thread (title, preview; link `#/b/<slug>/t/<thread>`, created time). `@rooms`: nothing (chat) | Registry → every board; a board → each thread (derived from its nonce). Links in text |
+| **calliope thread** | One `Peep` per post with text (name, body, time), linking to its thread (the app has no per-post link). A board's threads and posts are NSFW when the registry says the board is (read from the registry's stored state when extracted). `@chat` threads: nothing | Links in posts |
 | **freenames registry** | Nothing | Every claimed or pinned name's owner (the winning claim: lowest proof hash, pins first) → that persona's zone contract |
 | **freenames zone** | Nothing (records become **aliases**: the name `owner-name/record` is attached to the target contract and indexed with its docs) | Every record target. `freenet:<name>[/sub]` links in any content are resolved through the registry and zones |
 | **atlas index** | Nothing (Atlas's own summaries are not ours to republish) | Every entry's contract id; `app:river/<owner>` → room, `app:delta/<prefix>` → Delta site |
@@ -949,7 +951,8 @@ search works on these terms (§5, §6); fuzzy matching comes later.
 ### NSFW
 
 A doc its source flags as not safe for work (so far: Radica's `is_nsfw` posts and their
-comments) has type `nsfw` (user decision 2026-12-01): `processed.docs.nsfw`, then
+comments, and every thread and post on a Calliope board its registry entry flags) has type
+`nsfw` (user decision 2026-12-01): `processed.docs.nsfw`, then
 `DocInputs::nsfw`, carried on the wire as an optional `nsfw` column of the doc tables (the
 positions of the flagged docs; readers that predate it ignore it, so no format bump), and
 a `type:nsfw` term. The UI hides NSFW results unless "Show NSFW results" is on in the
@@ -1473,6 +1476,11 @@ script every page of a series includes otherwise ranked #2.
 generation only (Radica's UI carries older feeds forward): posts, profiles and comments
 are indexed, linked by Radica's own permalinks; logs only lead to feeds. Posts the
 author flags `is_nsfw` get the new `nsfw` type and are hidden by default (§6 "NSFW").
+
+**Calliope (2026-12-01, user request).** Calliope's boards and threads are crawled
+from its `@boards` registry and built-in boards, with ids derived as its `app.js` does
+(contracts as reconstructed in `freenet-rev`): boards, threads (title, preview) and posts
+are indexed, linking to `#/b/<board>` and `#/b/<board>/t/<thread>`. Chat rooms are not.
 
 ## 12. Index v6 (as implemented, user decision 2026-11-30)
 

@@ -82,6 +82,26 @@ id = "B9yiawF7J2p7tPoRDickzgRFxFafeZHtkaGCgJBJQYZ7"
 what = "Radica directory log (every persona's hello -> feeds)"
 found_in = "derived: Radica log code hash + radica/directory|<app path> (extract::radica::directory_id)"
 
+[[contract]]
+id = "DPZS3nmaS8XRqLufy3cq4t2DWkfG8k22gi8jcbykRzAH"
+what = "Calliope web app (imageboard)"
+found_in = "user"
+
+[[contract]]
+id = "A4S7VkLgpd3JnyogFyyf5uFFArNjUrjGpswb7fH3VPSJ"
+what = "Calliope board registry @boards (boards -> threads)"
+found_in = "derived: Calliope board code hash + 0x01 admin @boards (extract::calliope::seed_ids)"
+
+[[contract]]
+id = "9RHRiFk4vRy9zKxQNMjubJopgUG9WbQBCfDxnGYUXtsu"
+what = "Calliope built-in board general"
+found_in = "derived: extract::calliope::seed_ids"
+
+[[contract]]
+id = "GrFKhio9ZSDKrxHMMLi7qvWssyDyXAzbfJnP1Z3tiH1"
+what = "Calliope built-in board random"
+found_in = "derived: extract::calliope::seed_ids"
+
 [[river_room]]
 owner = "4uNUKFzZQCnzo4K2ecZ16cMsYEEfoaRS35z6exEsbvm4"
 what = "River Official room (name and description only)"

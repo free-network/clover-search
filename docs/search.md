@@ -60,7 +60,8 @@ footer (`#help` in the address).
 
 ### NSFW
 
-Posts their authors mark not safe for work (Radica's NSFW flag) have the type
+Posts their authors mark not safe for work (Radica's NSFW flag), and everything on
+a board its admin marks NSFW (Calliope), have the type
 `nsfw` and carry an **NSFW** badge. They are hidden unless **Show NSFW
 results** is on in the settings (⚙), or the query asks for them:
 `type:nsfw` lists only them.
@@ -69,8 +70,8 @@ Types are what a doc **is**:
 
 | Type | Docs |
 |---|---|
-| `page` | web pages, Delta pages, asocial works and playlists |
-| `peep` | Freebird peeps, Radica posts and comments, asocial comments |
+| `page` | web pages, Delta pages, asocial works and playlists, Calliope boards and threads |
+| `peep` | Freebird peeps, Radica posts and comments, Calliope posts, asocial comments |
 | `profile` | Freebird, Radica and asocial profiles |
 | `room` | River rooms |
 | `app` | records of an app's own contracts |
@@ -86,6 +87,7 @@ and where it **comes from**:
 | `delta` | Delta |
 | `freenames` | FreeNames |
 | `radica` | Radica |
+| `calliope` | Calliope |
 | e.g. `freefold` | an app's own contracts, named after the app: lowercase ASCII letters and digits, anything else becomes `-` (`My App` → `my-app`) |
 
 The UI lists the exact app types of the index you search.

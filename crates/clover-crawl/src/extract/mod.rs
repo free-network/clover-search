@@ -4,6 +4,7 @@
 
 pub mod asocial;
 pub mod atlas;
+pub mod calliope;
 pub mod delta;
 pub mod freebird;
 pub mod freenames;

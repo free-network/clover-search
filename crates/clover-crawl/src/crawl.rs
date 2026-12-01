@@ -17,6 +17,7 @@ use freenet_migrate::pointer::PointerFloor;
 
 use crate::blobs::{self, Blobs};
 use crate::classify::{self, Kind, Resolved, Versions, classify};
+use crate::extract::calliope::{self, CalliopeKind};
 use crate::extract::freebird::{self, FreebirdKind};
 use crate::extract::radica::{self, RadicaKind};
 use crate::extract::{
@@ -168,7 +169,7 @@ fn recrawl_interval(kind: &str) -> Result<i64> {
         // Also re-resolved at the start of every run.
         RIVER_POINTER | ATLAS_POINTER | DELTA_POINTER => DAY,
         FREENAMES_REGISTRY | FREENAMES_ZONE | FREEBIRD_FEED | FREEBIRD_DIRECTORY => HOUR,
-        ASOCIAL_STORE | RADICA_FEED | RADICA_LOG => HOUR,
+        ASOCIAL_STORE | RADICA_FEED | RADICA_LOG | CALLIOPE_BOARD | CALLIOPE_THREAD => HOUR,
         other => bail!("unknown contract kind {other:?}"),
     })
 }
@@ -297,6 +298,12 @@ pub(crate) fn extract_pure(
         Kind::AtlasIndex => Some(atlas::read_index(state).map(Raw::AtlasIndex)),
         Kind::Radica(RadicaKind::Feed) => plain(radica::extract_feed(id, state)),
         Kind::Radica(RadicaKind::Log) => plain(radica::extract_log(id, state)),
+        Kind::Calliope(k) => plain(calliope::require_slug(*k, id, params).and_then(
+            |slug| match k {
+                CalliopeKind::Board => calliope::extract_board(id, &slug, state),
+                CalliopeKind::Thread => calliope::extract_thread(id, &slug, state),
+            },
+        )),
         Kind::Asocial => plain(asocial::extract(id, state, params)),
         Kind::DeltaSite => plain(delta::extract_site(id, code_hash, state)),
         Kind::Website => plain(website::extract(id, state, render)),
@@ -1187,6 +1194,23 @@ impl<'a> Crawler<'a> {
                 let current = self.resolved.atlas_index.as_deref() == Some(code_hash);
                 let index = required(pure, kind)?.atlas_index()?;
                 self.atlas_index(id, index, current)?
+            }
+            Kind::Calliope(k) => {
+                let mut ex = required(pure, kind)?.plain()?;
+                let slug = calliope::require_slug(*k, id, params)?;
+                if slug != calliope::REGISTRY {
+                    // A board's NSFW flag lives in the registry: read its stored state.
+                    let registry =
+                        match self.store.stored(&calliope::board_id(calliope::REGISTRY))? {
+                            Some(s) => Some(self.blobs.get(&s.state_blob)?),
+                            None => None,
+                        };
+                    let nsfw = calliope::is_nsfw(&calliope::boards(registry.as_deref())?, &slug);
+                    for d in &mut ex.docs {
+                        d.nsfw = nsfw;
+                    }
+                }
+                ex
             }
             Kind::Asocial
             | Kind::Radica(_)

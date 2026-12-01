@@ -5,6 +5,7 @@ use std::sync::LazyLock;
 
 use anyhow::{Result, bail};
 
+use crate::extract::calliope::{self, CalliopeKind};
 use crate::extract::freebird::{self, FreebirdKind};
 use crate::extract::radica::{self, RadicaKind};
 use crate::extract::{asocial, atlas, delta, freenames, river, website};
@@ -28,6 +29,7 @@ pub enum Kind {
     FreenamesZone,
     Freebird(FreebirdKind),
     Radica(RadicaKind),
+    Calliope(CalliopeKind),
     /// An asocial record store (one code hash; which store comes from the parameters).
     Asocial,
     RiverRoom,
@@ -48,6 +50,8 @@ pub const FREEBIRD_FEED: &str = "freebird-feed";
 pub const FREEBIRD_INBOX: &str = "freebird-inbox";
 pub const RADICA_FEED: &str = "radica-feed";
 pub const RADICA_LOG: &str = "radica-log";
+pub const CALLIOPE_BOARD: &str = "calliope-board";
+pub const CALLIOPE_THREAD: &str = "calliope-thread";
 pub const ASOCIAL_STORE: &str = "asocial-store";
 pub const RIVER_ROOM: &str = "river-room";
 pub const ATLAS_INDEX: &str = "atlas-index";
@@ -58,7 +62,7 @@ pub const UNKNOWN: &str = "unknown";
 /// when classification changes (a new kind, a new known code hash, a changed rule): every
 /// processed contract is then re-classified and re-extracted from its stored state and
 /// parameters, with no network GET (DESIGN.md §3, "Processor versions").
-pub const CLASSIFY_VERSION: u32 = 2;
+pub const CLASSIFY_VERSION: u32 = 3;
 
 // One version per extractor kind, below. Each covers the extractor module and its part of
 // `Crawler::extract` / `Crawler::apply` (crawl.rs); `extract/links.rs` and the link
@@ -93,6 +97,10 @@ pub const FREEBIRD_INBOX_VERSION: u32 = 1;
 pub const RADICA_FEED_VERSION: u32 = 1;
 /// `radica::extract_log`. Bump when this extractor's output changes.
 pub const RADICA_LOG_VERSION: u32 = 1;
+/// `calliope::extract_board` and its NSFW marking. Bump when this extractor's output changes.
+pub const CALLIOPE_BOARD_VERSION: u32 = 1;
+/// `calliope::extract_thread` and its NSFW marking. Bump when this extractor's output changes.
+pub const CALLIOPE_THREAD_VERSION: u32 = 1;
 /// `extract/asocial.rs`. Bump when this extractor's output changes.
 pub const ASOCIAL_STORE_VERSION: u32 = 1;
 /// `river::extract_room`. Bump when this extractor's output changes.
@@ -106,7 +114,7 @@ pub const DELTA_SITE_VERSION: u32 = 1;
 pub const UNKNOWN_VERSION: u32 = 1;
 
 /// Every kind's stored name.
-pub const KIND_NAMES: [&str; 17] = [
+pub const KIND_NAMES: [&str; 19] = [
     RIVER_POINTER,
     ATLAS_POINTER,
     DELTA_POINTER,
@@ -119,6 +127,8 @@ pub const KIND_NAMES: [&str; 17] = [
     FREEBIRD_INBOX,
     RADICA_FEED,
     RADICA_LOG,
+    CALLIOPE_BOARD,
+    CALLIOPE_THREAD,
     ASOCIAL_STORE,
     RIVER_ROOM,
     ATLAS_INDEX,
@@ -141,6 +151,8 @@ pub fn extractor_version(kind: &str) -> Result<u32> {
         FREEBIRD_INBOX => FREEBIRD_INBOX_VERSION,
         RADICA_FEED => RADICA_FEED_VERSION,
         RADICA_LOG => RADICA_LOG_VERSION,
+        CALLIOPE_BOARD => CALLIOPE_BOARD_VERSION,
+        CALLIOPE_THREAD => CALLIOPE_THREAD_VERSION,
         ASOCIAL_STORE => ASOCIAL_STORE_VERSION,
         RIVER_ROOM => RIVER_ROOM_VERSION,
         ATLAS_INDEX => ATLAS_INDEX_VERSION,
@@ -187,6 +199,8 @@ impl Kind {
             Kind::Freebird(FreebirdKind::Inbox(_)) => FREEBIRD_INBOX,
             Kind::Radica(RadicaKind::Feed) => RADICA_FEED,
             Kind::Radica(RadicaKind::Log) => RADICA_LOG,
+            Kind::Calliope(CalliopeKind::Board) => CALLIOPE_BOARD,
+            Kind::Calliope(CalliopeKind::Thread) => CALLIOPE_THREAD,
             Kind::Asocial => ASOCIAL_STORE,
             Kind::RiverRoom => RIVER_ROOM,
             Kind::AtlasIndex => ATLAS_INDEX,
@@ -261,6 +275,9 @@ pub fn classify(
     }
     if let Some(kind) = radica::kind_of(code_hash) {
         return Ok(Kind::Radica(kind));
+    }
+    if let Some(kind) = calliope::kind_of(code_hash) {
+        return Ok(Kind::Calliope(kind));
     }
     if asocial::is_records(code_hash) {
         return Ok(Kind::Asocial);
@@ -351,6 +368,9 @@ mod tests {
         }
         for (k, hash) in radica::code_hashes() {
             assert_eq!(c("X", &hash, &web), Kind::Radica(k));
+        }
+        for (k, hash) in calliope::code_hashes() {
+            assert_eq!(c("X", &hash, &web), Kind::Calliope(k));
         }
         // Not resolved: the current hashes are unknown.
         let none_resolved = Resolved::default();
