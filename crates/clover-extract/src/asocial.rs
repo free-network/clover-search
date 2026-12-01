@@ -34,7 +34,6 @@
 //! (the portal's `app.rs` `route` and `comment_in_route`).
 
 use std::collections::BTreeSet;
-use std::sync::LazyLock;
 
 use anyhow::{Context, bail};
 use asocial_catalog::{
@@ -46,7 +45,7 @@ use asocial_playlist::Playlists;
 use asocial_profile::{Profile, own_store};
 use asocial_records::{Record, Store, StoreParameters};
 use asocial_thread::{Subject, Thread, discussion_parameters};
-use freenet_stdlib::prelude::{ContractCode, ContractKey, Parameters};
+use freenet_stdlib::prelude::{ContractKey, Parameters};
 
 use super::links::LinkSet;
 use super::{Discovered, Doc, DocKind, Extracted};
@@ -69,26 +68,25 @@ const OWN_NAME: &[u8] = b"own";
 const PRIVATE_PREFIX: &[u8] = b"mailbox";
 const POINTER_SLOT: &[u8] = b"works";
 
-static RECORDS_CODE: LazyLock<ContractCode<'static>> = LazyLock::new(|| {
-    ContractCode::from(
-        include_bytes!("../../vendor/asocial/asocial_records_contract.wasm").to_vec(),
-    )
-});
+/// Base58 code hash of the vendored records contract (`vendor/asocial/` in clover-crawl,
+/// whose tests check it against the file).
+const RECORDS_CODE_HASH: &str = "GFJgDcUKCX48Q7b5Z5sUpsVLABggWNggF2XQJMh3Rjcs";
 
 /// Base58 code hash of the records contract.
 pub fn records_code_hash() -> String {
-    RECORDS_CODE.hash_str()
+    RECORDS_CODE_HASH.to_owned()
 }
 
 /// Whether contracts with this code hash are asocial record stores.
 pub fn is_records(code_hash: &str) -> bool {
-    code_hash == RECORDS_CODE.hash_str()
+    code_hash == RECORDS_CODE_HASH
 }
 
 // ---- addresses ----
 
-fn store_id(params: &StoreParameters) -> String {
-    ContractKey::from_params_and_code(Parameters::from(params.encode()), &*RECORDS_CODE)
+pub fn store_id(params: &StoreParameters) -> String {
+    ContractKey::from_params(RECORDS_CODE_HASH, Parameters::from(params.encode()))
+        .expect("code hash constant is base58")
         .encoded_contract_id()
 }
 
@@ -572,6 +570,7 @@ mod tests {
     use asocial_profile::{ProfileContent, ProfileField};
     use asocial_records::{UnsignedRecord, encode_records};
     use asocial_thread::{ItemId, Target, UnsignedComment, UnsignedHide};
+    use freenet_stdlib::prelude::ContractCode;
     use sha2::{Digest, Sha256};
 
     fn sk(seed: u8) -> SecretKey {
@@ -618,14 +617,14 @@ mod tests {
     /// pinned crate serves the live portal at [`PORTAL_ID`].
     #[test]
     fn asocial_vendored_code_and_addresses() {
-        let wasm = include_bytes!("../../vendor/asocial/asocial_records_contract.wasm");
+        let wasm = include_bytes!("../vendor/asocial/asocial_records_contract.wasm");
         assert_eq!(
             hex::encode(Sha256::digest(wasm)),
             "a6b5ae7f69c8dd09c59110dbea21983aaf6e9806be78e295ba539bc0732808cb"
         );
         assert_eq!(
             records_code_hash(),
-            "GFJgDcUKCX48Q7b5Z5sUpsVLABggWNggF2XQJMh3Rjcs"
+            ContractCode::from(wasm.to_vec()).hash_str()
         );
         assert!(is_records(&records_code_hash()));
         assert!(!is_records("11111111111111111111111111111111"));
@@ -653,7 +652,7 @@ mod tests {
     #[test]
     fn asocial_seeds_hold_the_directories_and_the_portal() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../seeds.toml");
-        let seeds = crate::seeds::load(&path).unwrap();
+        let seeds = clover_crawl::seeds::load(&path).unwrap();
         for id in directory_ids()
             .iter()
             .map(String::as_str)
@@ -998,7 +997,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs a local Freenet node"]
     async fn asocial_live_network() {
-        use crate::node::{DEFAULT_URL, Node};
+        use clover_crawl::node::{DEFAULT_URL, Node};
         let node = Node::new(DEFAULT_URL, 2, std::time::Duration::from_secs(90));
         let mut gets = 0;
         let mut get = async |id: &str| -> Option<Extracted> {
@@ -1045,49 +1044,5 @@ mod tests {
             let subject = Subject::work(publisher, &w.title).unwrap();
             get(&store_id(&discussion_parameters(&subject).unwrap())).await;
         }
-    }
-
-    /// Through the crawler's one processing path (crawl and `reprocess` alike): classified by
-    /// code hash, extracted from the stored parameters, indexed, and what it leads to queued.
-    /// Without parameters the contract fails instead.
-    #[test]
-    fn asocial_store_through_the_processing_path() {
-        use crate::blobs::Blobs;
-        use crate::crawl::{Crawler, Input, Outcome};
-        use crate::store::Status;
-        use crate::text_index::TextIndex;
-
-        let o = sk(1);
-        let params = own_store(o.public()).unwrap();
-        let profile = ProfileContent::new("Ada", "pixel meadows", [].into(), [].into()).unwrap();
-        let state = encode_records(&[signed(&o, &params, profile.record(o.public(), 10).unwrap())]);
-        let id = store_id(&params);
-        let raw = params.encode();
-        let hash = records_code_hash();
-        let dir = tempfile::tempdir().unwrap();
-        let mut store = crate::store::Store::open_in_memory().unwrap();
-        store.add_seed(&id).unwrap();
-        let index = TextIndex::open_in_ram().unwrap();
-        let blobs = Blobs::open(dir.path()).unwrap();
-        let mut c = Crawler::new(&mut store, &index, &blobs).unwrap();
-        let input = |params| Input {
-            id: &id,
-            code_hash: &hash,
-            state: &state,
-            params,
-            render_blob: None,
-            now: 0,
-        };
-        let failed = c.process(&input(None), |_, _| Ok(())).unwrap();
-        assert!(matches!(failed, Outcome::Failed(why) if why.contains("no stored parameters")));
-        let done = c.process(&input(Some(&raw)), |_, _| Ok(())).unwrap();
-        assert!(matches!(done, Outcome::Processed));
-        drop(c);
-        assert_eq!(store.kind(&id).unwrap().as_deref(), Some("asocial-store"));
-        let hits = index.query("meadows", 10).unwrap();
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].title, "Ada");
-        let page = store_id(&discussion_parameters(&Subject::person(o.public())).unwrap());
-        assert_eq!(store.status(&page).unwrap(), Some(Status::Pending));
     }
 }

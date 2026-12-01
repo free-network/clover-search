@@ -21,6 +21,7 @@ bs58 = "0.5"
 ciborium.workspace = true
 clover-index = { workspace = true, features = ["build"] }
 clover-render.workspace = true
+clover-extract = { workspace = true, features = ["media"] }
 # Delta wire types (LGPL-3.0), pinned: site ids re-key on any change to them.
 delta-core = { git = "https://github.com/freenet/delta", rev = "bcf0f229faf0140a0121c53d24559a4db8996ae8" }
 ed25519-dalek = { version = "2.2", features = ["serde"] }
@@ -57,5 +58,6 @@ image = { version = "0.25.10", default-features = false, features = ["png", "jpe
 blurhash = "0.2.3"
 
 [dev-dependencies]
+clover-extract = { workspace = true, features = ["media", "test-util"] }
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "time", "test-util"] }

@@ -321,8 +321,9 @@ fn markdown_text(markdown: &str) -> (String, Vec<String>) {
     (normalize(&text), routes)
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+#[cfg(any(test, feature = "test-util"))]
+#[cfg_attr(not(test), allow(dead_code, unused_imports))]
+pub mod tests {
     use delta_core::{Page, SignedPageDeletion, SiteConfig};
     use ed25519_dalek::SigningKey;
 
@@ -330,12 +331,12 @@ pub(crate) mod tests {
 
     /// `state` of the `delta.site-contract` record in Delta's `pointer-records.toml` at
     /// the pinned commit.
-    pub(crate) const POINTER_STATE_HEX: &str = "0000000190bc44f4f2e76aeb5aec732920c1d73ffa3d108f6e661ad84474774b246fabe359b78970b1853843340b8862e2330ad946f02fd801e44803d81e1de4a3b583909d74277582215312ccb196e0faadeda0365b4b0b25a9bf32083e5a4b40ca8507";
+    pub const POINTER_STATE_HEX: &str = "0000000190bc44f4f2e76aeb5aec732920c1d73ffa3d108f6e661ad84474774b246fabe359b78970b1853843340b8862e2330ad946f02fd801e44803d81e1de4a3b583909d74277582215312ccb196e0faadeda0365b4b0b25a9bf32083e5a4b40ca8507";
     /// `state` of its `delta.site-delegate` record (same author, other app id).
     const DELEGATE_POINTER_STATE_HEX: &str = "0000000106b7e80f59412b47e86f175547104eb20801642c4b06d2d2b4c4ac759b4f848ed251f56ff33d25530d9527079e9367014e4f1552515b86a8a28047c41cb67cd4e71568c1c1e3327a8ec3c9b8eefa2233e376f9cc6f5a33abecf43a8ef17c020b";
 
     /// The code hash (base58) the pinned pointer record names.
-    pub(crate) fn current_hash() -> String {
+    pub fn current_hash() -> String {
         KNOWN_SITE_CODE_HASHES_B58[0].clone()
     }
 
@@ -409,15 +410,12 @@ pub(crate) mod tests {
         );
     }
 
-    pub(crate) fn prefix_of(owner: &SigningKey) -> String {
+    pub fn prefix_of(owner: &SigningKey) -> String {
         pubkey_to_prefix(&owner.verifying_key())
     }
 
     /// A site signed like Delta's UI signs one, and its id under the current hash.
-    pub(crate) fn site_fixture(
-        owner: &SigningKey,
-        pages: &[(PageId, &str, &str)],
-    ) -> (String, Vec<u8>) {
+    pub fn site_fixture(owner: &SigningKey, pages: &[(PageId, &str, &str)]) -> (String, Vec<u8>) {
         let config = SiteConfig {
             version: 1,
             name: "Clover Garden".into(),
@@ -526,12 +524,13 @@ pub(crate) mod tests {
     /// Live: resolve Delta's pointer, find a Delta site through Atlas (pointer + index),
     /// GET it and extract it (4 GETs).
     /// `cargo test -p clover-crawl delta_live -- --ignored --nocapture`
+    #[cfg(test)]
     #[tokio::test]
     #[ignore]
     async fn delta_live() {
-        use crate::extract::atlas;
-        let node = crate::node::Node::new(
-            crate::node::DEFAULT_URL,
+        use crate::atlas;
+        let node = clover_crawl::node::Node::new(
+            clover_crawl::node::DEFAULT_URL,
             1,
             std::time::Duration::from_secs(60),
         );

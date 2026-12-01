@@ -1,11 +1,11 @@
 //! Crawler: frontier, fetcher, extractors, store.
 
+pub use clover_extract::{self as extract, media};
+
 pub mod blobs;
 pub mod build;
 pub mod classify;
 pub mod crawl;
-pub mod extract;
-pub mod media;
 pub mod node;
 pub mod publish;
 pub mod render;

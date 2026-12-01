@@ -5,7 +5,7 @@
 use clover_index::Media;
 use serde::{Deserialize, Serialize};
 
-use crate::extract::{Doc, DocKind};
+use crate::{Doc, DocKind};
 
 /// A contract state that is a media file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,10 +25,12 @@ const COMPONENTS: (u32, u32) = (4, 3);
 /// Images are scaled to fit this before hashing (BlurHash needs no more).
 const HASH_SIZE: u32 = 32;
 
-/// The media file `state` is, if any (images, video, audio, PDF).
+/// The media file `state` is, if any (images, video, audio, PDF). Image size and
+/// BlurHash need the `media` feature (the crawler); without it they stay unknown.
 pub fn sniff(state: &[u8]) -> Option<MediaInfo> {
     let mime = infer::get(state)?.mime_type();
     let media = Media::of_mime(mime)?;
+    #[cfg_attr(not(feature = "media"), allow(unused_mut))]
     let mut info = MediaInfo {
         mime: mime.to_owned(),
         width: 0,
@@ -36,6 +38,9 @@ pub fn sniff(state: &[u8]) -> Option<MediaInfo> {
         blurhash: String::new(),
         file: None,
     };
+    #[cfg(not(feature = "media"))]
+    let _ = media;
+    #[cfg(feature = "media")]
     if media == Media::Image {
         match image::load_from_memory(state) {
             Ok(img) => {
@@ -89,11 +94,12 @@ pub fn doc(id: &str, info: &MediaInfo, link: String) -> Doc {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+#[cfg(any(test, feature = "test-util"))]
+#[cfg_attr(not(test), allow(dead_code, unused_imports))]
+pub mod tests {
     use super::*;
 
-    pub(crate) fn png(w: u32, h: u32) -> Vec<u8> {
+    pub fn png(w: u32, h: u32) -> Vec<u8> {
         let img = image::RgbaImage::from_fn(w, h, |x, y| {
             image::Rgba([(x * 255 / w) as u8, (y * 255 / h) as u8, 128, 255])
         });

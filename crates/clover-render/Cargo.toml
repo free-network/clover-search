@@ -6,6 +6,7 @@ license = "AGPL-3.0-or-later"
 description = "Render Freenet web apps in headless Chromium behind a read-only node proxy (DESIGN.md §13)"
 
 [dependencies]
+clover-extract.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 axum = { version = "0.8", default-features = false }

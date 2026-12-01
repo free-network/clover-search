@@ -253,8 +253,9 @@ fn invite_room(code: &str) -> Option<[u8; 32]> {
     (inv.invitee.member.owner_member_id == MemberId::from(&inv.room)).then(|| inv.room.to_bytes())
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+#[cfg(any(test, feature = "test-util"))]
+#[cfg_attr(not(test), allow(dead_code, unused_imports))]
+pub mod tests {
     use super::*;
     use ed25519_dalek::SigningKey;
     use freenet_migrate::pointer::pointer_contract_id;
@@ -275,7 +276,7 @@ pub(crate) mod tests {
     const SECRET_MESSAGE: &str = "zebra-message-text-never-indexed";
     const SECRET_NICK: &str = "quokka-nickname-never-indexed";
 
-    pub(crate) fn room_state(
+    pub fn room_state(
         owner: &SigningKey,
         privacy: PrivacyMode,
         display: RoomDisplayMetadata,
@@ -493,11 +494,12 @@ pub(crate) mod tests {
     /// Live: resolve the pointer through the local node, derive the Official
     /// room's id, GET it and print its name and description (2 GETs).
     /// `cargo test -p clover-crawl river_live -- --ignored --nocapture`
+    #[cfg(test)]
     #[tokio::test]
     #[ignore]
     async fn river_live() {
-        let node = crate::node::Node::new(
-            crate::node::DEFAULT_URL,
+        let node = clover_crawl::node::Node::new(
+            clover_crawl::node::DEFAULT_URL,
             1,
             std::time::Duration::from_secs(90),
         );

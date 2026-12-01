@@ -15,6 +15,8 @@ use serde::{Deserialize, Serialize};
 
 pub mod generic;
 pub mod links;
+pub mod media;
+pub mod render;
 pub mod river;
 pub mod unknown;
 pub mod website;

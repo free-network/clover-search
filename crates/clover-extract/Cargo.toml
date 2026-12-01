@@ -1,0 +1,55 @@
+[package]
+name = "clover-extract"
+edition.workspace = true
+version.workspace = true
+license = "AGPL-3.0-or-later"
+description = "Contract state extractors (DESIGN.md §6), shared by the crawler and the UI's reader"
+
+[features]
+# Image decoding for media previews (size, BlurHash): the crawler only.
+media = ["dep:image", "dep:blurhash"]
+# Fixtures for the crawler's tests (`<module>::tests`).
+test-util = ["dep:xz2"]
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+ciborium.workspace = true
+clover-index.workspace = true
+asocial-catalog = { git = "https://gitlab.com/porky11/asocial", rev = "44b6b92d6de2266e7b097d17e44fa6a378bedd7f" }
+asocial-identity = { git = "https://gitlab.com/porky11/asocial", rev = "44b6b92d6de2266e7b097d17e44fa6a378bedd7f" }
+asocial-playlist = { git = "https://gitlab.com/porky11/asocial", rev = "44b6b92d6de2266e7b097d17e44fa6a378bedd7f" }
+asocial-profile = { git = "https://gitlab.com/porky11/asocial", rev = "44b6b92d6de2266e7b097d17e44fa6a378bedd7f" }
+asocial-records = { git = "https://gitlab.com/porky11/asocial", rev = "44b6b92d6de2266e7b097d17e44fa6a378bedd7f" }
+asocial-thread = { git = "https://gitlab.com/porky11/asocial", rev = "44b6b92d6de2266e7b097d17e44fa6a378bedd7f" }
+atlas-common = { package = "fn-atlas-common", git = "https://github.com/freenet/atlas", rev = "df78fa3607fe9025d54fa5bd66d26c1f743878f6" }
+blake3 = "1.8.8"
+bs58 = "0.5"
+delta-core = { git = "https://github.com/freenet/delta", rev = "bcf0f229faf0140a0121c53d24559a4db8996ae8" }
+ed25519-dalek = { version = "2.2", features = ["serde"] }
+freenet-stdlib = "0.12.2"
+freenet-migrate = "0.8"
+hex = "0.4"
+lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "xz"] }
+pulldown-cmark = { version = "0.13", default-features = false }
+regex = "1"
+river-core = { version = "0.6.0", features = ["migration", "invitation"] }
+scraper = "0.29"
+serde_json = "1"
+sha2 = "0.10"
+tar = "0.4"
+tracing = "0.1.44"
+infer = "0.22.0"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"], optional = true }
+blurhash = { version = "0.2.3", optional = true }
+xz2 = { version = "0.1", optional = true }
+
+[dev-dependencies]
+# Tests against a live node and through the crawler's processing path.
+clover-crawl.workspace = true
+freenet-stdlib = { version = "0.12.2", features = ["net"] }
+tempfile = "3"
+tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "macros", "time"] }
+tokio-tungstenite = "0.27"
+futures = "0.3.34"
+xz2 = "0.1"

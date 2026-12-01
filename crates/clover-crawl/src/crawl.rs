@@ -2485,7 +2485,10 @@ mod tests {
         let dir = freebird::directory_ids()[1].clone();
         node.states.insert(
             dir.clone(),
-            Some(include_bytes!("../vendor/freebird/directory_legacy.cbor").to_vec()),
+            Some(
+                include_bytes!("../../clover-extract/vendor/freebird/directory_legacy.cbor")
+                    .to_vec(),
+            ),
         );
         node.code_hashes
             .insert(dir.clone(), freebird_hash(FreebirdKind::Directory(Live)));
@@ -2942,7 +2945,10 @@ mod tests {
         let dir = freebird::directory_ids()[1].clone();
         node.states.insert(
             dir.clone(),
-            Some(include_bytes!("../vendor/freebird/directory_legacy.cbor").to_vec()),
+            Some(
+                include_bytes!("../../clover-extract/vendor/freebird/directory_legacy.cbor")
+                    .to_vec(),
+            ),
         );
         node.code_hashes
             .insert(dir.clone(), freebird_hash(FreebirdKind::Directory(Live)));
@@ -3082,5 +3088,69 @@ mod tests {
         assert_eq!(backoff(0), BACKOFF_BASE);
         assert_eq!(backoff(1), 2 * BACKOFF_BASE);
         assert_eq!(backoff(40), BACKOFF_MAX);
+    }
+}
+
+/// asocial through the processing path (with records signed as an asocial writer does).
+#[cfg(test)]
+mod asocial_path {
+    use asocial_identity::{Purpose, SecretKey};
+    use asocial_profile::{ProfileContent, own_store};
+    use asocial_records::{Record, StoreParameters, UnsignedRecord, encode_records};
+    use asocial_thread::{Subject, discussion_parameters};
+
+    use super::{Crawler, Input, Outcome};
+    use crate::blobs::Blobs;
+    use crate::extract::asocial::{records_code_hash, store_id};
+    use crate::store::Status;
+    use crate::text_index::TextIndex;
+
+    fn sk(seed: u8) -> SecretKey {
+        SecretKey::from_seed([seed; 32])
+    }
+
+    fn signed(key: &SecretKey, params: &StoreParameters, unsigned: UnsignedRecord) -> Record {
+        let unsigned = unsigned.mined(params);
+        let signature = key.sign(Purpose::Record, &unsigned.statement(params));
+        unsigned.signed(params, signature).unwrap()
+    }
+
+    /// Through the crawler's one processing path (crawl and `reprocess` alike): classified by
+    /// code hash, extracted from the stored parameters, indexed, and what it leads to queued.
+    /// Without parameters the contract fails instead.
+    #[test]
+    fn asocial_store_through_the_processing_path() {
+        let o = sk(1);
+        let params = own_store(o.public()).unwrap();
+        let profile = ProfileContent::new("Ada", "pixel meadows", [].into(), [].into()).unwrap();
+        let state = encode_records(&[signed(&o, &params, profile.record(o.public(), 10).unwrap())]);
+        let id = store_id(&params);
+        let raw = params.encode();
+        let hash = records_code_hash();
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = crate::store::Store::open_in_memory().unwrap();
+        store.add_seed(&id).unwrap();
+        let index = TextIndex::open_in_ram().unwrap();
+        let blobs = Blobs::open(dir.path()).unwrap();
+        let mut c = Crawler::new(&mut store, &index, &blobs).unwrap();
+        let input = |params| Input {
+            id: &id,
+            code_hash: &hash,
+            state: &state,
+            params,
+            render_blob: None,
+            now: 0,
+        };
+        let failed = c.process(&input(None), |_, _| Ok(())).unwrap();
+        assert!(matches!(failed, Outcome::Failed(why) if why.contains("no stored parameters")));
+        let done = c.process(&input(Some(&raw)), |_, _| Ok(())).unwrap();
+        assert!(matches!(done, Outcome::Processed));
+        drop(c);
+        assert_eq!(store.kind(&id).unwrap().as_deref(), Some("asocial-store"));
+        let hits = index.query("meadows", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "Ada");
+        let page = store_id(&discussion_parameters(&Subject::person(o.public())).unwrap());
+        assert_eq!(store.status(&page).unwrap(), Some(Status::Pending));
     }
 }

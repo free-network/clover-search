@@ -492,8 +492,8 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn atlas_live() {
-        let node = crate::node::Node::new(
-            crate::node::DEFAULT_URL,
+        let node = clover_crawl::node::Node::new(
+            clover_crawl::node::DEFAULT_URL,
             1,
             std::time::Duration::from_secs(60),
         );

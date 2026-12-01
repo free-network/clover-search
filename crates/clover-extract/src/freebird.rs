@@ -25,12 +25,11 @@
 //! pointers are not verified: they only lead to more GETs, and the feeds they lead to are verified.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::sync::LazyLock;
 
 use anyhow::{Context, bail};
 use ciborium::Value;
 use ed25519_dalek::{Signature, VerifyingKey};
-use freenet_stdlib::prelude::{ContractCode, ContractKey, Parameters};
+use freenet_stdlib::prelude::{ContractKey, Parameters};
 use serde::{Deserialize, Serialize};
 
 use super::links::LinkSet;
@@ -76,52 +75,56 @@ pub enum FreebirdKind {
 
 // ---- vendored wasm and code hashes ----
 
-fn wasm(kind: FreebirdKind) -> &'static [u8] {
-    use FreebirdKind::*;
-    use Generation::*;
-    match kind {
-        Directory(Current) => include_bytes!("../../vendor/freebird/directory_contract.wasm"),
-        Directory(Live) => include_bytes!("../../vendor/freebird/directory_contract_v1.wasm"),
-        Feed(Current) => include_bytes!("../../vendor/freebird/feed_contract.wasm"),
-        Feed(Live) => include_bytes!("../../vendor/freebird/feed_contract_v1.wasm"),
-        Inbox(Current) => include_bytes!("../../vendor/freebird/inbox_contract.wasm"),
-        Inbox(Live) => include_bytes!("../../vendor/freebird/inbox_contract_v1.wasm"),
-    }
-}
-
-const KINDS: [FreebirdKind; 6] = [
-    FreebirdKind::Directory(Generation::Current),
-    FreebirdKind::Directory(Generation::Live),
-    FreebirdKind::Feed(Generation::Current),
-    FreebirdKind::Feed(Generation::Live),
-    FreebirdKind::Inbox(Generation::Current),
-    FreebirdKind::Inbox(Generation::Live),
+/// Base58 code hash of each kind's vendored wasm (`vendor/freebird/` in clover-crawl,
+/// whose tests check these against the files).
+const CODE_HASHES: [(FreebirdKind, &str); 6] = [
+    (
+        FreebirdKind::Directory(Generation::Current),
+        "DxKzawHhGhVk7FQ1RSBfV7ULDq16tjUmx11v1qPbVkXi",
+    ),
+    (
+        FreebirdKind::Directory(Generation::Live),
+        "HvPCKbiSqarQVz7Cqp3tcpvM6jSMzCx23uyFMcyiL2jg",
+    ),
+    (
+        FreebirdKind::Feed(Generation::Current),
+        "FPjfoA6JjkohD5ex3e9S3EjqknxcCtUNQpunafXvbSrf",
+    ),
+    (
+        FreebirdKind::Feed(Generation::Live),
+        "GiG6E8rdKquVtzrLsXCXPvHHr8axkK4L3ysKjRENCiac",
+    ),
+    (
+        FreebirdKind::Inbox(Generation::Current),
+        "HpXQvP2ihwNG6UwbaZ6z7tSAf8hzGtRxXFDbiET1oV4H",
+    ),
+    (
+        FreebirdKind::Inbox(Generation::Live),
+        "CmxnHbTtr9FP7QmEtGDRWxWvVTWWmYhBsGGN49RbHmkm",
+    ),
 ];
 
-static CODE: LazyLock<Vec<(FreebirdKind, ContractCode<'static>)>> = LazyLock::new(|| {
-    KINDS
-        .iter()
-        .map(|&k| (k, ContractCode::from(wasm(k).to_vec())))
-        .collect()
-});
-
-fn code(kind: FreebirdKind) -> &'static ContractCode<'static> {
-    &CODE
+fn code_hash(kind: FreebirdKind) -> &'static str {
+    CODE_HASHES
         .iter()
         .find(|(k, _)| *k == kind)
-        .expect("every kind is vendored")
+        .expect("every kind has a code hash")
         .1
 }
 
 /// Base58 Freenet code hash of every Freebird contract kind we read.
 pub fn code_hashes() -> Vec<(FreebirdKind, String)> {
-    CODE.iter().map(|(k, c)| (*k, c.hash_str())).collect()
+    CODE_HASHES
+        .iter()
+        .map(|&(k, h)| (k, h.to_owned()))
+        .collect()
 }
 
 /// The Freebird contract kind with this base58 code hash, if any.
 pub fn kind_of(code_hash: &str) -> Option<FreebirdKind> {
-    CODE.iter()
-        .find(|(_, c)| c.hash_str() == code_hash)
+    CODE_HASHES
+        .iter()
+        .find(|(_, h)| *h == code_hash)
         .map(|(k, _)| *k)
 }
 
@@ -130,7 +133,9 @@ pub fn kind_of(code_hash: &str) -> Option<FreebirdKind> {
 fn instance_id(kind: FreebirdKind, params: &Value) -> String {
     let mut bytes = Vec::new();
     ciborium::into_writer(params, &mut bytes).expect("CBOR into a Vec cannot fail");
-    ContractKey::from_params_and_code(Parameters::from(bytes), code(kind)).encoded_contract_id()
+    ContractKey::from_params(code_hash(kind), Parameters::from(bytes))
+        .expect("code hash constant is base58")
+        .encoded_contract_id()
 }
 
 /// CBOR of a two-field params struct whose second field is the Ghost Key master, matching
@@ -570,23 +575,25 @@ pub fn extract_feed(
     Ok((out, authors.into_iter().collect()))
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+#[cfg(any(test, feature = "test-util"))]
+#[cfg_attr(not(test), allow(dead_code, unused_imports))]
+pub mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
+    use freenet_stdlib::prelude::ContractCode;
     use sha2::{Digest, Sha256};
 
-    pub(crate) fn sk(seed: u8) -> SigningKey {
+    pub fn sk(seed: u8) -> SigningKey {
         SigningKey::from_bytes(&[seed; 32])
     }
 
-    pub(crate) fn vk(seed: u8) -> Author {
+    pub fn vk(seed: u8) -> Author {
         sk(seed).verifying_key().to_bytes()
     }
 
     /// For the crawler's tests: a validly signed feed state of author `seed` under `g`, with
     /// one peep per text.
-    pub(crate) fn feed_state(g: Generation, seed: u8, peeps: &[&str]) -> Vec<u8> {
+    pub fn feed_state(g: Generation, seed: u8, peeps: &[&str]) -> Vec<u8> {
         let k = sk(seed);
         let posts = peeps
             .iter()
@@ -597,8 +604,21 @@ pub(crate) mod tests {
     }
 
     /// For the crawler's tests: a feed's parameters, as the node returns them.
-    pub(crate) fn feed_params(author: &Author) -> Vec<u8> {
+    pub fn feed_params(author: &Author) -> Vec<u8> {
         cbor(&key_params("author", author))
+    }
+
+    fn wasm(kind: FreebirdKind) -> &'static [u8] {
+        use FreebirdKind::*;
+        use Generation::*;
+        match kind {
+            Directory(Current) => include_bytes!("../vendor/freebird/directory_contract.wasm"),
+            Directory(Live) => include_bytes!("../vendor/freebird/directory_contract_v1.wasm"),
+            Feed(Current) => include_bytes!("../vendor/freebird/feed_contract.wasm"),
+            Feed(Live) => include_bytes!("../vendor/freebird/feed_contract_v1.wasm"),
+            Inbox(Current) => include_bytes!("../vendor/freebird/inbox_contract.wasm"),
+            Inbox(Live) => include_bytes!("../vendor/freebird/inbox_contract_v1.wasm"),
+        }
     }
 
     fn ids(out: &Extracted) -> Vec<&str> {
@@ -637,7 +657,10 @@ pub(crate) mod tests {
             ),
         ];
         for (kind, sha) in pins {
-            assert_eq!(hex::encode(Sha256::digest(wasm(kind))), sha, "{kind:?}");
+            let wasm = wasm(kind);
+            assert_eq!(hex::encode(Sha256::digest(wasm)), sha, "{kind:?}");
+            let hash = ContractCode::from(wasm.to_vec()).hash_str();
+            assert_eq!(hash, code_hash(kind), "{kind:?}");
         }
         for (kind, hash) in code_hashes() {
             assert_eq!(kind_of(&hash), Some(kind));
@@ -685,7 +708,7 @@ pub(crate) mod tests {
     /// authors are `SigningKey::from_bytes(&[seed; 32])` for seeds 11, 12, 13.
     #[test]
     fn freebird_live_directory_fixture() {
-        let state = include_bytes!("../../vendor/freebird/directory_legacy.cbor");
+        let state = include_bytes!("../vendor/freebird/directory_legacy.cbor");
         let (out, authors) = extract_directory(state).unwrap();
         let mut want = vec![vk(11), vk(12), vk(13)];
         want.sort();
@@ -916,10 +939,11 @@ pub(crate) mod tests {
     }
 
     /// Reads the live network through the local node (≤ 10 GETs).
+    #[cfg(test)]
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs a local Freenet node"]
     async fn freebird_live_network() {
-        use crate::node::{DEFAULT_URL, Node};
+        use clover_crawl::node::{DEFAULT_URL, Node};
         let node = Node::new(DEFAULT_URL, 2, std::time::Duration::from_secs(60));
         let mut authors = Vec::new();
         for (g, id) in GENERATIONS.iter().zip(directory_ids()) {

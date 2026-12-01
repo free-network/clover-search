@@ -19,9 +19,8 @@ use std::sync::LazyLock;
 use anyhow::Context;
 use regex::bytes::Regex;
 use scraper::{ElementRef, Html, Node};
-use xz2::read::XzDecoder;
 
-use clover_render::Render;
+use crate::render::Render;
 
 use super::links::{self, LinkSet};
 use super::{AppCode, Doc, DocKind, Extracted};
@@ -61,7 +60,7 @@ pub fn web_meta(state: &[u8]) -> Option<&[u8]> {
 pub fn read_file(state: &[u8], path: &str) -> anyhow::Result<Option<Vec<u8>>> {
     let web = web_bytes(state).context("state is not a web container")?;
     let unpacked = Capped {
-        inner: XzDecoder::new(web),
+        inner: lzma_rust2::XzReader::new(web, true),
         left: MAX_UNPACKED,
     };
     let mut archive = tar::Archive::new(unpacked);
@@ -110,7 +109,7 @@ pub fn extract(
     let mut asset_code = Vec::new();
 
     let unpacked = Capped {
-        inner: XzDecoder::new(web),
+        inner: lzma_rust2::XzReader::new(web, true),
         left: MAX_UNPACKED,
     };
     let mut archive = tar::Archive::new(unpacked);
@@ -482,10 +481,11 @@ impl<R: Read> Read for Capped<R> {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+#[cfg(any(test, feature = "test-util"))]
+#[cfg_attr(not(test), allow(dead_code, unused_imports))]
+pub mod tests {
     use super::*;
-    use crate::extract::Discovered;
+    use crate::Discovered;
     use std::io::Write;
 
     const OWN: &str = "raAqMhMG7KUpXBU2SxgCQ3Vh4PYjttxdSWd9ftV7RLv";
@@ -501,7 +501,7 @@ pub(crate) mod tests {
         container_bytes(&files)
     }
 
-    pub(crate) fn container_bytes(files: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    pub fn container_bytes(files: &[(&str, Vec<u8>)]) -> Vec<u8> {
         let mut tar = tar::Builder::new(Vec::new());
         for (path, body) in files {
             let mut h = tar::Header::new_gnu();
@@ -691,7 +691,7 @@ pub(crate) mod tests {
 
     #[test]
     fn render_merges_with_static_docs() {
-        use clover_render::View;
+        use crate::render::View;
         let index = r#"<html><head><title>Shell</title>
             <meta name="description" content="An app"></head>
             <body><noscript>needs js</noscript></body></html>"#;
@@ -779,12 +779,13 @@ pub(crate) mod tests {
     /// wasm, run together with the next string literals (see `links::tests::
     /// code_link_in_wasm_data_is_dropped`); it used to come out as
     /// `skandragon/freenet-freebird_blanknoopener`.
+    #[cfg(test)]
     #[tokio::test(flavor = "multi_thread")]
     #[ignore]
     async fn live_freebird_code_links() {
         const FREEBIRD: &str = "8nXH9SDHE28yPVbudRJDnf3mJi1AFZeV9EYGsqeya1Nv";
-        let node = crate::node::Node::new(
-            crate::node::DEFAULT_URL,
+        let node = clover_crawl::node::Node::new(
+            clover_crawl::node::DEFAULT_URL,
             1,
             std::time::Duration::from_secs(120),
         );
@@ -800,13 +801,14 @@ pub(crate) mod tests {
     /// Needs a local node that can fetch Freefold's site. Checks that the BLAKE3 of the
     /// shipped wasm equals the code hashes Freefold's JS uses, and that the node reports
     /// the same code hash for a live contract derived from one of them.
+    #[cfg(test)]
     #[tokio::test(flavor = "multi_thread")]
     #[ignore]
     async fn live_freefold_app_code() {
         use freenet_stdlib::prelude::{ContractKey, Parameters};
         const FREEFOLD: &str = "BQSfdAxj696VenpLbU549RUmHCwETkGmtAJaGfZMHyfS";
-        let node = crate::node::Node::new(
-            crate::node::DEFAULT_URL,
+        let node = clover_crawl::node::Node::new(
+            clover_crawl::node::DEFAULT_URL,
             1,
             std::time::Duration::from_secs(120),
         );
