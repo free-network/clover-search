@@ -20,7 +20,7 @@ Freenet node (`freenet service install --system`), no clover-search.
 |---|---|
 | `freenet-node.service` | Freenet node. Binary seeded on first start from the latest GitHub release (`freenet-x86_64-unknown-linux-musl.tar.gz`, SHA-256 checked against `SHA256SUMS.txt`) into `/var/lib/freenet/bin/freenet`; afterwards it updates itself (`ExecStopPost` → `freenet update`). Mirrors the unit `freenet service install --system` generates (see `freenet-node.nix`). |
 | `clover-search-crawl.service` | Continuous crawl (no `--once`), data in `/var/lib/clover-search` |
-| `clover-search-publish.timer` | Daily `build` + `publish` |
+| `clover-search-build.timer` | Daily `build`; on success starts `clover-search-publish` (retries every 5 min, up to 8×, without rebuilding) |
 | `clover-search-seed.service` | Keeps published chunks subscribed/hosted |
 | `clover-search-sources.timer` | Weekly GitHub code search (`GITHUB_TOKEN` env file) |
 
@@ -68,7 +68,7 @@ Build happens **locally** (user decision): the container has 4 GB RAM.
 A new clover-search **index format** also needs the UI redeployed and a
 publish with the new format — follow the `clover-publish` skill for the UI
 part; the server publishes the index on its daily timer, or trigger it:
-`incus exec atlas:freenet-prod-mkg -- systemctl start clover-search-publish`.
+`incus exec atlas:freenet-prod-mkg -- systemctl start clover-search-build` (builds, then publishes; `start clover-search-publish` alone re-publishes the last build).
 
 ## Verify / operate
 

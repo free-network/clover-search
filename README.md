@@ -47,7 +47,7 @@ services.clover-search = {
 | Unit | Does |
 |---|---|
 | `clover-search-crawl.service` | `crawl`, continuously; restarts on failure |
-| `clover-search-publish.timer` | daily: `build`, then `publish` |
+| `clover-search-build.timer` | daily: `build`, then (on success) `clover-search-publish`, which retries on failure without rebuilding |
 | `clover-search-seed.service` | `seed`, continuously: stays subscribed to every live chunk |
 | `clover-search-sources.timer` | weekly: `sources search --limit 10` (pauses the crawler meanwhile) |
 

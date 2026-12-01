@@ -178,23 +178,32 @@ in
 
     # `build` only reads processed.sqlite (WAL) and the tantivy index, so it runs while
     # the crawler writes; `publish` then reads the build dir.
-    systemd.services.clover-search-publish = {
-      description = "clover-search build and publish";
+    # Build once, then publish that build: the crawler keeps changing the data, so a
+    # retry that rebuilt would start a new generation (and its uploads) every time.
+    systemd.services.clover-search-build = {
+      description = "clover-search build";
       after = [ "network.target" ];
-      # A PUT can time out on the live network; publish resumes, so retry a few times.
-      startLimitBurst = 5;
-      startLimitIntervalSec = 3 * 3600;
+      onSuccess = [ "clover-search-publish.service" ];
+      serviceConfig = common // {
+        Type = "oneshot";
+        ExecStart = cli "build" "";
+      };
+    };
+    # A PUT can time out on the live network; publish resumes, so retry a few times.
+    systemd.services.clover-search-publish = {
+      description = "clover-search publish (of the last build)";
+      after = [ "network.target" "clover-search-build.service" ];
+      startLimitBurst = 8;
+      startLimitIntervalSec = 6 * 3600;
       serviceConfig = common // {
         Type = "oneshot";
         LoadCredential = "signing-key:${cfg.signingKeyFile}";
-        ExecStart = [
-          (cli "build" "")
-          (cli "publish" "--key %d/signing-key --timeout 240 ${nodeFlag}")
-        ];
+        ExecStart = cli "publish" "--key %d/signing-key --timeout 240 ${nodeFlag}";
         Restart = "on-failure";
         RestartSec = "5min";
       };
     };
+
     # Subscriptions last while their connection is open: the seeder runs for good and
     # picks up every newly published snapshot from build.sqlite on its own.
     systemd.services.clover-search-seed = {
@@ -225,7 +234,7 @@ in
       };
     };
 
-    systemd.timers.clover-search-publish = {
+    systemd.timers.clover-search-build = {
       wantedBy = [ "timers.target" ];
       timerConfig = {
         OnCalendar = cfg.publishSchedule;
