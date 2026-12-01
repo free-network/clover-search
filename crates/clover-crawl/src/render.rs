@@ -75,10 +75,21 @@ pub async fn run(store: &mut Store, blobs: &Blobs, opts: &Options) -> Result<Sta
             tokio::time::sleep(IDLE).await;
             continue;
         };
-        // A node that can't serve the site would be rendered as its error page: wait.
+        // A node that can't serve the site would be rendered as its error page. A 4xx is
+        // about this site (e.g. too many files for the node): a failure, retried with
+        // backoff. Anything else is about the node: wait.
         let probe = format!("{origin}/v1/contract/web/{}/", due.id);
         match http.get(&probe).send().await {
             Ok(r) if r.status().is_success() => {}
+            Ok(r) if r.status().is_client_error() => {
+                stats.failed += 1;
+                let retry = backoff(due.failures);
+                let status = r.status();
+                let body = r.text().await.unwrap_or_default();
+                warn!(id = %due.id, failures = due.failures + 1, retry_in_s = retry, %status, body = %body.chars().take(200).collect::<String>(), "node refuses the site; skipped");
+                store.record_render_failure(&due.id, unix_now() + retry)?;
+                continue;
+            }
             other => {
                 let why = match other {
                     Ok(r) => format!("HTTP {}", r.status()),
