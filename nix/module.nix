@@ -164,13 +164,18 @@ in
     systemd.services.clover-search-publish = {
       description = "clover-search build and publish";
       after = [ "network.target" ];
+      # A PUT can time out on the live network; publish resumes, so retry a few times.
+      startLimitBurst = 5;
+      startLimitIntervalSec = 3 * 3600;
       serviceConfig = common // {
         Type = "oneshot";
         LoadCredential = "signing-key:${cfg.signingKeyFile}";
         ExecStart = [
           (cli "build" "")
-          (cli "publish" "--key %d/signing-key ${nodeFlag}")
+          (cli "publish" "--key %d/signing-key --timeout 240 ${nodeFlag}")
         ];
+        Restart = "on-failure";
+        RestartSec = "5min";
       };
     };
     # Subscriptions last while their connection is open: the seeder runs for good and
