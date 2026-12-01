@@ -72,6 +72,8 @@ impl Default for Limits {
 const MAX_CLICKS: usize = 15;
 /// Words a click view must add to its route's view to be recorded.
 const MIN_NEW_WORDS: usize = 2;
+/// Landing views up to this many words are probed for a gate click before other routes.
+const GATE_MAX_WORDS: usize = 40;
 /// How often a settling view is polled.
 const POLL: Duration = Duration::from_millis(150);
 
@@ -272,6 +274,46 @@ struct Seen {
     gated: bool,
 }
 
+/// Progress of one site's exploration.
+struct Exploration {
+    render: Render,
+    /// Hashes of recorded view texts.
+    texts: HashSet<blake3::Hash>,
+    /// Routes to visit, and every route ever queued or visited.
+    queue: VecDeque<String>,
+    queued: HashSet<String>,
+}
+
+impl Exploration {
+    /// Queues the site's routes among `seen`'s links.
+    fn enqueue(&mut self, prefix: &str, seen: &Seen) {
+        for (_, resolved) in &seen.links {
+            if let Some(route) = route_of(prefix, resolved)
+                && self.queued.insert(route.clone())
+            {
+                self.queue.push_back(route);
+            }
+        }
+    }
+}
+
+/// A recorded route view whose clicks are still to be tried.
+struct Clickable {
+    /// As loaded, and as the app reported it.
+    route: String,
+    here: String,
+    text: String,
+    /// Clicks that led to the view (the gate click, if any).
+    base: Vec<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Clicks {
+    Done,
+    Gate,
+    Exhausted,
+}
+
 /// A click on the landing view that unlocks the app (e.g. "Continue as a guest" while
 /// the proxy refuses the identity delegate), replayed whenever a load shows the gate.
 /// At most one per site: gates behind gates are not followed.
@@ -441,17 +483,29 @@ impl Site {
         })
     }
 
-    /// Breadth-first over routes; each new route view is followed by its click views.
+    /// Routes first, breadth-first over links; a route's clicks are tried only when no
+    /// route is waiting, so the limits go to covering routes before clicked states.
     async fn explore(&mut self) -> Result<Render> {
-        let mut render = Render::default();
-        let mut texts = HashSet::new();
-        let mut queue = VecDeque::from([String::new()]);
-        let mut queued = HashSet::from([String::new()]);
-        'routes: while let Some(route) = queue.pop_front() {
-            if self.exhausted(&render) {
-                render.truncated = true;
+        let mut x = Exploration {
+            render: Render::default(),
+            texts: HashSet::new(),
+            queue: VecDeque::from([String::new()]),
+            queued: HashSet::from([String::new()]),
+        };
+        let mut pending: VecDeque<Clickable> = VecDeque::new();
+        while !x.queue.is_empty() || !pending.is_empty() {
+            if self.exhausted(&x.render) {
+                x.render.truncated = true;
                 break;
             }
+            let Some(route) = x.queue.pop_front() else {
+                let c = pending.pop_front().expect("pending clicks");
+                if self.clicks(&mut x, &c, false).await? == Clicks::Exhausted {
+                    x.render.truncated = true;
+                    break;
+                }
+                continue;
+            };
             let landing = route.is_empty();
             let seen = match self.load(&route).await {
                 Ok(Some(seen)) => seen,
@@ -468,93 +522,108 @@ impl Site {
             };
             // The app may have rewritten the route (e.g. `""` → `#/home`).
             let here = route_of(&self.prefix, &seen.href).unwrap_or_else(|| route.clone());
-            queued.insert(here.clone());
-            self.enqueue(&seen, &mut queue, &mut queued);
+            x.queued.insert(here.clone());
+            x.enqueue(&self.prefix, &seen);
             // Behind a gate the route's view is the state after the gate click.
             let base: Vec<String> = match &self.gate {
                 Some(gate) if seen.gated => vec![gate.label.clone()],
                 _ => Vec::new(),
             };
-            let route_text = seen.text.clone();
-            if !record(&mut render, &mut texts, &here, base.clone(), seen) {
+            let c = Clickable {
+                route: route.clone(),
+                here,
+                text: seen.text.clone(),
+                base,
+            };
+            if !record(&mut x.render, &mut x.texts, &c.here, c.base.clone(), seen) {
                 continue;
             }
-            // A click only counts when it shows words its route's view lacks; this drops
-            // states like "Copied!" or a ticking counter.
-            let route_words: HashSet<String> = render
-                .views
-                .last()
-                .map_or("", |v| v.text.as_str())
-                .split(' ')
-                .map(str::to_string)
-                .collect();
-
-            let mut candidates: Vec<(String, usize)> =
-                serde_json::from_value(self.eval_required(&list_js()).await?)?;
-            candidates.truncate(MAX_CLICKS);
-            let mut fresh = true;
-            for (label, nth) in candidates {
-                if self.exhausted(&render) {
-                    render.truncated = true;
-                    break 'routes;
-                }
-                if !fresh && self.load(&route).await?.is_none() {
-                    continue;
-                }
-                fresh = false;
-                if self.eval(&click_js(&label, nth)?).await? != Some(Value::Bool(true)) {
-                    continue;
-                }
-                self.settle().await?;
-                let Some(after) = self.read().await? else {
-                    continue;
-                };
-                self.enqueue(&after, &mut queue, &mut queued);
-                let now = route_of(&self.prefix, &after.href).unwrap_or_else(|| here.clone());
-                if now != here {
-                    if queued.insert(now.clone()) {
-                        queue.push_back(now);
+            // Probe a short landing for a gate right away: behind one, every other route
+            // would only show the gate.
+            if landing && self.gate.is_none() && c.text.split(' ').count() <= GATE_MAX_WORDS {
+                match self.clicks(&mut x, &c, true).await? {
+                    Clicks::Gate => {
+                        // Explore the landing again, now behind the gate.
+                        x.queue.push_front(route);
+                        continue;
                     }
-                    continue;
+                    Clicks::Exhausted => {
+                        x.render.truncated = true;
+                        break;
+                    }
+                    Clicks::Done => {}
                 }
-                if landing && self.gate.is_none() && Gate::detect(&route_text, &after.text) {
+            }
+            pending.push_back(c);
+        }
+        Ok(x.render)
+    }
+
+    /// Clicks each candidate of `c`'s view, reloading the route before each. With
+    /// `probe` (the route was just loaded) it only looks for the gate and records
+    /// nothing; the clicks are redone in their turn.
+    async fn clicks(&mut self, x: &mut Exploration, c: &Clickable, probe: bool) -> Result<Clicks> {
+        if !probe && self.load(&c.route).await?.is_none() {
+            return Ok(Clicks::Done);
+        }
+        let mut candidates: Vec<(String, usize)> =
+            serde_json::from_value(self.eval_required(&list_js()).await?)?;
+        candidates.truncate(MAX_CLICKS);
+        // A click only counts when it shows words its route's view lacks; this drops
+        // states like "Copied!" or a ticking counter.
+        let route_words: HashSet<&str> = c.text.split(' ').collect();
+        let mut fresh = true;
+        for (label, nth) in candidates {
+            if self.exhausted(&x.render) {
+                return Ok(Clicks::Exhausted);
+            }
+            if !fresh && self.load(&c.route).await?.is_none() {
+                continue;
+            }
+            fresh = false;
+            if self.eval(&click_js(&label, nth)?).await? != Some(Value::Bool(true)) {
+                continue;
+            }
+            self.settle().await?;
+            let Some(after) = self.read().await? else {
+                continue;
+            };
+            x.enqueue(&self.prefix, &after);
+            let now = route_of(&self.prefix, &after.href).unwrap_or_else(|| c.here.clone());
+            if now != c.here {
+                if x.queued.insert(now.clone()) {
+                    x.queue.push_back(now);
+                }
+                continue;
+            }
+            if probe {
+                if Gate::detect(&c.text, &after.text) {
                     debug!("{}: gate click {label:?}", self.base);
                     self.gate = Some(Gate {
-                        words: route_text.split(' ').map(str::to_string).collect(),
-                        text: route_text.clone(),
+                        words: c.text.split(' ').map(str::to_string).collect(),
+                        text: c.text.clone(),
                         label,
                         nth,
                     });
-                    // Explore the landing again, now behind the gate (it is recorded there).
-                    queue.push_front(route.clone());
-                    continue 'routes;
+                    return Ok(Clicks::Gate);
                 }
-                let words = after
-                    .text
-                    .split(' ')
-                    .filter(|w| !route_words.contains(*w))
-                    .count();
-                if words >= MIN_NEW_WORDS {
-                    let clicks = base.iter().cloned().chain([label]).collect();
-                    record(&mut render, &mut texts, &here, clicks, after);
-                }
+                continue;
+            }
+            let new = after
+                .text
+                .split(' ')
+                .filter(|w| !route_words.contains(w))
+                .count();
+            if new >= MIN_NEW_WORDS {
+                let clicks = c.base.iter().cloned().chain([label]).collect();
+                record(&mut x.render, &mut x.texts, &c.here, clicks, after);
             }
         }
-        Ok(render)
+        Ok(Clicks::Done)
     }
 
     fn exhausted(&self, render: &Render) -> bool {
         render.views.len() >= self.limits.max_views || Instant::now() >= self.deadline
-    }
-
-    fn enqueue(&self, seen: &Seen, queue: &mut VecDeque<String>, queued: &mut HashSet<String>) {
-        for (_, resolved) in &seen.links {
-            if let Some(route) = route_of(&self.prefix, resolved)
-                && queued.insert(route.clone())
-            {
-                queue.push_back(route);
-            }
-        }
     }
 
     /// Loads `route` fresh (via `about:blank`, so a `#` route is a real reload), settles

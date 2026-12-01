@@ -173,6 +173,17 @@ async fn explores_fake_site() {
             .starts_with("About this fake site")
     );
     assert!(render.views.iter().all(|v| !v.route.contains("OtherSite")));
+    // Routes come before clicked states.
+    let first_click = render
+        .views
+        .iter()
+        .position(|v| !v.clicks.is_empty())
+        .unwrap();
+    assert!(
+        render.views[first_click..]
+            .iter()
+            .all(|v| !v.clicks.is_empty())
+    );
     assert!(!render.truncated);
 
     let limited = Limits {
@@ -182,7 +193,12 @@ async fn explores_fake_site() {
     let driver = Driver::launch(None).await.unwrap();
     let render = driver.render(&node, SITE, &limited).await.unwrap();
     driver.close().await.unwrap();
+    // Out of views: the linked route was visited, no click was.
     assert_eq!(render.views.len(), 2);
+    assert_eq!(
+        (render.views[1].route.as_str(), render.views[1].clicks.len()),
+        ("page2.html", 0)
+    );
     assert!(render.truncated);
 }
 
@@ -203,7 +219,10 @@ async fn replays_gate() {
     driver.close().await.unwrap();
     summary(&render);
 
-    assert_eq!(find(&render, "", &[]).text, "Restoring identity... Continue");
+    assert_eq!(
+        find(&render, "", &[]).text,
+        "Restoring identity... Continue"
+    );
     assert!(
         find(&render, "", &["Continue"])
             .text
