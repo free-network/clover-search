@@ -35,7 +35,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use clover_index::{known_types, page_count, page_range};
+use clover_index::{TopSites, known_types, page_count, page_range};
 use futures::future::join_all;
 
 use crate::engine::{Engine, Fetch, Hit, Mode, Outcome, Ranked, SearchError, Stage};
@@ -116,6 +116,38 @@ impl Search {
         }
         (unknown, known)
     }
+}
+
+/// One index's top sites list (the `#top` page). Each index's list is shown on its
+/// own, under the index's name when there are several: the lists rank by each
+/// index's own link graph, so they are not merged.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TopList {
+    pub publisher: Publisher,
+    /// `Ok(None)`: the index was built before top sites existed.
+    pub result: Result<Option<TopSites>, SearchError>,
+}
+
+/// Every index's top sites list, fetched in parallel, in trust-list order.
+/// `progress(i, stage)` reports index `i`'s round trips.
+pub async fn top_sites_all<F: Fetch>(
+    indexes: &[(Publisher, &Engine<F>)],
+    progress: impl FnMut(usize, Stage),
+) -> Vec<TopList> {
+    let progress = RefCell::new(progress);
+    let progress = &progress;
+    join_all(
+        indexes
+            .iter()
+            .enumerate()
+            .map(|(i, (publisher, engine))| async move {
+                TopList {
+                    publisher: publisher.clone(),
+                    result: engine.top_sites(|s| (progress.borrow_mut())(i, s)).await,
+                }
+            }),
+    )
+    .await
 }
 
 /// Search every index in parallel and show page `page` (1-based, clamped to
@@ -270,7 +302,10 @@ pub fn merge(per_index: &[(&[Hit], f32)]) -> Vec<MergedHit> {
     for (i, &(hits, top)) in per_index.iter().enumerate() {
         let mut pages = std::collections::HashSet::new();
         for (rank, h) in hits.iter().enumerate() {
-            if let Some(m) = h.meta.as_ref().filter(|m| m.kind == clover_index::DocKind::Page)
+            if let Some(m) = h
+                .meta
+                .as_ref()
+                .filter(|m| m.kind == clover_index::DocKind::Page)
                 && !pages.insert((link_key(&m.link), m.title.clone()))
             {
                 continue;
@@ -532,7 +567,12 @@ mod tests {
         let merged = mrg(&[&one]);
         assert_eq!(
             view(&merged).iter().map(|v| (v.0, v.1)).collect::<Vec<_>>(),
-            [("BaroShare", 1.0), ("Other view", 0.5), ("Post", 0.5 / 3.0), ("Post", 0.5 / 3.0)]
+            [
+                ("BaroShare", 1.0),
+                ("Other view", 0.5),
+                ("Post", 0.5 / 3.0),
+                ("Post", 0.5 / 3.0)
+            ]
         );
     }
 
@@ -572,6 +612,42 @@ mod tests {
             ]
         );
         assert_eq!(m[0].key, format!("/v1/contract/web/{A}/"));
+    }
+
+    /// Each index answers with its own list, in trust-list order: an index built
+    /// before top sites has none, and one failing doesn't fail the others.
+    #[test]
+    fn top_sites_of_every_index() {
+        use ed25519_dalek::SigningKey;
+
+        let mut with = publish(&[("freenet node", 1.0)]);
+        let sites = crate::engine::tests::add_top_sites(&mut with, &["river", "delta"]);
+        let old = publish(&[("freenet blog", 0.0)]);
+        let e_with = engine(&with);
+        let e_old = engine(&old);
+        let stranger = SigningKey::from_bytes(&[5; 32]).verifying_key();
+        let e_broken = Engine::new(
+            &with,
+            stranger,
+            crate::engine::tests::SHARD_CODE,
+            crate::engine::tests::CHUNK_CODE,
+        );
+        let indexes = [
+            (p(0, "with"), &e_with),
+            (p(1, "broken"), &e_broken),
+            (p(2, "old"), &e_old),
+        ];
+        let mut seen = vec![];
+        let lists = block_on(top_sites_all(&indexes, |i, st| seen.push((i, st))));
+        assert_eq!(
+            lists.iter().map(|l| l.publisher.name()).collect::<Vec<_>>(),
+            ["with", "broken", "old"]
+        );
+        assert_eq!(lists[0].result, Ok(Some(sites)));
+        assert!(matches!(lists[1].result, Err(SearchError::Fetch { .. })));
+        assert_eq!(lists[2].result, Ok(None));
+        assert!(seen.contains(&(0, Stage::TopSites)));
+        assert!(!seen.iter().any(|&(i, st)| i != 0 && st == Stage::TopSites));
     }
 
     #[test]

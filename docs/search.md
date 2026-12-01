@@ -119,6 +119,17 @@ The UI lists the exact app types of the index you search.
   type finds nothing for it, and "unknown type" shows only if no index knows
   it.
 
+## Top sites
+
+* **Top sites**, next to **Search tips** and in the footer (`#top` in the
+  address), lists the 100 websites on Freenet that the most other sites link
+  to, directly or through linked sites (their PageRank), best first.
+* Each shows its title (it opens on your own node), its FreeNames names, the
+  start of its main page, how many of its pages are indexed, and its source
+  repository when known.
+* With several indexes, each index's list is shown under the index's name.
+  An index built before the list existed says so.
+
 ## What is indexed
 
 * Websites and web apps on Freenet (visible text and meta description),

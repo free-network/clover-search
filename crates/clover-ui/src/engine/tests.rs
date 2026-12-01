@@ -362,3 +362,88 @@ fn wave_one_rows_have_links() {
         Some("freenet:E4m5WbaC4cdbpDjL82WfYUnrM9iMnfaaN8Tsn7UHPMjZ/")
     );
 }
+
+fn site(n: u8, title: &str) -> clover_index::TopSite {
+    clover_index::TopSite {
+        id: format!("id{n}"),
+        title: title.into(),
+        description: format!("about {title}"),
+        link: format!("freenet:id{n}/"),
+        aliases: vec![format!("{title}.fn")],
+        source: (n == 0).then(|| "https://github.com/freenet/river".into()),
+        pages: 10 * u32::from(n) + 1,
+    }
+}
+
+/// Put a top sites list of `titles` into `mem`'s index; its chunk hash.
+pub(crate) fn add_top_sites(mem: &mut Mem, titles: &[&str]) -> clover_index::TopSites {
+    let sites = clover_index::TopSites {
+        sites: titles
+            .iter()
+            .enumerate()
+            .map(|(i, t)| site(i as u8, t))
+            .collect(),
+    };
+    let state = encode(&sites);
+    let h = ChunkHash::of(&state);
+    mem.states.insert(Mem::id(&h, ChunkKind::TopSites), state);
+    let mut m = manifest_of(mem);
+    m.top_sites = Some(h);
+    mem.put_manifest(&m);
+    sites
+}
+
+#[test]
+fn top_sites() {
+    // An index built before top sites has no list: only the manifest is fetched.
+    let mut mem = publish(&[("freenet node", 1.0)]);
+    let mut stages = vec![];
+    assert_eq!(
+        block_on(engine(&mem).top_sites(|s| stages.push(s))).unwrap(),
+        None
+    );
+    assert_eq!(stages, [Stage::Manifest, Stage::Fetched]);
+
+    let sites = add_top_sites(&mut mem, &["river", "delta"]);
+    let e = engine(&mem);
+    let mut stages = vec![];
+    assert_eq!(
+        block_on(e.top_sites(|s| stages.push(s))).unwrap(),
+        Some(sites.clone())
+    );
+    assert_eq!(
+        stages,
+        [
+            Stage::Manifest,
+            Stage::Fetched,
+            Stage::TopSites,
+            Stage::Fetched
+        ]
+    );
+    // Again: from the session cache, no GET, no progress.
+    let before = mem.gets.borrow().len();
+    let mut stages = vec![];
+    assert_eq!(
+        block_on(e.top_sites(|s| stages.push(s))).unwrap(),
+        Some(sites)
+    );
+    assert!(stages.is_empty());
+    assert_eq!(mem.gets.borrow().len(), before);
+
+    // A missing or tampered chunk is an error.
+    let mut broken = publish(&[("freenet node", 1.0)]);
+    add_top_sites(&mut broken, &["river"]);
+    let h = manifest_of(&broken).top_sites.unwrap();
+    broken
+        .states
+        .insert(Mem::id(&h, ChunkKind::TopSites), b"tampered".to_vec());
+    assert!(matches!(
+        block_on(engine(&broken).top_sites(|_| {})),
+        Err(SearchError::Invalid { .. })
+    ));
+    broken.states.remove(&Mem::id(&h, ChunkKind::TopSites));
+    assert!(matches!(
+        block_on(engine(&broken).top_sites(|_| {})),
+        Err(SearchError::Fetch { .. })
+    ));
+}

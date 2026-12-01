@@ -21,7 +21,7 @@ use std::rc::Rc;
 use clover_index::{
     ChunkHash, ChunkKind, DocMeta, EXPAND_TOP, FORMAT_VERSION, HeadChunk, MANIFEST_SHARD,
     MAX_COMPLETIONS, Manifest, ManifestError, PAGE_SIZE, PassageBlock, Query, RangeChunk,
-    RankedHit, TOKENIZER_VERSION, TierChunk, completions, decode, decode_manifest,
+    RankedHit, TOKENIZER_VERSION, TierChunk, TopSites, completions, decode, decode_manifest,
     decode_with_dict, expand, expansion_prefix, known_types, parse_query, query_prefix,
     range_chunks, rank, tokenize_query, verify_chunk,
 };
@@ -62,6 +62,8 @@ pub enum Stage {
     Tiers(usize),
     /// Wave 2: titles and passages of the page.
     Passages(usize),
+    /// The top sites list (one chunk).
+    TopSites,
     /// One GET of the round trip last announced has completed (for progress bars).
     Fetched,
 }
@@ -228,6 +230,7 @@ struct Cache {
     ranges: HashMap<ChunkHash, RangeChunk>,
     dictionary: HashMap<ChunkHash, Rc<Vec<u8>>>,
     passages: Lru,
+    top_sites: HashMap<ChunkHash, TopSites>,
 }
 
 pub struct Engine<F> {
@@ -262,6 +265,7 @@ impl<F: Fetch> Engine<F> {
                 ranges: HashMap::new(),
                 dictionary: HashMap::new(),
                 passages: Lru::new(passage_budget),
+                top_sites: HashMap::new(),
             }),
         }
     }
@@ -499,6 +503,27 @@ impl<F: Fetch> Engine<F> {
             out.push(hit);
         }
         Ok(out)
+    }
+
+    /// The index's most linked-to websites, best first (DESIGN §6 "Top sites"); `None`
+    /// if the index was built before the list existed.
+    pub async fn top_sites(
+        &self,
+        mut progress: impl FnMut(Stage),
+    ) -> Result<Option<TopSites>, SearchError> {
+        let manifest = self.manifest_or_load(&mut progress).await?;
+        let Some(h) = manifest.top_sites else {
+            return Ok(None);
+        };
+        if let Some(t) = self.cache.borrow().top_sites.get(&h) {
+            return Ok(Some(t.clone()));
+        }
+        progress(Stage::TopSites);
+        let loaded = self.load::<TopSites>(h, ChunkKind::TopSites).await;
+        progress(Stage::Fetched);
+        let t = loaded?;
+        self.cache.borrow_mut().top_sites.insert(h, t.clone());
+        Ok(Some(t))
     }
 
     /// Every type the index knows (kinds, then its apps), for `type:` autocomplete.

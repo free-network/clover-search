@@ -950,7 +950,11 @@ The build ranks every website with indexed docs by link-graph PageRank (§4; tie
 docs, then id) and publishes the top 100 as one `TopSites` chunk (kind 6), referenced
 by the manifest's optional `top_sites` field (readers that predate it ignore it). Each
 entry: id, title and opening text of its `index.html` doc (else its first), link,
-aliases, source repo, doc count. The UI shows it at `#top` (user decision 2026-12-01).
+aliases, source repo, doc count. The UI shows it at `#top` (user decision 2026-12-01):
+"Top sites" next to "Search tips" and in the footer. With several indexes, each index's
+list is shown on its own under the index's name, in trust-list order (not merged: each
+ranks by its own link graph); an index whose manifest has no `top_sites` says it was
+built before top sites existed.
 
 ## 7. Seeds
 
@@ -1448,6 +1452,8 @@ covered views dropped.
 
 **Top sites (2026-12-01, user decision).** A `#top` page of the 100 websites with
 the highest link-graph PageRank, published as one chunk (§6 "Top sites").
+With several indexes the page shows each index's list under its name rather than
+merging them (the simpler of the two options the user offered).
 
 ## 12. Index v6 (as implemented, user decision 2026-11-30)
 

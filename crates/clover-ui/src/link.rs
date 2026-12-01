@@ -129,6 +129,21 @@ pub fn is_help(hash: &str) -> bool {
     hash.split('&').any(|kv| kv == "help")
 }
 
+/// The URL hash of the top sites page: `#top`, with the trust list's `idx=`
+/// kept (`#top&idx=…`).
+pub fn top_hash(idx: Option<&str>) -> String {
+    match idx {
+        Some(idx) => format!("#top&idx={idx}"),
+        None => "#top".to_owned(),
+    }
+}
+
+/// The hash asks for the top sites page.
+pub fn is_top(hash: &str) -> bool {
+    let hash = hash.strip_prefix('#').unwrap_or(hash);
+    hash.split('&').any(|kv| kv == "top")
+}
+
 /// The query in a URL hash written by [`query_hash`] (or by hand: `+` is a
 /// space). `None` if there is no `q=`.
 pub fn hash_query(hash: &str) -> Option<String> {
@@ -366,6 +381,18 @@ mod tests {
         assert_eq!(hash_param(&h, "idx"), Some("X:l"), "the trust list is kept");
         assert_eq!(hash_query(&h), None);
         assert!(!is_help("#q=help") && !is_help("#") && !is_help("#helpme"));
+    }
+
+    #[test]
+    fn top_route() {
+        assert_eq!(top_hash(None), "#top");
+        let h = top_hash(Some("X:l"));
+        assert_eq!(h, "#top&idx=X:l");
+        assert!(is_top(&h) && is_top("#top") && is_top("top"));
+        assert_eq!(hash_param(&h, "idx"), Some("X:l"), "the trust list is kept");
+        assert_eq!(hash_query(&h), None);
+        assert!(!is_help(&h), "the tips page is another route");
+        assert!(!is_top("#q=top") && !is_top("#") && !is_top("#topsites") && !is_top("#help"));
     }
 
     #[test]

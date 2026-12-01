@@ -506,7 +506,9 @@ a.source:hover { text-decoration: underline; }
 .chip-remove:hover { background: var(--card); }
 
 .tips-link { margin-left: auto; color: var(--green); display: inline-flex; align-items: center; gap: 0.3rem; }
+.tips-link + .tips-link { margin-left: 0; }
 .home .tips-link { margin-left: 0; }
+.tips-clover { width: 1.15rem; height: 1.15rem; }
 .tips-mark {
   display: inline-grid;
   place-items: center;
@@ -555,6 +557,29 @@ a.source:hover { text-decoration: underline; }
 .types div { display: contents; }
 .types dd { margin: 0; }
 .type-list { display: flex; flex-wrap: wrap; gap: 0.35rem; margin: 0.2rem 0; }
+
+/* ---- top sites page ---- */
+
+.top-sites h1 { margin: 0.6rem 0 0.25rem; font-size: 1.5rem; color: var(--red-strong); }
+.top-sites .hint { color: var(--muted); font-size: 0.9rem; margin: 0 0 0.6rem; }
+.top-index { margin: 1.4rem 0 0.2rem; font-size: 1.1rem; color: var(--green); }
+.top-site { grid-template-columns: 2rem 1fr; }
+.top-site .rank {
+  justify-self: end;
+  margin-top: 0.05rem;
+  font-weight: 700;
+  font-size: 1.05rem;
+  color: var(--red);
+  font-variant-numeric: tabular-nums;
+}
+/* The start of the main page, two lines at most. */
+.description {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+}
 
 /* ---- footer ---- */
 

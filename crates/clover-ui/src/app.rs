@@ -1,6 +1,7 @@
 //! The page: search box with autocomplete, results with numbered pages, index
 //! settings, footer (DESIGN §6 "Look", "Several indexes", "Prefix search",
-//! "Types", "Paging"), and the search tips page (`#help`). Every index in the trust list is searched (each
+//! "Types", "Paging"), the search tips page (`#help`) and the top sites page
+//! (`#top`, DESIGN §6 "Top sites"). Every index in the trust list is searched (each
 //! expands the last word with its own prefix shards and filters `type:` with
 //! its own app table); word suggestions come from the built-in index only.
 
@@ -9,8 +10,9 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use clover_index::{
-    BUILTIN_APPS, DocKind, EXPAND_TOP, Manifest, SNIPPET_CHARS, highlight, known_types, page_range,
-    parse_query, query_prefix, remove_type, snippet_window, tokenize_query, type_prefix,
+    BUILTIN_APPS, DocKind, EXPAND_TOP, Manifest, SNIPPET_CHARS, TopSite, highlight, known_types,
+    page_range, parse_query, query_prefix, remove_type, snippet_window, tokenize_query,
+    type_prefix,
 };
 use dioxus::prelude::*;
 use ed25519_dalek::VerifyingKey;
@@ -21,7 +23,7 @@ use wasm_bindgen::prelude::Closure;
 use crate::config::{CHUNK_CODE_HASH, PUBLISHER_VK, SHARD_CODE_HASH};
 use crate::engine::{Engine, Mode, SearchError, Stage};
 use crate::link::{self, Target};
-use crate::multi::{self, MergedHit, Search};
+use crate::multi::{self, MergedHit, Search, TopList};
 use crate::node::Node;
 use crate::pager::page_items;
 use crate::progress::Bar;
@@ -99,6 +101,9 @@ pub fn App() -> Element {
     let mut trust_problems = use_signal(|| initial_problems);
     let mut settings_open = use_signal(|| false);
     let mut help = use_signal(|| link::is_help(&initial_hash));
+    // The top sites page (`#top`); never at the same time as the tips page.
+    let mut top_page = use_signal(|| link::is_top(&initial_hash) && !link::is_help(&initial_hash));
+    let mut top_progress = use_signal(Bar::default);
     // Per index, in trust-list order.
     // The GETs of the search under way, for the progress bar.
     let mut progress = use_signal(Bar::default);
@@ -132,8 +137,12 @@ pub fn App() -> Element {
             if *help.peek() != wants_help {
                 help.set(wants_help);
             }
-            if wants_help {
-                // The search behind the tips page stays as it was.
+            let wants_top = link::is_top(&hash) && !wants_help;
+            if *top_page.peek() != wants_top {
+                top_page.set(wants_top);
+            }
+            if wants_help || wants_top {
+                // The search behind the tips and top sites pages stays as it was.
                 return;
             }
             let q = link::hash_query(&hash).unwrap_or_default();
@@ -155,6 +164,7 @@ pub fn App() -> Element {
 
     // Suggestions come from the built-in index only (DESIGN §11).
     let complete_engine = engines.get(&PUBLISHER_VK);
+    let top_engines = engines.clone();
 
     let mut results = use_resource(move || {
         let engines = engines.clone();
@@ -232,13 +242,51 @@ pub fn App() -> Element {
         }
     });
 
+    // Every index's top sites list, while the top sites page is shown (from the
+    // session cache after the first time).
+    let mut top_lists = use_resource(move || {
+        let engines = top_engines.clone();
+        let wanted = top_page();
+        let publishers = trust.read().all();
+        async move {
+            if !wanted {
+                return None;
+            }
+            let indexes: Vec<(Publisher, SharedEngine)> = publishers
+                .into_iter()
+                .map(|p| (p.clone(), engines.get(&p.vk)))
+                .collect();
+            top_progress.set(Bar::new(indexes.len()));
+            let refs: Vec<_> = indexes.iter().map(|(p, e)| (p.clone(), &**e)).collect();
+            let lists =
+                multi::top_sites_all(&refs, move |i, s| top_progress.write().event(i, s)).await;
+            // The footer and the settings panel show the manifests it loaded.
+            status.with_mut(|st| {
+                for (p, engine) in &indexes {
+                    if let Some(m) = engine.manifest() {
+                        st.entry(p.vk).or_default().manifest = Some(m);
+                    }
+                }
+            });
+            Some(lists)
+        }
+    });
+
+    // The page shown (tips, top sites or the search) stays.
     let change_trust = move |t: TrustList| {
-        set_hash(&link::state_hash(
-            &query.peek(),
-            *page.peek(),
-            *all_words.peek(),
-            t.hash_value().as_deref(),
-        ));
+        let idx = t.hash_value();
+        set_hash(&if *help.peek() {
+            link::help_hash(idx.as_deref())
+        } else if *top_page.peek() {
+            link::top_hash(idx.as_deref())
+        } else {
+            link::state_hash(
+                &query.peek(),
+                *page.peek(),
+                *all_words.peek(),
+                idx.as_deref(),
+            )
+        });
         trust_problems.set(vec![]);
         trust.set(t);
     };
@@ -251,6 +299,7 @@ pub fn App() -> Element {
         typed += 1;
         suggestions.write().close();
         help.set(false);
+        top_page.set(false);
         set_hash(&link::state_hash(
             &q,
             1,
@@ -298,8 +347,18 @@ pub fn App() -> Element {
         typed += 1;
         suggestions.write().close();
         settings_open.set(false);
+        top_page.set(false);
         set_hash(&link::help_hash(trust.peek().hash_value().as_deref()));
         help.set(true);
+    };
+    let open_top = move |e: MouseEvent| {
+        e.prevent_default();
+        typed += 1;
+        suggestions.write().close();
+        settings_open.set(false);
+        help.set(false);
+        set_hash(&link::top_hash(trust.peek().hash_value().as_deref()));
+        top_page.set(true);
     };
 
     let on_input = move |e: FormEvent| {
@@ -389,15 +448,25 @@ pub fn App() -> Element {
         }
     };
 
-    let home = query().trim().is_empty() && !help();
+    let home = query().trim().is_empty() && !help() && !top_page();
     // While a search runs, `results` still holds the previous one: show this
     // search's progress (and partial rows) instead, on every search, not only the
     // first. Reading the state subscribes to it.
     let pending = matches!(*results.state().read(), UseResourceState::Pending);
-    let shown = if pending { None } else { results.read().clone() };
+    let shown = if pending {
+        None
+    } else {
+        results.read().clone()
+    };
     let q = query();
     let names: Vec<String> = trust.read().all().iter().map(Publisher::name).collect();
     let n_indexes = names.len();
+    let top_shown = if matches!(*top_lists.state().read(), UseResourceState::Pending) {
+        None
+    } else {
+        top_lists.read().clone().flatten()
+    };
+    let idx_value = trust.read().hash_value();
     let builtin_manifest = status
         .read()
         .get(&PUBLISHER_VK)
@@ -407,6 +476,8 @@ pub fn App() -> Element {
         document::Title {
             if help() {
                 "Search tips — clover-search"
+            } else if top_page() {
+                "Top sites — clover-search"
             } else if home {
                 "clover-search — search Freenet"
             } else {
@@ -424,6 +495,7 @@ pub fn App() -> Element {
                     onclick: move |e| {
                         e.prevent_default();
                         help.set(false);
+                        top_page.set(false);
                         set_hash(&link::state_hash("", 1, false, trust.peek().hash_value().as_deref()));
                         typed += 1;
                         suggestions.write().close();
@@ -485,10 +557,17 @@ pub fn App() -> Element {
                 TypeChips { query: q.clone(), on_change: run_query }
                 a {
                     class: "tips-link",
-                    href: link::help_hash(trust.read().hash_value().as_deref()),
+                    href: link::help_hash(idx_value.as_deref()),
                     onclick: open_help,
                     span { class: "tips-mark", "aria-hidden": "true", "?" }
                     "Search tips"
+                }
+                a {
+                    class: "tips-link",
+                    href: link::top_hash(idx_value.as_deref()),
+                    onclick: open_top,
+                    Clover { class: "tips-clover", stem: false }
+                    "Top sites"
                 }
             }
             if settings_open() {
@@ -508,6 +587,14 @@ pub fn App() -> Element {
                         manifest: builtin_manifest.clone(),
                         idx: trust.read().hash_value(),
                         run_query,
+                        on_top: open_top,
+                    }
+                } else if top_page() {
+                    TopSitesPage {
+                        lists: top_shown,
+                        bar: top_progress(),
+                        names: names.clone(),
+                        retry: move |_| top_lists.restart(),
                     }
                 } else if !home {
                     // While a search runs, `results` still holds the previous one: show the
@@ -571,8 +658,10 @@ pub fn App() -> Element {
             Footer {
                 manifest: builtin_manifest,
                 others: n_indexes - 1,
-                help_href: link::help_hash(trust.read().hash_value().as_deref()),
+                help_href: link::help_hash(idx_value.as_deref()),
                 on_help: open_help,
+                top_href: link::top_hash(idx_value.as_deref()),
+                on_top: open_top,
             }
         }
     }
@@ -620,17 +709,19 @@ fn Clover(class: &'static str, stem: bool) -> Element {
 
 /// The progress bar of the search under way (nothing when every chunk it needs is
 /// cached). `names` are the indexes' names, in trust-list order.
+///
+/// `loading`: what is fetched, for the bar's accessible name (a search's if `None`).
 #[component]
-fn Progress(bar: Bar, names: Vec<String>) -> Element {
+fn Progress(bar: Bar, names: Vec<String>, loading: Option<&'static str>) -> Element {
     if !bar.visible() {
         return rsx! {};
     }
     let label = bar.label(&names);
     let n = names.len();
-    let title = if n > 1 {
-        format!("Searching {n} indexes")
-    } else {
-        "Searching".to_owned()
+    let title = match loading {
+        Some(what) => what.to_owned(),
+        None if n > 1 => format!("Searching {n} indexes"),
+        None => "Searching".to_owned(),
     };
     rsx! {
         div { class: "status progress", role: "status", aria_live: "polite",
@@ -914,11 +1005,7 @@ fn ResultItem(hit: MergedHit, found_by: Vec<String>, words: Vec<String>, now: u6
         hit.key.hash(&mut hasher);
         format!("snippet-{:x}", hasher.finish())
     };
-    let source = h
-        .meta
-        .as_ref()
-        .and_then(|m| m.source.as_deref())
-        .map(|s| (s.to_owned(), link::source(s)));
+    let source = h.meta.as_ref().and_then(|m| m.source.clone());
     let aliases = h
         .meta
         .as_ref()
@@ -928,28 +1015,7 @@ fn ResultItem(hit: MergedHit, found_by: Vec<String>, words: Vec<String>, now: u6
         li { class: "result",
             Clover { class: "bullet", stem: false }
             div { class: "result-body",
-                match h.link() {
-                    Some(l) => match link::resolve(l) {
-                        Ok(t) => rsx! {
-                            h2 {
-                                a {
-                                    href: "{t.href()}",
-                                    target: "_blank",
-                                    rel: if matches!(t, Target::External(_)) { "noopener noreferrer" } else { "noopener" },
-                                    "{title}"
-                                }
-                            }
-                            div { class: "url", "{l}" }
-                        },
-                        Err(e) => rsx! {
-                            h2 { "{title}" }
-                            div { class: "bad-link", "Can't open this result: {e}" }
-                        },
-                    },
-                    None => rsx! {
-                        h2 { "{title}" }
-                    },
-                }
+                ResultTitle { title, link: h.link().map(str::to_owned) }
                 if !snippet.is_empty() {
                     p { class: "snippet", id: "{snippet_id}",
                         for (i, (text, hit)) in snippet.into_iter().enumerate() {
@@ -982,24 +1048,171 @@ fn ResultItem(hit: MergedHit, found_by: Vec<String>, words: Vec<String>, now: u6
                     for alias in aliases.iter() {
                         span { key: "{alias}", class: "badge alias", title: "FreeNames name", "{alias}" }
                     }
-                    match source {
-                        Some((_, Some((href, label)))) => rsx! {
-                            a {
-                                class: "badge source",
-                                href,
-                                target: "_blank",
-                                rel: "noopener noreferrer",
-                                title: "Source repository",
-                                "source: {label}"
-                            }
-                        },
-                        Some((raw, None)) => rsx! {
-                            span { class: "badge alias", title: "Source (not a repository URL)", "source: {raw}" }
-                        },
-                        None => rsx! {},
+                    if let Some(source) = source {
+                        SourceBadge { source }
                     }
                     for name in found_by.iter() {
                         span { key: "{name}", class: "badge index", title: "Found in this index", "{name}" }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A result's title, linked to where it opens (on the local node for Freenet
+/// links), with the link under it; an unopenable link is shown as an error.
+#[component]
+fn ResultTitle(title: String, link: Option<String>) -> Element {
+    match link {
+        Some(l) => match link::resolve(&l) {
+            Ok(t) => rsx! {
+                h2 {
+                    a {
+                        href: "{t.href()}",
+                        target: "_blank",
+                        rel: if matches!(t, Target::External(_)) { "noopener noreferrer" } else { "noopener" },
+                        "{title}"
+                    }
+                }
+                div { class: "url", "{l}" }
+            },
+            Err(e) => rsx! {
+                h2 { "{title}" }
+                div { class: "bad-link", "Can't open this result: {e}" }
+            },
+        },
+        None => rsx! {
+            h2 { "{title}" }
+        },
+    }
+}
+
+/// The source repository badge: a link for a repository URL, else the raw text.
+#[component]
+fn SourceBadge(source: String) -> Element {
+    match link::source(&source) {
+        Some((href, label)) => rsx! {
+            a {
+                class: "badge source",
+                href,
+                target: "_blank",
+                rel: "noopener noreferrer",
+                title: "Source repository",
+                "source: {label}"
+            }
+        },
+        None => rsx! {
+            span { class: "badge alias", title: "Source (not a repository URL)", "source: {source}" }
+        },
+    }
+}
+
+/// The top sites page (`#top`): every index's list, under the index's name when
+/// there are several (each ranks by its own link graph, so they are not merged).
+/// `lists` is `None` while they are fetched.
+#[component]
+fn TopSitesPage(
+    lists: Option<Vec<TopList>>,
+    bar: Bar,
+    names: Vec<String>,
+    retry: EventHandler<MouseEvent>,
+) -> Element {
+    let several = names.len() > 1;
+    let all_failed = lists
+        .as_ref()
+        .is_some_and(|l| !l.is_empty() && l.iter().all(|l| l.result.is_err()));
+    rsx! {
+        section { class: "top-sites", aria_labelledby: "top-title",
+            h1 { id: "top-title", "Top sites" }
+            p { class: "hint",
+                "Websites on Freenet that the most other sites link to, directly or through linked sites."
+            }
+            match lists {
+                None => rsx! {
+                    Progress { bar, names, loading: Some("Loading the top sites") }
+                },
+                Some(lists) if all_failed => rsx! {
+                    div { class: "error", role: "alert",
+                        h2 { "Couldn't load the top sites" }
+                        for l in lists.iter() {
+                            if let Err(e) = &l.result {
+                                p { key: "{l.publisher.vk_base58()}",
+                                    if several {
+                                        strong { "{l.publisher.name()}: " }
+                                    }
+                                    "{e}"
+                                }
+                            }
+                        }
+                        button { class: "button", onclick: move |e| retry.call(e), "Try again" }
+                    }
+                },
+                Some(lists) => rsx! {
+                    for l in lists.into_iter() {
+                        div { key: "{l.publisher.vk_base58()}", class: "top-list",
+                            if several {
+                                h2 { class: "top-index", "{l.publisher.name()}" }
+                            }
+                            match l.result {
+                                Err(e) => rsx! {
+                                    div { class: "notice index-error", role: "alert",
+                                        strong { "Couldn't load this index's top sites. " }
+                                        "{e}"
+                                    }
+                                },
+                                Ok(None) => rsx! {
+                                    p { class: "empty", "This index was built before top sites existed." }
+                                },
+                                Ok(Some(t)) if t.sites.is_empty() => rsx! {
+                                    p { class: "empty", "This index has no top sites." }
+                                },
+                                Ok(Some(t)) => rsx! {
+                                    ol { class: "results",
+                                        for (i, site) in t.sites.into_iter().enumerate() {
+                                            TopSiteItem { key: "{site.id}", rank: i + 1, site }
+                                        }
+                                    }
+                                },
+                            }
+                        }
+                    }
+                },
+            }
+        }
+    }
+}
+
+/// One website of a top sites list, at `rank` (1-based).
+#[component]
+fn TopSiteItem(rank: usize, site: TopSite) -> Element {
+    let title = if !site.title.trim().is_empty() {
+        site.title.clone()
+    } else {
+        site.aliases
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "Website".to_owned())
+    };
+    let pages = match site.pages {
+        1 => "1 page".to_owned(),
+        n => format!("{n} pages"),
+    };
+    rsx! {
+        li { class: "result top-site",
+            span { class: "rank", "{rank}" }
+            div { class: "result-body",
+                ResultTitle { title, link: Some(site.link.clone()) }
+                if !site.description.trim().is_empty() {
+                    p { class: "snippet description", "{site.description}" }
+                }
+                div { class: "meta",
+                    span { "{pages}" }
+                    for alias in site.aliases.iter() {
+                        span { key: "{alias}", class: "badge alias", title: "FreeNames name", "{alias}" }
+                    }
+                    if let Some(source) = site.source.clone() {
+                        SourceBadge { source }
                     }
                 }
             }
@@ -1185,6 +1398,8 @@ fn Footer(
     others: usize,
     help_href: String,
     on_help: EventHandler<MouseEvent>,
+    top_href: String,
+    on_top: EventHandler<MouseEvent>,
 ) -> Element {
     let vk = bs58::encode(PUBLISHER_VK).into_string();
     rsx! {
@@ -1196,6 +1411,8 @@ fn Footer(
             p { "Shards signed by " code { "{vk}" } }
             p {
                 a { href: "{help_href}", onclick: move |e| on_help.call(e), "Search tips" }
+                " · "
+                a { href: "{top_href}", onclick: move |e| on_top.call(e), "Top sites" }
                 " · "
                 a {
                     href: "https://github.com/free-network/clover-search",
@@ -1273,6 +1490,7 @@ fn Help(
     manifest: Option<Manifest>,
     idx: Option<String>,
     run_query: EventHandler<String>,
+    on_top: EventHandler<MouseEvent>,
 ) -> Element {
     let ex_idx = idx.clone();
     let ex = move |q: &'static str| rsx! { Example { q, idx: ex_idx.clone(), run_query } };
@@ -1394,6 +1612,20 @@ fn Help(
                 li { "The list is kept in the page address (" code { "idx=" } "): bookmark or share the link to keep it." }
                 li { "Every index is searched at once. Scores are scaled to each index's best, a doc found by several indexes is one result, and each result names the indexes that found it. Pages and the count are of this merged list; to merge, every result's link is fetched, so many results over several indexes take longer." }
                 li { "An index that fails shows a notice; the others' results still show. Each index filters types with its own app list." }
+            }
+
+            h2 { "Top sites" }
+            ul {
+                li {
+                    a {
+                        href: link::top_hash(idx.as_deref()),
+                        onclick: move |e| on_top.call(e),
+                        "Top sites"
+                    }
+                    " (next to Search tips, and in the footer) lists the 100 websites on Freenet that the most other sites link to, directly or through linked sites (their PageRank), best first."
+                }
+                li { "Each shows its title (opening on your own node), FreeNames names, the start of its main page, how many of its pages are indexed, and its source repository when known." }
+                li { "With several indexes, each index's list is shown under its name. An index built before the list existed says so." }
             }
 
             h2 { "What is indexed" }
