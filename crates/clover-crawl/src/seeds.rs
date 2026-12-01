@@ -152,9 +152,10 @@ mod tests {
     fn repo_seed_file_loads() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../seeds.toml");
         let seeds = load(&path).unwrap();
-        assert_eq!(seeds.contracts.len(), 14);
+        assert_eq!(seeds.contracts.len(), 16);
         let has = |id: &str| seeds.contracts.iter().any(|c| c == id);
         assert!(has(&crate::extract::freenames::registry_id()));
+        assert!(has(&crate::extract::radica::directory_id()));
         for dir in crate::extract::freebird::directory_ids() {
             assert!(has(&dir), "{dir}");
         }

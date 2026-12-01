@@ -296,6 +296,7 @@ fn builtin_app(kind: &str) -> Result<Option<&'static str>> {
         c::WEBSITE => "website",
         c::FREEBIRD_DIRECTORY | c::FREEBIRD_FEED | c::FREEBIRD_INBOX => "freebird",
         c::RIVER_ROOM => "river",
+        c::RADICA_FEED | c::RADICA_LOG => "radica",
         c::ASOCIAL_STORE => "asocial",
         c::DELTA_SITE => "delta",
         c::FREENAMES_REGISTRY | c::FREENAMES_ZONE => "freenames",

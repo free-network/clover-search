@@ -1,0 +1,395 @@
+//! Radica (<https://github.com/scobru/radica>, MIT): social network on Freenet.
+//!
+//! Two contract kinds, both JSON (`contract/src/lib.rs`, `log-contract/src/lib.rs`):
+//! - one **feed** per persona, parameters = owner Ed25519 key (32 bytes) ‖ the app path:
+//!   profile, posts with their comments, the persona's follows;
+//! - named **logs** of signed entries, parameters `radica/<name>|<app path>`. The
+//!   `directory` log, where every persona says hello, is the main source of personas;
+//!   every other log (inboxes, chats, communities) only gives its entries' authors.
+//!
+//! Only the current generation of each contract (`ui/src/legacy.ts` `CURRENT`, Radica
+//! commit `da64dcc`) is crawled (user decision 2026-12-01): Radica's UI carries a persona's
+//! older feed forward to the current key when someone opens it.
+//!
+//! Signatures are not checked here: a feed is only read if its id is the feed id of the
+//! owner its state names, so the node validated it with Radica's contract, which checks
+//! every record.
+
+use std::collections::BTreeSet;
+use std::sync::LazyLock;
+
+use anyhow::{Context, bail};
+use freenet_stdlib::prelude::{ContractKey, Parameters};
+use serde::Deserialize;
+use std::collections::BTreeMap;
+
+use super::links::LinkSet;
+use super::{Discovered, Doc, DocKind, Extracted};
+
+/// The Radica web app; profiles and posts link into it.
+pub const WEBAPP_ID: &str = "Ex88TLL48HQPA6CuYQuhc2zKFjcEdUeHbreNBrfVL2Sw";
+
+/// The app path every feed and log is bound to (`ui/src/whoiam.ts` `RADICA_APP_PATH`).
+const APP_PATH: &str = "/v1/contract/web/Ex88TLL48HQPA6CuYQuhc2zKFjcEdUeHbreNBrfVL2Sw/";
+
+/// `CURRENT.feed` and `CURRENT.log` (hex BLAKE3 of the wasm).
+const FEED_CODE_HASH: &str = "e2809fdacbeeccd70a43a9651d6d59b8591a2d35ca0581ef709dd02f17a53367";
+const LOG_CODE_HASH: &str = "1435c72b0274a050c127e452cb84659516d025c29d2a605053ef1297563e956f";
+
+/// An article post's caption ends with this marker and the body's media hash
+/// (`ui/src/articles.ts` `ARTICLE_PREFIX`).
+const ARTICLE_PREFIX: &str = "radica-article:";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RadicaKind {
+    Feed,
+    Log,
+}
+
+fn b58_of_hex(h: &str) -> String {
+    bs58::encode(hex::decode(h).expect("code hash constant is hex")).into_string()
+}
+
+static FEED_B58: LazyLock<String> = LazyLock::new(|| b58_of_hex(FEED_CODE_HASH));
+static LOG_B58: LazyLock<String> = LazyLock::new(|| b58_of_hex(LOG_CODE_HASH));
+
+/// Base58 code hash of every Radica contract kind we read.
+pub fn code_hashes() -> [(RadicaKind, String); 2] {
+    [
+        (RadicaKind::Feed, FEED_B58.clone()),
+        (RadicaKind::Log, LOG_B58.clone()),
+    ]
+}
+
+/// The Radica contract kind with this base58 code hash, if any.
+pub fn kind_of(code_hash: &str) -> Option<RadicaKind> {
+    if code_hash == *FEED_B58 {
+        Some(RadicaKind::Feed)
+    } else if code_hash == *LOG_B58 {
+        Some(RadicaKind::Log)
+    } else {
+        None
+    }
+}
+
+fn instance_id(code_b58: &str, params: Vec<u8>) -> String {
+    ContractKey::from_params(code_b58, Parameters::from(params))
+        .expect("code hash constant is valid")
+        .encoded_contract_id()
+}
+
+/// The feed id of the persona with this hex public key, `None` if it is not 32 bytes of hex.
+pub fn feed_id(pubkey_hex: &str) -> Option<String> {
+    let mut params = hex::decode(pubkey_hex).ok().filter(|k| k.len() == 32)?;
+    params.extend_from_slice(APP_PATH.as_bytes());
+    Some(instance_id(&FEED_B58, params))
+}
+
+/// The id of the log named `name`.
+pub fn log_id(name: &str) -> String {
+    instance_id(&LOG_B58, format!("radica/{name}|{APP_PATH}").into_bytes())
+}
+
+/// The `directory` log: every persona's hello.
+pub fn directory_id() -> String {
+    log_id("directory")
+}
+
+fn profile_link(pk: &str) -> String {
+    format!("freenet:{WEBAPP_ID}/#user={pk}")
+}
+
+/// Radica's post permalink (`#post=<id>&author=<pubkey>`).
+pub fn post_link(pk: &str, post_id: &str) -> String {
+    format!("freenet:{WEBAPP_ID}/#post={post_id}&author={pk}")
+}
+
+// ---- wire types (trimmed from Radica, MIT) ----
+
+#[derive(Deserialize)]
+struct Profile {
+    #[serde(default)]
+    display_name: String,
+    #[serde(default)]
+    bio: String,
+}
+
+#[derive(Deserialize)]
+struct Comment {
+    author: String,
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    timestamp: u64,
+}
+
+#[derive(Deserialize)]
+struct Post {
+    id: String,
+    #[serde(default)]
+    caption: String,
+    #[serde(default)]
+    location: Option<String>,
+    #[serde(default)]
+    event_date: Option<String>,
+    #[serde(default)]
+    is_nsfw: bool,
+    #[serde(default)]
+    timestamp: u64,
+    #[serde(default)]
+    comments: BTreeMap<String, Comment>,
+}
+
+#[derive(Deserialize)]
+struct FeedState {
+    owner: String,
+    #[serde(default)]
+    profile: Option<Profile>,
+    #[serde(default)]
+    posts: BTreeMap<String, Post>,
+    #[serde(default)]
+    following: BTreeSet<String>,
+    #[serde(default)]
+    deleted: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct Entry {
+    author: String,
+}
+
+#[derive(Deserialize)]
+struct LogState {
+    #[serde(default)]
+    entries: BTreeMap<String, Entry>,
+}
+
+// ---- extractors ----
+
+/// The derived feeds of `authors` (confirmed links), skipping `own_id` and keys that are
+/// not 32 bytes of hex.
+fn add_feeds<'a>(out: &mut Extracted, own_id: &str, authors: impl IntoIterator<Item = &'a str>) {
+    let mut seen: BTreeSet<String> = out.discovered.iter().map(|d| d.id.clone()).collect();
+    seen.insert(own_id.to_owned());
+    for id in authors.into_iter().filter_map(feed_id) {
+        if seen.insert(id.clone()) {
+            out.discovered.push(Discovered {
+                id,
+                candidate: false,
+            });
+        } else if let Some(d) = out.discovered.iter_mut().find(|d| d.id == id) {
+            d.candidate = false;
+        }
+    }
+}
+
+/// Log state → each entry author's feed. Nothing is indexed.
+pub fn extract_log(id: &str, state: &[u8]) -> anyhow::Result<Extracted> {
+    let s: LogState = serde_json::from_slice(state).context("decoding Radica log state")?;
+    let mut out = Extracted::default();
+    add_feeds(&mut out, id, s.entries.values().map(|e| e.author.as_str()));
+    Ok(out)
+}
+
+/// A caption without its article marker line.
+fn caption_text(caption: &str) -> String {
+    caption
+        .lines()
+        .filter(|l| !l.trim_start().starts_with(ARTICLE_PREFIX))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Feed state at `feed_id` → the profile, one `Peep` per post (deleted ones left out) and
+/// one per comment, linking to the post. A post flagged `is_nsfw` and its comments are
+/// NSFW. `#noindex` in the bio marks every doc noindex. Follows and commenters give their
+/// feeds; captions, comments and the bio are scanned for links.
+pub fn extract_feed(feed_id: &str, state: &[u8]) -> anyhow::Result<Extracted> {
+    let s: FeedState = serde_json::from_slice(state).context("decoding Radica feed state")?;
+    let pk = s.owner.to_ascii_lowercase();
+    if self::feed_id(&pk).as_deref() != Some(feed_id) {
+        bail!("{feed_id} is not the Radica feed of its stated owner {pk:?}");
+    }
+    let noindex = s
+        .profile
+        .as_ref()
+        .is_some_and(|p| p.bio.to_ascii_lowercase().contains("#noindex"));
+    let name = s
+        .profile
+        .as_ref()
+        .map(|p| p.display_name.trim())
+        .filter(|n| !n.is_empty())
+        .map_or_else(|| format!("Persona {}", &pk[..8]), str::to_owned);
+
+    let mut links = LinkSet::new(feed_id);
+    let mut docs = Vec::new();
+    if let Some(p) = &s.profile {
+        links.scan(p.bio.as_bytes());
+        docs.push(Doc {
+            item_key: "profile".into(),
+            kind: DocKind::Profile,
+            title: name.clone(),
+            text: p.bio.clone(),
+            link: profile_link(&pk),
+            author: Some(pk.clone()),
+            ts: None,
+            noindex,
+            nsfw: false,
+        });
+    }
+    let mut commenters = BTreeSet::new();
+    for post in s.posts.values() {
+        if s.deleted.contains_key(&post.id) {
+            continue;
+        }
+        let link = post_link(&pk, &post.id);
+        let mut text = caption_text(&post.caption);
+        for extra in [&post.location, &post.event_date].into_iter().flatten() {
+            text.push('\n');
+            text.push_str(extra);
+        }
+        links.scan(text.as_bytes());
+        docs.push(Doc {
+            item_key: format!("post/{}", post.id),
+            kind: DocKind::Peep,
+            title: name.clone(),
+            text,
+            link: link.clone(),
+            author: Some(pk.clone()),
+            ts: Some(post.timestamp),
+            noindex,
+            nsfw: post.is_nsfw,
+        });
+        for (key, c) in &post.comments {
+            links.scan(c.text.as_bytes());
+            commenters.insert(c.author.to_ascii_lowercase());
+            docs.push(Doc {
+                item_key: format!("comment/{}/{key}", post.id),
+                kind: DocKind::Peep,
+                title: format!("Comment on {name}"),
+                text: c.text.clone(),
+                link: link.clone(),
+                author: Some(c.author.to_ascii_lowercase()),
+                ts: Some(c.timestamp),
+                noindex,
+                nsfw: post.is_nsfw,
+            });
+        }
+    }
+    let mut out = Extracted {
+        docs,
+        ..links.into_extracted()
+    };
+    add_feeds(
+        &mut out,
+        feed_id,
+        s.following.iter().chain(&commenters).map(String::as_str),
+    );
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALICE: &str = "357f237a0f63178b32ae40e6ebfca3f45edfc5fdfd20dacab46ab83385a1ba54";
+    const BOB: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+
+    fn feed(owner: &str) -> serde_json::Value {
+        serde_json::json!({
+            "owner": owner,
+            "profile": {"display_name": "Alice", "bio": "hi, see freenet:9y6dAXDaEwWqQN2K7DrLk2HKLNumkymZXgMGqKoUCBYm", "avatar_url": "", "updated_at": 1, "sig": "x"},
+            "posts": {
+                "p1": {"id": "p1", "author": owner, "category": "thought", "caption": "hello radica world", "timestamp": 5, "sig": "x",
+                       "comments": {format!("{BOB}:c1"): {"id": "c1", "post_id": "p1", "author": BOB, "text": "nice post", "timestamp": 6, "sig": "x"}}},
+                "p2": {"id": "p2", "author": owner, "category": "moment", "caption": "spicy\nradica-article:abcd", "is_nsfw": true, "timestamp": 7, "sig": "x"},
+                "p3": {"id": "p3", "author": owner, "category": "thought", "caption": "deleted", "timestamp": 8, "sig": "x"}
+            },
+            "following": [BOB],
+            "deleted": {"p3": {"sig": "x"}}
+        })
+    }
+
+    #[test]
+    fn ids_match_radica() {
+        // Checked against the network (2026-12-01): both exist, under these code hashes.
+        assert_eq!(
+            directory_id(),
+            "B9yiawF7J2p7tPoRDickzgRFxFafeZHtkaGCgJBJQYZ7"
+        );
+        assert_eq!(
+            feed_id(ALICE).unwrap(),
+            "5WJxqQyWJeJPpYSzPrmgSvDhHVoTGQphsbmMmT8D5J9M"
+        );
+        // The directory log and a feed, as Radica's UI derives them.
+        assert_eq!(kind_of(&FEED_B58), Some(RadicaKind::Feed));
+        assert_eq!(kind_of(&LOG_B58), Some(RadicaKind::Log));
+        assert!(feed_id("abc").is_none());
+        assert_ne!(feed_id(ALICE), feed_id(BOB));
+        assert_ne!(directory_id(), log_id("handles"));
+    }
+
+    #[test]
+    fn feed_docs_and_links() {
+        let id = feed_id(ALICE).unwrap();
+        let state = serde_json::to_vec(&feed(ALICE)).unwrap();
+        let ex = extract_feed(&id, &state).unwrap();
+        let docs: Vec<(&str, &str, &str, bool)> = ex
+            .docs
+            .iter()
+            .map(|d| {
+                (
+                    d.item_key.as_str(),
+                    d.text.as_str(),
+                    d.link.as_str(),
+                    d.nsfw,
+                )
+            })
+            .collect();
+        let p1 = post_link(ALICE, "p1");
+        let p2 = post_link(ALICE, "p2");
+        assert_eq!(
+            docs,
+            [
+                (
+                    "profile",
+                    "hi, see freenet:9y6dAXDaEwWqQN2K7DrLk2HKLNumkymZXgMGqKoUCBYm",
+                    &*profile_link(ALICE),
+                    false
+                ),
+                ("post/p1", "hello radica world", &*p1, false),
+                (&*format!("comment/p1/{BOB}:c1"), "nice post", &*p1, false),
+                ("post/p2", "spicy", &*p2, true),
+            ]
+        );
+        assert_eq!(p1, format!("freenet:{WEBAPP_ID}/#post=p1&author={ALICE}"));
+        assert_eq!(ex.docs[1].title, "Alice");
+        assert_eq!(ex.docs[2].author.as_deref(), Some(BOB));
+        let found: Vec<&str> = ex.discovered.iter().map(|d| d.id.as_str()).collect();
+        assert!(found.contains(&"9y6dAXDaEwWqQN2K7DrLk2HKLNumkymZXgMGqKoUCBYm"));
+        assert!(found.contains(&feed_id(BOB).unwrap().as_str()));
+        assert!(!found.contains(&id.as_str()));
+    }
+
+    #[test]
+    fn a_feed_must_be_its_owners() {
+        let state = serde_json::to_vec(&feed(ALICE)).unwrap();
+        assert!(extract_feed(&feed_id(BOB).unwrap(), &state).is_err());
+    }
+
+    #[test]
+    fn log_authors_become_feeds() {
+        let state = serde_json::json!({"entries": {
+            format!("{ALICE}:1"): {"author": ALICE, "id": "1", "ts": 1, "body": "{}", "sig": "x"},
+            format!("{BOB}:1"): {"author": BOB, "id": "1", "ts": 1, "body": "{}", "sig": "x"},
+            "bad:1": {"author": "bad", "id": "1", "ts": 1, "body": "{}", "sig": "x"}
+        }});
+        let ex = extract_log(&directory_id(), &serde_json::to_vec(&state).unwrap()).unwrap();
+        let found: BTreeSet<String> = ex.discovered.into_iter().map(|d| d.id).collect();
+        assert_eq!(
+            found,
+            BTreeSet::from([feed_id(ALICE).unwrap(), feed_id(BOB).unwrap()])
+        );
+        assert!(ex.docs.is_empty());
+    }
+}

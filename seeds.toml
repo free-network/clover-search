@@ -72,6 +72,16 @@ found_in = "derived: asocial records contract code hash + directory_parameters(\
 
 # River rooms by owner verifying key: the room id is derived from the owner and the room
 # code hash the River pointer currently names; the room is enqueued as a seed.
+[[contract]]
+id = "Ex88TLL48HQPA6CuYQuhc2zKFjcEdUeHbreNBrfVL2Sw"
+what = "Radica web app"
+found_in = "Radica README.md"
+
+[[contract]]
+id = "B9yiawF7J2p7tPoRDickzgRFxFafeZHtkaGCgJBJQYZ7"
+what = "Radica directory log (every persona's hello -> feeds)"
+found_in = "derived: Radica log code hash + radica/directory|<app path> (extract::radica::directory_id)"
+
 [[river_room]]
 owner = "4uNUKFzZQCnzo4K2ecZ16cMsYEEfoaRS35z6exEsbvm4"
 what = "River Official room (name and description only)"

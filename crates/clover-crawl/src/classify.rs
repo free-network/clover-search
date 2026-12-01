@@ -6,6 +6,7 @@ use std::sync::LazyLock;
 use anyhow::{Result, bail};
 
 use crate::extract::freebird::{self, FreebirdKind};
+use crate::extract::radica::{self, RadicaKind};
 use crate::extract::{asocial, atlas, delta, freenames, river, website};
 use crate::store::App;
 
@@ -26,6 +27,7 @@ pub enum Kind {
     FreenamesRegistry,
     FreenamesZone,
     Freebird(FreebirdKind),
+    Radica(RadicaKind),
     /// An asocial record store (one code hash; which store comes from the parameters).
     Asocial,
     RiverRoom,
@@ -44,6 +46,8 @@ pub const FREENAMES_ZONE: &str = "freenames-zone";
 pub const FREEBIRD_DIRECTORY: &str = "freebird-directory";
 pub const FREEBIRD_FEED: &str = "freebird-feed";
 pub const FREEBIRD_INBOX: &str = "freebird-inbox";
+pub const RADICA_FEED: &str = "radica-feed";
+pub const RADICA_LOG: &str = "radica-log";
 pub const ASOCIAL_STORE: &str = "asocial-store";
 pub const RIVER_ROOM: &str = "river-room";
 pub const ATLAS_INDEX: &str = "atlas-index";
@@ -54,7 +58,7 @@ pub const UNKNOWN: &str = "unknown";
 /// when classification changes (a new kind, a new known code hash, a changed rule): every
 /// processed contract is then re-classified and re-extracted from its stored state and
 /// parameters, with no network GET (DESIGN.md §3, "Processor versions").
-pub const CLASSIFY_VERSION: u32 = 1;
+pub const CLASSIFY_VERSION: u32 = 2;
 
 // One version per extractor kind, below. Each covers the extractor module and its part of
 // `Crawler::extract` / `Crawler::apply` (crawl.rs); `extract/links.rs` and the link
@@ -85,6 +89,10 @@ pub const FREEBIRD_DIRECTORY_VERSION: u32 = 1;
 pub const FREEBIRD_FEED_VERSION: u32 = 1;
 /// `freebird::extract_inbox`. Bump when this extractor's output changes.
 pub const FREEBIRD_INBOX_VERSION: u32 = 1;
+/// `radica::extract_feed`. Bump when this extractor's output changes.
+pub const RADICA_FEED_VERSION: u32 = 1;
+/// `radica::extract_log`. Bump when this extractor's output changes.
+pub const RADICA_LOG_VERSION: u32 = 1;
 /// `extract/asocial.rs`. Bump when this extractor's output changes.
 pub const ASOCIAL_STORE_VERSION: u32 = 1;
 /// `river::extract_room`. Bump when this extractor's output changes.
@@ -110,6 +118,8 @@ pub fn extractor_version(kind: &str) -> Result<u32> {
         FREEBIRD_DIRECTORY => FREEBIRD_DIRECTORY_VERSION,
         FREEBIRD_FEED => FREEBIRD_FEED_VERSION,
         FREEBIRD_INBOX => FREEBIRD_INBOX_VERSION,
+        RADICA_FEED => RADICA_FEED_VERSION,
+        RADICA_LOG => RADICA_LOG_VERSION,
         ASOCIAL_STORE => ASOCIAL_STORE_VERSION,
         RIVER_ROOM => RIVER_ROOM_VERSION,
         ATLAS_INDEX => ATLAS_INDEX_VERSION,
@@ -154,6 +164,8 @@ impl Kind {
             Kind::Freebird(FreebirdKind::Directory(_)) => FREEBIRD_DIRECTORY,
             Kind::Freebird(FreebirdKind::Feed(_)) => FREEBIRD_FEED,
             Kind::Freebird(FreebirdKind::Inbox(_)) => FREEBIRD_INBOX,
+            Kind::Radica(RadicaKind::Feed) => RADICA_FEED,
+            Kind::Radica(RadicaKind::Log) => RADICA_LOG,
             Kind::Asocial => ASOCIAL_STORE,
             Kind::RiverRoom => RIVER_ROOM,
             Kind::AtlasIndex => ATLAS_INDEX,
@@ -225,6 +237,9 @@ pub fn classify(
     }
     if let Some(kind) = freebird::kind_of(code_hash) {
         return Ok(Kind::Freebird(kind));
+    }
+    if let Some(kind) = radica::kind_of(code_hash) {
+        return Ok(Kind::Radica(kind));
     }
     if asocial::is_records(code_hash) {
         return Ok(Kind::Asocial);
@@ -312,6 +327,9 @@ mod tests {
         assert_eq!(c("X", &asocial::records_code_hash(), &web), Kind::Asocial);
         for (fb, hash) in freebird::code_hashes() {
             assert_eq!(c("X", &hash, &web), Kind::Freebird(fb));
+        }
+        for (k, hash) in radica::code_hashes() {
+            assert_eq!(c("X", &hash, &web), Kind::Radica(k));
         }
         // Not resolved: the current hashes are unknown.
         let none_resolved = Resolved::default();

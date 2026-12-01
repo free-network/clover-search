@@ -76,7 +76,7 @@ fn step(kind: &Kind) -> u8 {
         Kind::AtlasIndex => 6,
         Kind::AppOwned { .. } | Kind::Unknown | Kind::DeltaSite => 7,
         // Needs only its own stored parameters.
-        Kind::Asocial => 7,
+        Kind::Asocial | Kind::Radica(_) => 7,
         Kind::RiverRoom => 8,
     }
 }

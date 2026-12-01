@@ -603,7 +603,7 @@ fn types_app_table_and_type_queries() {
     assert_eq!(report.n_type_terms, 7);
     assert_eq!(manifest(&c).apps, apps);
     let head = head_of(&c, "freenet");
-    assert_eq!(head.docs[&f_ids[0]].app, Some(6));
+    assert_eq!(head.docs[&f_ids[0]].app, Some(BUILTIN_APPS.len() as u16));
     assert_eq!(head.docs[&g_ids[0]].app, None);
     let website = clover_index::type_term("website");
     assert_eq!(head_of(&c, &website).terms[&website].df, 3);
@@ -635,7 +635,10 @@ fn types_app_table_and_type_queries() {
     assert!(typed("type:river").is_empty(), "known, but no docs");
     assert!(!head.docs[&f_ids[0]].nsfw);
     assert_eq!(typed("type:nsfw"), ["freenet:E/peep"]);
-    assert_eq!(typed("freenet -type:website -type:app -type:nsfw "), [""; 0]);
+    assert_eq!(
+        typed("freenet -type:website -type:app -type:nsfw "),
+        [""; 0]
+    );
 
     let r = query_built(&c.out(), "type:nope freenet ", 1, NOW).unwrap();
     assert!(r.hits.is_empty());

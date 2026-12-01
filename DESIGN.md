@@ -310,6 +310,8 @@ How it is implemented:
 | **freebird feed** | One doc per peep (`PostV1.content`, time, author), one per profile (`ProfileV1`) | Follows (`FollowsV1`) turn into the followed authors' feed and inbox keys. A reply's `in_reply_to.author` turns into that author's feed. Links in peep text |
 | **freebird inbox** | Nothing | Each reply's `PostRef.author` becomes a feed key |
 | **freebird directory** | Nothing | Each listing's `author` becomes feed and inbox keys. This is the main source of Freebird authors |
+| **radica feed** | One `Profile` (display name, bio; link `#user=<key>`), one `Peep` per post (caption without the article marker line, location, event date; time) and one per comment (by its own author), both linking to Radica's permalink `#post=<id>&author=<key>`. Deleted posts left out. `is_nsfw` posts and their comments are NSFW. `#noindex` in the bio marks every doc noindex. Only read if the id is the feed of the owner the state names (owner key ‖ app path), so the node checked every signature | Follows and commenters → their feeds. Links in captions, comments, bio |
+| **radica log** | Nothing | Every entry's author → that persona's feed. The `directory` log (seeded) lists every persona that said hello |
 | **freenames registry** | Nothing | Every claimed or pinned name's owner (the winning claim: lowest proof hash, pins first) → that persona's zone contract |
 | **freenames zone** | Nothing (records become **aliases**: the name `owner-name/record` is attached to the target contract and indexed with its docs) | Every record target. `freenet:<name>[/sub]` links in any content are resolved through the registry and zones |
 | **atlas index** | Nothing (Atlas's own summaries are not ours to republish) | Every entry's contract id; `app:river/<owner>` → room, `app:delta/<prefix>` → Delta site |
@@ -944,6 +946,15 @@ NFKC, and the English Snowball stemmer applied to every pure-ASCII token, with
 no language detection. This keeps docs and queries in agreement. Prefix
 search works on these terms (§5, §6); fuzzy matching comes later.
 
+### NSFW
+
+A doc its source flags as not safe for work (so far: Radica's `is_nsfw` posts and their
+comments) has type `nsfw` (user decision 2026-12-01): `processed.docs.nsfw`, then
+`DocInputs::nsfw`, carried on the wire as an optional `nsfw` column of the doc tables (the
+positions of the flagged docs; readers that predate it ignore it, so no format bump), and
+a `type:nsfw` term. The UI hides NSFW results unless "Show NSFW results" is on in the
+settings (it adds `-type:nsfw` to every query); shown ones carry an NSFW badge.
+
 ### Top sites
 
 The build ranks every website with at least 30 words of indexed text by link-graph
@@ -1457,6 +1468,11 @@ merging them (the simpler of the two options the user offered).
 A site needs 30 words of indexed text to be listed (user request 2026-12-01): links are
 found by scanning text, so a `<script src>` counts like an `<a href>`, and a shared nav
 script every page of a series includes otherwise ranked #2.
+
+**Radica (2026-12-01, user decisions).** Radica feeds and logs are crawled, current
+generation only (Radica's UI carries older feeds forward): posts, profiles and comments
+are indexed, linked by Radica's own permalinks; logs only lead to feeds. Posts the
+author flags `is_nsfw` get the new `nsfw` type and are hidden by default (§6 "NSFW").
 
 ## 12. Index v6 (as implemented, user decision 2026-11-30)
 

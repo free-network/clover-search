@@ -7,6 +7,7 @@ pub mod atlas;
 pub mod delta;
 pub mod freebird;
 pub mod freenames;
+pub mod radica;
 
 use serde::{Deserialize, Serialize};
 

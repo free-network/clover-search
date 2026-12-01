@@ -18,6 +18,7 @@ use freenet_migrate::pointer::PointerFloor;
 use crate::blobs::{self, Blobs};
 use crate::classify::{self, Kind, Resolved, Versions, classify};
 use crate::extract::freebird::{self, FreebirdKind};
+use crate::extract::radica::{self, RadicaKind};
 use crate::extract::{
     Alias, Discovered, Doc, Extracted, asocial, atlas, delta, freenames, generic, links, river,
     unknown, website,
@@ -294,6 +295,8 @@ pub(crate) fn extract_pure(
             )
         }
         Kind::AtlasIndex => Some(atlas::read_index(state).map(Raw::AtlasIndex)),
+        Kind::Radica(RadicaKind::Feed) => plain(radica::extract_feed(id, state)),
+        Kind::Radica(RadicaKind::Log) => plain(radica::extract_log(id, state)),
         Kind::Asocial => plain(asocial::extract(id, state, params)),
         Kind::DeltaSite => plain(delta::extract_site(id, code_hash, state)),
         Kind::Website => plain(website::extract(id, state, render)),
@@ -1186,6 +1189,7 @@ impl<'a> Crawler<'a> {
                 self.atlas_index(id, index, current)?
             }
             Kind::Asocial
+            | Kind::Radica(_)
             | Kind::DeltaSite
             | Kind::Website
             | Kind::Unknown
@@ -2047,6 +2051,9 @@ mod tests {
     }
 
     /// `(kind, classify version, extractor version)` recorded for `id`.
+    /// The current classifier version.
+    const C: u32 = classify::CLASSIFY_VERSION;
+
     fn versions_of(e: &Env, id: &str) -> (String, u32, u32) {
         let (_, kind, cv, ev) = e
             .store
@@ -2091,8 +2098,8 @@ mod tests {
             .insert(a.clone(), Some(b"{\"post\": \"world\"}".to_vec()));
         node.code_hashes.insert(a.clone(), "APP".into());
         e.crawl(node).await;
-        assert_eq!(versions_of(e, &u), ("unknown".into(), 1, 1));
-        assert_eq!(versions_of(e, &a), ("app-owned".into(), 1, 1));
+        assert_eq!(versions_of(e, &u), ("unknown".into(), C, 1));
+        assert_eq!(versions_of(e, &a), ("app-owned".into(), C, 1));
         (u, a)
     }
 
@@ -2115,8 +2122,8 @@ mod tests {
         .await
         .unwrap();
         assert_eq!((stats.redone, stats.redo_failed), (1, 0));
-        assert_eq!(versions_of(&e, &u), ("unknown".into(), 1, 2));
-        assert_eq!(versions_of(&e, &a), ("app-owned".into(), 1, 1));
+        assert_eq!(versions_of(&e, &u), ("unknown".into(), C, 2));
+        assert_eq!(versions_of(&e, &a), ("app-owned".into(), C, 1));
         let calls = node.calls.borrow().clone();
         assert!(
             calls.iter().all(|(i, _)| POINTERS.contains(&i.as_str())),
@@ -2159,8 +2166,8 @@ mod tests {
         // Up to date: only the pointers (always processed).
         assert_eq!(run(&mut e, Versions::CURRENT).processed, POINTER_GETS);
         assert_eq!(run(&mut e, UNKNOWN_BUMPED).processed, POINTER_GETS + 1);
-        assert_eq!(versions_of(&e, &u), ("unknown".into(), 1, 2));
-        assert_eq!(versions_of(&e, &a), ("app-owned".into(), 1, 1));
+        assert_eq!(versions_of(&e, &u), ("unknown".into(), C, 2));
+        assert_eq!(versions_of(&e, &a), ("app-owned".into(), C, 1));
     }
 
     #[tokio::test]
@@ -2177,7 +2184,7 @@ mod tests {
         };
         c.handle(due, Ok(Some(fetched))).unwrap();
         assert_eq!((c.stats.fetched, c.stats.unchanged), (1, 0));
-        assert_eq!(versions_of(&e, &u), ("unknown".into(), 1, 2));
+        assert_eq!(versions_of(&e, &u), ("unknown".into(), C, 2));
     }
 
     #[tokio::test]
@@ -2198,8 +2205,8 @@ mod tests {
             .unwrap();
         // Every contract is re-classified (u and a; the site has no stored state).
         assert_eq!(stats.redone, 2);
-        assert_eq!(versions_of(&e, &u), ("app-owned".into(), 2, 1));
-        assert_eq!(versions_of(&e, &a), ("app-owned".into(), 2, 1));
+        assert_eq!(versions_of(&e, &u), ("app-owned".into(), C + 1, 1));
+        assert_eq!(versions_of(&e, &a), ("app-owned".into(), C + 1, 1));
         assert!(
             node.calls
                 .borrow()
