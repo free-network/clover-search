@@ -1650,7 +1650,7 @@ changed since its last render goes first; failures back off like fetches.
 |---|---|
 | Same page (`index.html` ↔ landing view, a page path ↔ its view) | The render replaces the static doc under the same `item_key`; the static meta description is prepended; static `noindex` / `robots.txt` always win. |
 | Static pages the render didn't reach | Kept. |
-| Views only the render has (`#` routes, clicked states) | Own `page` docs, `item_key` `render:<route>[@<n>]`, link to the route. A view whose text duplicates another doc is dropped. |
+| Views only the render has (`#` routes, clicked states) | Own `page` docs, `item_key` `render:<route>[@<n>]`, link to the route. A view whose text duplicates another doc is dropped. The UI shows pages of one index with the same link and title (a route's clicked states) as one result, the best-ranked (user decision 2026-12-01). |
 | Render missing, failed or older than the site's state | The last good render is still used and the site is re-rendered first; with no render at all, static docs only (logged). |
 | Contract links / discovery | Union (rendered text and links are scanned like any content). |
 | Code-host (GitHub) source links | Static only (`index.html` and the js/wasm it references): rendered text contains user content. |

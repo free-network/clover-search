@@ -22,7 +22,9 @@
 //! normalized score and the metadata of the index that gave it, and recording
 //! every index that found it. Hits of one index are never merged: they are
 //! distinct docs, even when they share a link (every record of an app without
-//! source links to the app's site root). Order: normalized score, then the number of indexes that found
+//! source links to the app's site root), except pages with the same link and title:
+//! the clicked states of one rendered view (DESIGN §13) are one result, the
+//! best-ranked. Order: normalized score, then the number of indexes that found
 //! the link, then the rank within the index that gave the score, then
 //! trust-list order.
 //!
@@ -266,7 +268,13 @@ pub fn merge(per_index: &[(&[Hit], f32)]) -> Vec<MergedHit> {
         }
     }
     for (i, &(hits, top)) in per_index.iter().enumerate() {
+        let mut pages = std::collections::HashSet::new();
         for (rank, h) in hits.iter().enumerate() {
+            if let Some(m) = h.meta.as_ref().filter(|m| m.kind == clover_index::DocKind::Page)
+                && !pages.insert((link_key(&m.link), m.title.clone()))
+            {
+                continue;
+            }
             let score = if top > 0.0 && top.is_finite() {
                 h.score / top
             } else {
@@ -488,19 +496,44 @@ mod tests {
     #[test]
     fn hits_of_one_index_sharing_a_link_stay_separate() {
         let root = format!("freenet:{A}/");
+        // App records (pages with the same link and title would be one result).
+        let record = |title: &str, score: f32| {
+            let mut h = hit(&root, title, score);
+            h.meta.as_mut().unwrap().kind = DocKind::App;
+            h
+        };
         let one = [
-            hit(&root, "Post one", 3.0),
-            hit(&root, "Post two", 2.0),
-            hit(&root, "Post two", 1.0),
+            record("Post one", 3.0),
+            record("Post two", 2.0),
+            record("Post two", 1.0),
         ];
         let merged = mrg(&[&one]);
         assert_eq!(merged.len(), 3);
         let keys: std::collections::HashSet<_> = merged.iter().map(|m| m.key.clone()).collect();
         assert_eq!(keys.len(), 3, "render keys stay unique");
-        let other = [hit(&root, "Post one", 1.0)];
+        let other = [record("Post one", 1.0)];
         let merged = mrg(&[&one, &other]);
         assert_eq!(merged.len(), 3);
         assert_eq!(merged[0].found_by, vec![0, 1]);
+    }
+
+    #[test]
+    fn pages_of_one_index_with_the_same_link_and_title_are_one_result() {
+        let root = format!("freenet:{A}/");
+        let mut app = hit(&root, "Post", 0.5);
+        app.meta.as_mut().unwrap().kind = DocKind::App;
+        let one = [
+            hit(&root, "BaroShare", 3.0),
+            hit(&root, "BaroShare", 2.0),
+            hit(&root, "Other view", 1.5),
+            app.clone(),
+            app,
+        ];
+        let merged = mrg(&[&one]);
+        assert_eq!(
+            view(&merged).iter().map(|v| (v.0, v.1)).collect::<Vec<_>>(),
+            [("BaroShare", 1.0), ("Other view", 0.5), ("Post", 0.5 / 3.0), ("Post", 0.5 / 3.0)]
+        );
     }
 
     #[test]
