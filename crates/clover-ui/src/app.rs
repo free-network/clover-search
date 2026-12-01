@@ -1036,6 +1036,7 @@ fn object_url(bytes: &[u8], mime: &str) -> Result<String, String> {
 fn MediaPreview(preview: Preview, title: String) -> Element {
     let node = use_context::<Rc<Node>>();
     let mut load = use_signal(|| Load::Idle);
+    let mut expanded = use_signal(|| false);
     let (w, h) = preview::box_size(preview.width, preview.height);
     let cells = preview::cells(&preview.blurhash);
     let (contract, mime) = (preview.contract.clone(), preview.mime.clone());
@@ -1068,7 +1069,29 @@ fn MediaPreview(preview: Preview, title: String) -> Element {
     rsx! {
         div { class: "preview", style: "width: {w}px; height: {h}px;",
             match load() {
-                Load::Shown(url) => rsx! { img { src: "{url}", alt: "{title}", width: "{w}", height: "{h}" } },
+                Load::Shown(url) => rsx! {
+                    button {
+                        class: "preview-open",
+                        r#type: "button",
+                        title: "View full size",
+                        onclick: move |_| expanded.set(true),
+                        img { src: "{url}", alt: "{title}", width: "{w}", height: "{h}" }
+                    }
+                    if expanded() {
+                        // Full-size view: a click anywhere or Escape closes it.
+                        div {
+                            class: "lightbox",
+                            role: "dialog",
+                            aria_modal: "true",
+                            aria_label: "{title}",
+                            tabindex: "-1",
+                            onmounted: move |e| async move { _ = e.set_focus(true).await; },
+                            onclick: move |_| expanded.set(false),
+                            onkeydown: move |e| if e.key() == Key::Escape { expanded.set(false) },
+                            img { src: "{url}", alt: "{title}" }
+                        }
+                    }
+                },
                 state => rsx! {
                     if let Some(cells) = cells {
                         div { class: "blur", style: "grid-template-columns: repeat({cols}, 1fr);", aria_hidden: "true",
