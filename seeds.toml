@@ -37,7 +37,7 @@ found_in = "node home page, Freebird"
 
 [[contract]]
 id = "8nXH9SDHE28yPVbudRJDnf3mJi1AFZeV9EYGsqeya1Nv"
-what = "Freebird web app"
+what = "Freebird web app (repo given by the user)"
 found_in = "Freebird common/src/attestation.rs"
 
 [[contract]]
@@ -140,12 +140,12 @@ what = "River web container"
 [[source]]
 contract = "8nXH9SDHE28yPVbudRJDnf3mJi1AFZeV9EYGsqeya1Nv"
 repo = "https://github.com/skandragon/freenet-freebird"
-what = "Freebird web app"
+what = "Freebird web app (repo given by the user)"
 
 [[source]]
 contract = "CDC7PTxNxfaNnJ3RJs8UrNHTScpT2NTujhvUiwirVejE"
 repo = "https://github.com/scobru/freenames"
-what = "FreeNames site"
+what = "FreeNames site (repo given by the user)"
 
 [[source]]
 contract = "771DvtPMwt2PumPyrFvsz7fpvU1gogcmb5qtS1yYEEH9"
