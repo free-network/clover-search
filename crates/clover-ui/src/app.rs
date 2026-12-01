@@ -506,7 +506,7 @@ pub fn App() -> Element {
                     span { "clo" span { class: "accent", "ver" } "-se" span { class: "accent-green", "arch" } }
                 }
                 if home {
-                    p { class: "tagline", "Full-text search for Freenet, answered by your own node." }
+                    p { class: "tagline", "everything from everywhere, constantly expanding" }
                 }
                 form { class: "search", role: "search", onsubmit: submit,
                     label { r#for: "q", class: "visually-hidden", "Search Freenet" }
@@ -1420,6 +1420,17 @@ fn Footer(
                     rel: "noopener noreferrer",
                     "Source on GitHub"
                 }
+            }
+            p {
+                "Bug reports: "
+                a {
+                    href: "https://github.com/free-network/clover-search/issues",
+                    target: "_blank",
+                    rel: "noopener noreferrer",
+                    "GitHub issues"
+                }
+                " or Freemail to "
+                code { "656oPP4XWZiuGKr3QLCcWn61pJWeVDtVXjK27X446437" }
             }
             if others > 0 {
                 p { {format!("Also searching {others} other index{}.", if others == 1 { "" } else { "es" })} }
