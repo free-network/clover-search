@@ -237,6 +237,9 @@ enum Command {
         /// Stop when nothing is due.
         #[arg(long)]
         once: bool,
+        /// Render only this site now and print the render as JSON (nothing is stored).
+        #[arg(long)]
+        site: Option<String>,
     },
     /// Create a new signing key file for `clover-search publish`.
     Keygen { path: PathBuf },
@@ -526,7 +529,9 @@ async fn seed(node: &NodeArgs, build_db: &Path, grace: Duration, refresh: Durati
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+            // chromiumoxide warns about every CDP event of a newer Chromium it can't parse.
+            EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| EnvFilter::new("info,chromiumoxide::handler=error")),
         )
         .init();
     // `.env` (gitignored) may hold GITHUB_TOKEN; real environment variables win.
@@ -714,6 +719,7 @@ async fn main() -> Result<()> {
             max_views,
             max_time,
             once,
+            site,
         } => {
             use clover_crawl::render;
             let opts = render::Options {
@@ -727,6 +733,15 @@ async fn main() -> Result<()> {
                 skip: skip.iter().cloned().collect(),
                 once: *once,
             };
+            if let Some(site) = site {
+                let site = seeds::parse_id(site)?;
+                let driver = clover_render::driver::Driver::launch(opts.chrome.as_deref()).await?;
+                let origin = render::node_origin(&opts.node)?;
+                let result = driver.render(&origin, &site, &opts.limits).await;
+                driver.close().await?;
+                println!("{}", serde_json::to_string_pretty(&result?)?);
+                return Ok(());
+            }
             let mut store = open_store(&cli)?;
             let stats = render::run(&mut store, &open_blobs(&cli)?, &opts).await?;
             println!("{stats:?}");
