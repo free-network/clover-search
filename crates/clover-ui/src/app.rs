@@ -1,31 +1,34 @@
 //! The page: search box with autocomplete, results with numbered pages, index
 //! settings, footer (DESIGN §6 "Look", "Several indexes", "Prefix search",
 //! "Types", "Paging"), the search tips page (`#help`) and the top sites page
-//! (`#top`, DESIGN §6 "Top sites"). Every index in the trust list is searched (each
+//! (`#top`, DESIGN §6 "Top sites"), and media previews loaded on click (§6 "Media"). Every index in the trust list is searched (each
 //! expands the last word with its own prefix shards and filters `type:` with
 //! its own app table); word suggestions come from the built-in index only.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::str::FromStr;
 
 use clover_index::{
-    BUILTIN_APPS, DocKind, EXPAND_TOP, Manifest, SNIPPET_CHARS, TopSite, highlight, known_types,
-    page_range, parse_query, query_prefix, remove_type, snippet_window, tokenize_query,
-    type_prefix,
+    BUILTIN_APPS, DocKind, EXPAND_TOP, Manifest, Preview, SNIPPET_CHARS, TopSite, highlight,
+    known_types, page_range, parse_query, query_prefix, remove_type, snippet_window,
+    tokenize_query, type_prefix,
 };
 use dioxus::prelude::*;
 use ed25519_dalek::VerifyingKey;
+use freenet_stdlib::prelude::ContractInstanceId;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::JsValue;
 use wasm_bindgen::prelude::Closure;
 
 use crate::config::{CHUNK_CODE_HASH, PUBLISHER_VK, SHARD_CODE_HASH};
-use crate::engine::{Engine, Mode, SearchError, Stage};
+use crate::engine::{Engine, Fetch, Mode, SearchError, Stage};
 use crate::link::{self, Target};
 use crate::multi::{self, MergedHit, Search, TopList};
 use crate::node::Node;
 use crate::pager::page_items;
+use crate::preview;
 use crate::progress::Bar;
 use crate::suggest::{
     DEBOUNCE_MS, KeyOutcome, LISTBOX_ID, Nav, Suggestions, apply_choice, option_id,
@@ -88,6 +91,8 @@ pub fn App() -> Element {
             .expect("CLOVER_PUBLISHER_VK is not a valid ed25519 public key");
         Rc::new(Engines::default())
     });
+    // Media previews fetch their file from the same node.
+    use_context_provider(|| engines.node.clone());
 
     let initial_hash = use_hook(|| current_hash().unwrap_or_default());
     let initial = use_hook(|| link::hash_query(&initial_hash).unwrap_or_default());
@@ -1005,6 +1010,84 @@ fn Pager(
 
 /// `found_by`: the names of the indexes that found it, empty if only one
 /// index is searched; `words`: the query words to highlight in the passage.
+/// A media preview's state: the blurred placeholder until clicked, then the file.
+#[derive(Clone, PartialEq)]
+enum Load {
+    Idle,
+    Loading,
+    Shown(String),
+    Failed(String),
+}
+
+/// `bytes` as a `blob:` URL of type `mime` (the node's CSP allows `blob:` images).
+fn object_url(bytes: &[u8], mime: &str) -> Result<String, String> {
+    let parts = js_sys::Array::of1(&js_sys::Uint8Array::from(bytes));
+    let opts = web_sys::BlobPropertyBag::new();
+    opts.set_type(mime);
+    let blob = web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &opts)
+        .map_err(|e| format!("{e:?}"))?;
+    web_sys::Url::create_object_url_with_blob(&blob).map_err(|e| format!("{e:?}"))
+}
+
+/// An image result's or post's preview: its BlurHash, blurred, until the user clicks to
+/// fetch the image from their node (nothing is fetched before; NSFW ones too).
+// ponytail: blob URLs are never revoked; a page holds few, add revoking on drop if not.
+#[component]
+fn MediaPreview(preview: Preview, title: String) -> Element {
+    let node = use_context::<Rc<Node>>();
+    let mut load = use_signal(|| Load::Idle);
+    let (w, h) = preview::box_size(preview.width, preview.height);
+    let cells = preview::cells(&preview.blurhash);
+    let (contract, mime) = (preview.contract.clone(), preview.mime.clone());
+    let fetch = move |_| {
+        if matches!(*load.peek(), Load::Loading | Load::Shown(_)) {
+            return;
+        }
+        load.set(Load::Loading);
+        let (node, contract, mime) = (node.clone(), contract.clone(), mime.clone());
+        spawn(async move {
+            let result = async {
+                let id = ContractInstanceId::from_str(&contract).map_err(|e| e.to_string())?;
+                let bytes = node.get("image", id).await?;
+                object_url(&bytes, &mime)
+            }
+            .await;
+            load.set(match result {
+                Ok(url) => Load::Shown(url),
+                Err(e) => Load::Failed(e),
+            });
+        });
+    };
+    let (cols, _) = preview::GRID;
+    rsx! {
+        div { class: "preview", style: "width: {w}px; height: {h}px;",
+            match load() {
+                Load::Shown(url) => rsx! { img { src: "{url}", alt: "{title}", width: "{w}", height: "{h}" } },
+                state => rsx! {
+                    if let Some(cells) = cells {
+                        div { class: "blur", style: "grid-template-columns: repeat({cols}, 1fr);", aria_hidden: "true",
+                            for (i, c) in cells.into_iter().enumerate() {
+                                span { key: "{i}", style: "background: rgb({c[0]}, {c[1]}, {c[2]});" }
+                            }
+                        }
+                    }
+                    button {
+                        class: "preview-load",
+                        r#type: "button",
+                        title: "Fetch this image from your Freenet node",
+                        onclick: fetch,
+                        match state {
+                            Load::Loading => "Loading…".to_owned(),
+                            Load::Failed(e) => format!("Failed ({e}). Retry"),
+                            _ => "Load image".to_owned(),
+                        }
+                    }
+                },
+            }
+        }
+    }
+}
+
 #[component]
 fn ResultItem(hit: MergedHit, found_by: Vec<String>, words: Vec<String>, now: u64) -> Element {
     let h = &hit.hit;
@@ -1044,6 +1127,11 @@ fn ResultItem(hit: MergedHit, found_by: Vec<String>, words: Vec<String>, now: u6
         format!("snippet-{:x}", hasher.finish())
     };
     let source = h.meta.as_ref().and_then(|m| m.source.clone());
+    let media = h
+        .meta
+        .as_ref()
+        .and_then(|m| m.preview.clone())
+        .filter(|p| preview::is_image(&p.mime));
     let aliases = h
         .meta
         .as_ref()
@@ -1053,7 +1141,10 @@ fn ResultItem(hit: MergedHit, found_by: Vec<String>, words: Vec<String>, now: u6
         li { class: "result",
             Clover { class: "bullet", stem: false }
             div { class: "result-body",
-                ResultTitle { title, link: h.link().map(str::to_owned) }
+                ResultTitle { title: title.clone(), link: h.link().map(str::to_owned) }
+                if let Some(p) = media {
+                    MediaPreview { preview: p, title: title.clone() }
+                }
                 if !snippet.is_empty() {
                     p { class: "snippet", id: "{snippet_id}",
                         for (i, (text, hit)) in snippet.into_iter().enumerate() {
@@ -1619,6 +1710,7 @@ fn Help(
                 li { "Several " code { "type:" } " are OR-ed: " {ex("type:peep type:room freenet")} ". A " code { "-type:" } " always wins: " {ex("type:asocial -type:peep")} "." }
                 li { code { "type:" } " alone lists every doc of that type, best first: " {ex("type:asocial")} ", " {ex("type:room")} "." }
                 li { "After " code { "type:" } " the suggestions list the types. Active filters show as chips under the box; × removes one." }
+                li { "Images, videos, audio and PDFs have type " code { "image" } ", " code { "video" } ", " code { "audio" } ", " code { "pdf" } " (posts with an image too): " {ex("type:image cat")} ". Images show blurred; click one to fetch it from your node." }
                 li { "Posts their authors mark not safe for work have type " code { "nsfw" } " and are hidden unless “Show NSFW results” is on in the settings (⚙), or you ask for " {ex("type:nsfw")} "." }
                 li { "The filter applies to every doc the words find, however many pages match. An unknown type shows a notice with the valid ones." }
             }

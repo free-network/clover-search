@@ -959,6 +959,20 @@ positions of the flagged docs; readers that predate it ignore it, so no format b
 a `type:nsfw` term. The UI hides NSFW results unless "Show NSFW results" is on in the
 settings (it adds `-type:nsfw` to every query); shown ones carry an NSFW badge.
 
+### Media
+
+Every contract's state is checked for being a media file by its magic bytes (`infer`;
+user decision 2026-12-01: every contract): images, video, audio, PDF. For images the
+crawler also decodes the size and a 4×3 BlurHash (~30 characters) and keeps them in
+`processed.media`; the index never holds a copy of the file. A contract that is nothing
+but a file (unknown, app-owned, Calliope image blobs) becomes one doc of it (`PNG image,
+800×600`); a doc can also preview another contract's file (Calliope posts their image's
+thumbnail). In the index: the doc's media type (`type:image`, `video`, `audio`, `pdf`) is
+an optional doc-table column like `nsfw`, and the preview (contract, MIME type, size,
+BlurHash) an optional `DocMeta.preview`; older readers ignore both. The UI draws the
+BlurHash blurred and fetches the image from the user's own node only when it is clicked
+(user decision: nothing is prefetched; NSFW results the same way), as a `blob:` URL.
+
 ### Top sites
 
 The build ranks every website with at least 30 words of indexed text by link-graph

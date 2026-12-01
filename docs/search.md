@@ -58,6 +58,13 @@ footer (`#help` in the address).
 * The filter applies to every doc the words find, so `type:peep freenet`
   finds every peep with `freenet`, however many pages of websites match too.
 
+### Media
+
+Contracts that are images, videos, audio or PDFs have the type `image`, `video`,
+`audio` or `pdf` (by their content, whatever app made them), and so do posts that
+show an image: `type:image cat`. Images show as a blurred preview; click it to fetch
+the image from your node (nothing is fetched before you click).
+
 ### NSFW
 
 Posts their authors mark not safe for work (Radica's NSFW flag), and everything on

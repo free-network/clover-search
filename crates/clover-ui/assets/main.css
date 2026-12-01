@@ -602,3 +602,14 @@ footer a { color: var(--green); }
   .button { padding: 0.6rem 0.9rem; }
   .result { padding: 0.8rem 0.8rem; column-gap: 0.55rem; }
 }
+
+/* ---- media previews (DESIGN §6 "Media"): blurred until clicked ---- */
+
+.preview { position: relative; margin: 0.4rem 0; border-radius: 6px; overflow: hidden; background: var(--card-border); }
+.preview img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.preview .blur { position: absolute; inset: -8px; display: grid; filter: blur(8px); }
+.preview-load {
+  position: absolute; inset: 0; width: 100%; border: 0; cursor: pointer;
+  background: rgba(0, 0, 0, 0.25); color: #fff; font: inherit; font-size: 0.8rem; font-weight: 600;
+}
+.preview-load:hover, .preview-load:focus-visible { background: rgba(0, 0, 0, 0.45); }
