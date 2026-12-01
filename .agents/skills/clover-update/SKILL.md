@@ -7,8 +7,11 @@ description: Update and operate the production clover-search deployment on incus
 
 Production runs in the incus container **`atlas:freenet-prod-mkg`** (remote
 `atlas` = `https://atlas.si.plan.ai:8443`). Its NixOS flake is
-`deploy/freenet-prod-mkg/` in this repo (also copied to `/etc/nixos` in the
-container). The test container `atlas:freenet-test-mkg` (Ubuntu) runs only a
+`nixosConfigurations.freenet-prod-mkg` in the public repo
+[free-network/nixos-infra](https://github.com/free-network/nixos-infra)
+(`hosts/freenet-prod-mkg/`), checked out locally at `~/free-network-nixos-infra`
+and cloned to `/etc/nixos` in the container. (Not `~/nixos-infra`: that is a
+clone of NixOS/infra.) The test container `atlas:freenet-test-mkg` (Ubuntu) runs only a
 Freenet node (`freenet service install --system`), no clover-search.
 
 ## What runs there
@@ -37,7 +40,7 @@ Build happens **locally** (user decision): the container has 4 GB RAM.
    `github:free-network/clover-search`).
 2. Update the lock and build the system closure:
    ```sh
-   cd deploy/freenet-prod-mkg
+   cd ~/free-network-nixos-infra && git pull
    nix flake update clover-search          # or `nix flake update` for nixpkgs too
    nix build .#nixosConfigurations.freenet-prod-mkg.config.system.build.toplevel -o /tmp/prod-system
    ```
@@ -56,12 +59,10 @@ Build happens **locally** (user decision): the container has 4 GB RAM.
    ```sh
    incus exec atlas:freenet-prod-mkg -- sh -c "nix-env -p /nix/var/nix/profiles/system --set $P && $P/bin/switch-to-configuration switch"
    ```
-5. Copy the changed flake files to the container's `/etc/nixos`
-   (`incus file push … --uid 0 --gid 0 --mode 0644`), commit them in the
-   container's git repo (`/etc/nixos` is a git repo on `main`; flakes only see
-   tracked files):
-   `incus exec atlas:freenet-prod-mkg -- sh -c 'cd /etc/nixos && git add -A && git commit -m "<what changed>"'`
-   and commit `deploy/freenet-prod-mkg/` (incl. `flake.lock`) here.
+5. Commit and push nixos-infra (`git commit -am "<what changed>" && git push`),
+   then update the container's checkout:
+   `incus exec atlas:freenet-prod-mkg -- git -C /etc/nixos pull --ff-only`
+   (the previous standalone `/etc/nixos` repo is kept at `/etc/nixos.pre-infra`).
 6. Verify (below).
 
 A new clover-search **index format** also needs the UI redeployed and a
