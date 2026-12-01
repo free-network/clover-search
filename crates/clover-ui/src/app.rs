@@ -1039,8 +1039,14 @@ fn MediaPreview(preview: Preview, title: String) -> Element {
     let (w, h) = preview::box_size(preview.width, preview.height);
     let cells = preview::cells(&preview.blurhash);
     let (contract, mime) = (preview.contract.clone(), preview.mime.clone());
+    let file = preview.file.clone();
     let fetch = move |_| {
         if matches!(*load.peek(), Load::Loading | Load::Shown(_)) {
+            return;
+        }
+        // A file inside a web container (Pixie): the node serves it at its own URL.
+        if let Some(file) = &file {
+            load.set(Load::Shown(format!("/v1/contract/web/{contract}/{file}")));
             return;
         }
         load.set(Load::Loading);

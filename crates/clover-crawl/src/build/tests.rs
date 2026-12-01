@@ -866,7 +866,7 @@ fn previews_reach_the_index() {
     Connection::open(c.db())
         .unwrap()
         .execute(
-            "INSERT INTO media VALUES ('IMG', 'image/png', 40, 20, 'LEHV6nWB2yk8pyo0adR*.7kCMdnj')",
+            "INSERT INTO media VALUES ('IMG', 'image/png', 40, 20, 'LEHV6nWB2yk8pyo0adR*.7kCMdnj', NULL)",
             [],
         )
         .unwrap();

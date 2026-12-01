@@ -7,6 +7,7 @@ use anyhow::{Result, bail};
 
 use crate::extract::calliope::{self, CalliopeKind};
 use crate::extract::freebird::{self, FreebirdKind};
+use crate::extract::pixie::{self, PixieKind};
 use crate::extract::radica::{self, RadicaKind};
 use crate::extract::{asocial, atlas, delta, freenames, river, website};
 use crate::store::App;
@@ -30,6 +31,7 @@ pub enum Kind {
     Freebird(FreebirdKind),
     Radica(RadicaKind),
     Calliope(CalliopeKind),
+    Pixie(PixieKind),
     /// An asocial record store (one code hash; which store comes from the parameters).
     Asocial,
     RiverRoom,
@@ -53,6 +55,9 @@ pub const RADICA_LOG: &str = "radica-log";
 pub const CALLIOPE_BOARD: &str = "calliope-board";
 pub const CALLIOPE_THREAD: &str = "calliope-thread";
 pub const CALLIOPE_BLOB: &str = "calliope-blob";
+pub const PIXIE_IMAGE: &str = "pixie-image";
+pub const PIXIE_SEALED: &str = "pixie-sealed";
+pub const PIXIE_ALBUM: &str = "pixie-album";
 pub const ASOCIAL_STORE: &str = "asocial-store";
 pub const RIVER_ROOM: &str = "river-room";
 pub const ATLAS_INDEX: &str = "atlas-index";
@@ -63,7 +68,7 @@ pub const UNKNOWN: &str = "unknown";
 /// when classification changes (a new kind, a new known code hash, a changed rule): every
 /// processed contract is then re-classified and re-extracted from its stored state and
 /// parameters, with no network GET (DESIGN.md §3, "Processor versions").
-pub const CLASSIFY_VERSION: u32 = 5;
+pub const CLASSIFY_VERSION: u32 = 6;
 
 // One version per extractor kind, below. Each covers the extractor module and its part of
 // `Crawler::extract` / `Crawler::apply` (crawl.rs); `extract/links.rs` and the link
@@ -104,6 +109,12 @@ pub const CALLIOPE_BOARD_VERSION: u32 = 1;
 pub const CALLIOPE_THREAD_VERSION: u32 = 1;
 /// Calliope images: nothing. Bump when this extractor's output changes.
 pub const CALLIOPE_BLOB_VERSION: u32 = 1;
+/// `pixie::extract_image`. Bump when this extractor's output changes.
+pub const PIXIE_IMAGE_VERSION: u32 = 1;
+/// Pixie encrypted images: nothing. Bump when this extractor's output changes.
+pub const PIXIE_SEALED_VERSION: u32 = 1;
+/// `pixie::extract_album`. Bump when this extractor's output changes.
+pub const PIXIE_ALBUM_VERSION: u32 = 1;
 /// `extract/asocial.rs`. Bump when this extractor's output changes.
 pub const ASOCIAL_STORE_VERSION: u32 = 1;
 /// `river::extract_room`. Bump when this extractor's output changes.
@@ -117,7 +128,7 @@ pub const DELTA_SITE_VERSION: u32 = 1;
 pub const UNKNOWN_VERSION: u32 = 1;
 
 /// Every kind's stored name.
-pub const KIND_NAMES: [&str; 20] = [
+pub const KIND_NAMES: [&str; 23] = [
     RIVER_POINTER,
     ATLAS_POINTER,
     DELTA_POINTER,
@@ -133,6 +144,9 @@ pub const KIND_NAMES: [&str; 20] = [
     CALLIOPE_BOARD,
     CALLIOPE_THREAD,
     CALLIOPE_BLOB,
+    PIXIE_IMAGE,
+    PIXIE_SEALED,
+    PIXIE_ALBUM,
     ASOCIAL_STORE,
     RIVER_ROOM,
     ATLAS_INDEX,
@@ -158,6 +172,9 @@ pub fn extractor_version(kind: &str) -> Result<u32> {
         CALLIOPE_BOARD => CALLIOPE_BOARD_VERSION,
         CALLIOPE_THREAD => CALLIOPE_THREAD_VERSION,
         CALLIOPE_BLOB => CALLIOPE_BLOB_VERSION,
+        PIXIE_IMAGE => PIXIE_IMAGE_VERSION,
+        PIXIE_SEALED => PIXIE_SEALED_VERSION,
+        PIXIE_ALBUM => PIXIE_ALBUM_VERSION,
         ASOCIAL_STORE => ASOCIAL_STORE_VERSION,
         RIVER_ROOM => RIVER_ROOM_VERSION,
         ATLAS_INDEX => ATLAS_INDEX_VERSION,
@@ -207,6 +224,9 @@ impl Kind {
             Kind::Calliope(CalliopeKind::Board) => CALLIOPE_BOARD,
             Kind::Calliope(CalliopeKind::Thread) => CALLIOPE_THREAD,
             Kind::Calliope(CalliopeKind::Blob) => CALLIOPE_BLOB,
+            Kind::Pixie(PixieKind::Image) => PIXIE_IMAGE,
+            Kind::Pixie(PixieKind::Sealed) => PIXIE_SEALED,
+            Kind::Pixie(PixieKind::Album) => PIXIE_ALBUM,
             Kind::Asocial => ASOCIAL_STORE,
             Kind::RiverRoom => RIVER_ROOM,
             Kind::AtlasIndex => ATLAS_INDEX,
@@ -284,6 +304,10 @@ pub fn classify(
     }
     if let Some(kind) = calliope::kind_of(code_hash) {
         return Ok(Kind::Calliope(kind));
+    }
+    // Before the web container layout, which Pixie's images and albums share.
+    if let Some(kind) = pixie::kind_of(code_hash) {
+        return Ok(Kind::Pixie(kind));
     }
     if asocial::is_records(code_hash) {
         return Ok(Kind::Asocial);
@@ -377,6 +401,9 @@ mod tests {
         }
         for (k, hash) in calliope::code_hashes() {
             assert_eq!(c("X", &hash, &web), Kind::Calliope(k));
+        }
+        for (k, hash) in pixie::code_hashes() {
+            assert_eq!(c("X", &hash, &web), Kind::Pixie(k));
         }
         // Not resolved: the current hashes are unknown.
         let none_resolved = Resolved::default();

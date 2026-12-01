@@ -16,6 +16,8 @@ pub struct MediaInfo {
     pub height: u32,
     /// Empty when unknown.
     pub blurhash: String,
+    /// The file inside the contract's web container, when the state is not the file.
+    pub file: Option<String>,
 }
 
 /// BlurHash components: enough for a recognizable blur, ~30 characters.
@@ -32,6 +34,7 @@ pub fn sniff(state: &[u8]) -> Option<MediaInfo> {
         width: 0,
         height: 0,
         blurhash: String::new(),
+        file: None,
     };
     if media == Media::Image {
         match image::load_from_memory(state) {

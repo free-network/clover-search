@@ -214,7 +214,8 @@ static PROCESSED_MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
                 mime TEXT NOT NULL,
                 width INTEGER NOT NULL,
                 height INTEGER NOT NULL,
-                blurhash TEXT NOT NULL
+                blurhash TEXT NOT NULL,
+                file TEXT
              ) WITHOUT ROWID;
              ALTER TABLE docs ADD COLUMN preview TEXT;",
         ),
@@ -968,8 +969,8 @@ impl Store {
         tx.execute("DELETE FROM media WHERE contract_id = ?1", [f.id])?;
         if let Some(m) = f.media {
             tx.execute(
-                "INSERT INTO media VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![f.id, m.mime, m.width, m.height, m.blurhash],
+                "INSERT INTO media VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![f.id, m.mime, m.width, m.height, m.blurhash, m.file],
             )?;
         }
         tx.execute("DELETE FROM app_reads WHERE site_id = ?1", [f.id])?;

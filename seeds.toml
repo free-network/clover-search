@@ -102,6 +102,11 @@ id = "GrFKhio9ZSDKrxHMMLi7qvWssyDyXAzbfJnP1Z3tiH1"
 what = "Calliope built-in board random"
 found_in = "derived: extract::calliope::seed_ids"
 
+[[contract]]
+id = "4NMu7hGUwBswEwQQKK4H7PVbucXq6d8ERKzRRWX5RDFD"
+what = "Pixie web app (image sharing)"
+found_in = "Pixie README.md"
+
 [[river_room]]
 owner = "4uNUKFzZQCnzo4K2ecZ16cMsYEEfoaRS35z6exEsbvm4"
 what = "River Official room (name and description only)"
@@ -156,3 +161,13 @@ what = "freenet.org (freenet-core open_link.rs and operations.rs name freenet/we
 contract = "BhhLhAiMAcZaSEJ31Zwri59D3F3E112DY6w3J51iLJT9"
 repo = "https://gitlab.com/porky11/asocial"
 what = "asocial portal"
+
+[[source]]
+contract = "Ex88TLL48HQPA6CuYQuhc2zKFjcEdUeHbreNBrfVL2Sw"
+repo = "https://github.com/scobru/radica"
+what = "Radica web app (repo given by the user)"
+
+[[source]]
+contract = "4NMu7hGUwBswEwQQKK4H7PVbucXq6d8ERKzRRWX5RDFD"
+repo = "https://github.com/holdmylatte/pixie"
+what = "Pixie web app (repo given by the user)"

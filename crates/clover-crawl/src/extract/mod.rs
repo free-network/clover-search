@@ -8,6 +8,7 @@ pub mod calliope;
 pub mod delta;
 pub mod freebird;
 pub mod freenames;
+pub mod pixie;
 pub mod radica;
 
 use serde::{Deserialize, Serialize};

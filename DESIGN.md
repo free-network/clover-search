@@ -315,6 +315,9 @@ How it is implemented:
 | **calliope board** (kind by the slug in its parameters, `0x01 ‖ admin ‖ slug`) | Registry `@boards`: one `Page` per board (label, description; link `#/b/<slug>`), NSFW as its entry says. A board: one `Page` per thread (title, preview; link `#/b/<slug>/t/<thread>`, created time). `@rooms`: nothing (chat) | Registry → every board; a board → each thread (derived from its nonce). Links in text |
 | **calliope thread** | One `Peep` per post with text (name, body, time), linking to its thread (the app has no per-post link). A board's threads and posts are NSFW when the registry says the board is (read from the registry's stored state when extracted). `@chat` threads: nothing | Links in posts |
 | **calliope blob** (`freepic_blob`, an uploaded image) | Nothing (it would otherwise be app-owned and its bytes read as text) | Nothing |
+| **pixie image** (`pixie_image`, every released code hash) | One `Page`: its caption, else its format and size (`WEBP image, 360×360`); link its own viewer page; previews its image file, which the node serves inside the container (`Preview.file`) | Links in the caption |
+| **pixie album** (`pixie_album`) | Public: one `Page` (its title), previewing its first image. Encrypted (`album.sealed`): nothing | Public: every item's image |
+| **pixie sealed** (encrypted image) | Nothing (only its link holds the key) | Nothing |
 | **freenames registry** | Nothing | Every claimed or pinned name's owner (the winning claim: lowest proof hash, pins first) → that persona's zone contract |
 | **freenames zone** | Nothing (records become **aliases**: the name `owner-name/record` is attached to the target contract and indexed with its docs) | Every record target. `freenet:<name>[/sub]` links in any content are resolved through the registry and zones |
 | **atlas index** | Nothing (Atlas's own summaries are not ours to republish) | Every entry's contract id; `app:river/<owner>` → room, `app:delta/<prefix>` → Delta site |
@@ -1496,6 +1499,12 @@ author flags `is_nsfw` get the new `nsfw` type and are hidden by default (§6 "N
 from its `@boards` registry and built-in boards, with ids derived as its `app.js` does
 (contracts as reconstructed in `freenet-rev`): boards, threads (title, preview) and posts
 are indexed, linking to `#/b/<board>` and `#/b/<board>/t/<thread>`. Chat rooms are not.
+
+**Media and Pixie (2026-12-01, user decisions).** Every contract's state is checked for
+being a media file; images carry a BlurHash; results show it blurred and fetch the image
+from the user's node only on click, NSFW ones too (§6 "Media"). Pixie's public images and
+albums are indexed (every released generation); encrypted ones are not. Repos the user
+names for apps go into `seeds.toml` as `[[source]]` entries (Radica, Pixie).
 
 ## 12. Index v6 (as implemented, user decision 2026-11-30)
 

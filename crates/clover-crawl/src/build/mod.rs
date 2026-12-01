@@ -221,7 +221,7 @@ fn load_store(crawl_db: &Path, processed_db: &Path) -> Result<StoreData> {
         .query_map([], |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
     let media = conn
-        .prepare("SELECT contract_id, mime, width, height, blurhash FROM media")?
+        .prepare("SELECT contract_id, mime, width, height, blurhash, file FROM media")?
         .query_map([], |r| {
             let contract: String = r.get(0)?;
             Ok((
@@ -232,6 +232,7 @@ fn load_store(crawl_db: &Path, processed_db: &Path) -> Result<StoreData> {
                     width: r.get(2)?,
                     height: r.get(3)?,
                     blurhash: r.get(4)?,
+                    file: r.get(5)?,
                 },
             ))
         })?
@@ -324,6 +325,7 @@ fn builtin_app(kind: &str) -> Result<Option<&'static str>> {
         c::RIVER_ROOM => "river",
         c::RADICA_FEED | c::RADICA_LOG => "radica",
         c::CALLIOPE_BOARD | c::CALLIOPE_THREAD | c::CALLIOPE_BLOB => "calliope",
+        c::PIXIE_IMAGE | c::PIXIE_SEALED | c::PIXIE_ALBUM => "pixie",
         c::ASOCIAL_STORE => "asocial",
         c::DELTA_SITE => "delta",
         c::FREENAMES_REGISTRY | c::FREENAMES_ZONE => "freenames",

@@ -378,6 +378,10 @@ pub struct Preview {
     pub height: u32,
     /// BlurHash of the image (empty for other media).
     pub blurhash: String,
+    /// The file inside the contract's web container (served by the node at
+    /// `/v1/contract/web/<contract>/<file>`), when the state is not the file itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
 }
 
 /// One doc containing a term.
@@ -1323,6 +1327,7 @@ pub(crate) mod tests {
                         width: 8,
                         height: 6,
                         blurhash: "LEHV6nWB2yk8pyo0adR*.7kCMdnj".into(),
+                        file: None,
                     }),
                 },
                 first: 0,

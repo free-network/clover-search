@@ -50,6 +50,34 @@ pub fn is_webapp(state: &[u8]) -> bool {
     web_bytes(state).is_some()
 }
 
+/// The metadata part of a web container (empty for none).
+pub fn web_meta(state: &[u8]) -> Option<&[u8]> {
+    let (meta_len, rest) = read_len(state)?;
+    web_bytes(state)?;
+    rest.get(..meta_len as usize)
+}
+
+/// The file at `path` in a web container's archive, if it has one (within the size caps).
+pub fn read_file(state: &[u8], path: &str) -> anyhow::Result<Option<Vec<u8>>> {
+    let web = web_bytes(state).context("state is not a web container")?;
+    let unpacked = Capped {
+        inner: XzDecoder::new(web),
+        left: MAX_UNPACKED,
+    };
+    let mut archive = tar::Archive::new(unpacked);
+    for entry in archive.entries().context("reading web archive")? {
+        let mut entry = entry.context("reading web archive")?;
+        if entry.path()?.to_string_lossy().trim_start_matches("./") == path {
+            let mut bytes = Vec::new();
+            entry
+                .read_to_end(&mut bytes)
+                .context("reading web archive")?;
+            return Ok(Some(bytes));
+        }
+    }
+    Ok(None)
+}
+
 fn web_bytes(state: &[u8]) -> Option<&[u8]> {
     let (meta_len, rest) = read_len(state)?;
     if meta_len > MAX_METADATA_LEN {

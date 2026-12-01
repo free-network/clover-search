@@ -19,6 +19,7 @@ use crate::blobs::{self, Blobs};
 use crate::classify::{self, Kind, Resolved, Versions, classify};
 use crate::extract::calliope::{self, CalliopeKind};
 use crate::extract::freebird::{self, FreebirdKind};
+use crate::extract::pixie::{self, PixieKind};
 use crate::extract::radica::{self, RadicaKind};
 use crate::extract::{
     Alias, Discovered, Doc, Extracted, asocial, atlas, delta, freenames, generic, links, river,
@@ -164,7 +165,7 @@ fn recrawl_interval(kind: &str) -> Result<i64> {
     use classify::*;
     Ok(match kind {
         WEBSITE | APP_OWNED | UNKNOWN | FREEBIRD_INBOX | RIVER_ROOM | ATLAS_INDEX | DELTA_SITE
-        | CALLIOPE_BLOB => DAY,
+        | CALLIOPE_BLOB | PIXIE_IMAGE | PIXIE_SEALED | PIXIE_ALBUM => DAY,
         // Also re-resolved at the start of every run.
         RIVER_POINTER | ATLAS_POINTER | DELTA_POINTER => DAY,
         FREENAMES_REGISTRY | FREENAMES_ZONE | FREEBIRD_FEED | FREEBIRD_DIRECTORY => HOUR,
@@ -297,7 +298,11 @@ pub(crate) fn extract_pure(
         Kind::AtlasIndex => Some(atlas::read_index(state).map(Raw::AtlasIndex)),
         Kind::Radica(RadicaKind::Feed) => plain(radica::extract_feed(id, state)),
         Kind::Radica(RadicaKind::Log) => plain(radica::extract_log(id, state)),
-        Kind::Calliope(CalliopeKind::Blob) => plain(Ok(Extracted::default())),
+        Kind::Calliope(CalliopeKind::Blob) | Kind::Pixie(PixieKind::Sealed) => {
+            plain(Ok(Extracted::default()))
+        }
+        Kind::Pixie(PixieKind::Image) => plain(pixie::extract_image(id, state)),
+        Kind::Pixie(PixieKind::Album) => plain(pixie::extract_album(id, state)),
         Kind::Calliope(k) => plain(calliope::require_slug(*k, id, params).and_then(
             |slug| match k {
                 CalliopeKind::Board => calliope::extract_board(id, &slug, state),
@@ -1214,6 +1219,7 @@ impl<'a> Crawler<'a> {
                 ex
             }
             Kind::Asocial
+            | Kind::Pixie(_)
             | Kind::Radica(_)
             | Kind::DeltaSite
             | Kind::Website
@@ -1243,7 +1249,9 @@ impl<'a> Crawler<'a> {
         }
         // Every state is checked for being a media file. A contract that is nothing more
         // (no kind of its own, or an app's blob) is indexed as that file.
-        ex.media = crate::media::sniff(state);
+        if ex.media.is_none() {
+            ex.media = crate::media::sniff(state);
+        }
         if let Some(info) = &ex.media
             && matches!(
                 kind,

@@ -77,7 +77,7 @@ fn step(kind: &Kind) -> u8 {
         Kind::AppOwned { .. } | Kind::Unknown | Kind::DeltaSite => 7,
         // Needs only its own stored parameters.
         // Calliope reads the registry's stored state, not its processed data.
-        Kind::Asocial | Kind::Radica(_) | Kind::Calliope(_) => 7,
+        Kind::Asocial | Kind::Radica(_) | Kind::Calliope(_) | Kind::Pixie(_) => 7,
         Kind::RiverRoom => 8,
     }
 }

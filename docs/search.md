@@ -95,6 +95,7 @@ and where it **comes from**:
 | `freenames` | FreeNames |
 | `radica` | Radica |
 | `calliope` | Calliope |
+| `pixie` | Pixie |
 | e.g. `freefold` | an app's own contracts, named after the app: lowercase ASCII letters and digits, anything else becomes `-` (`My App` → `my-app`) |
 
 The UI lists the exact app types of the index you search.
