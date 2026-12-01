@@ -27,7 +27,15 @@ const GET_TIMEOUT_MS: i32 = 90_000;
 /// What the node answers once its in-memory token map was cleared by a restart.
 const AUTH_TOKEN_INVALID: &str = "AUTH_TOKEN_INVALID";
 
-type Reply = oneshot::Sender<Result<Vec<u8>, String>>;
+/// A GET's answer: the state, and the code hash (base58) and parameters when the
+/// contract was asked for.
+#[derive(Clone)]
+pub struct Got {
+    pub state: Vec<u8>,
+    pub code: Option<(String, Vec<u8>)>,
+}
+
+type Reply = oneshot::Sender<Result<Got, String>>;
 
 #[derive(Default)]
 struct Shared {
@@ -39,7 +47,7 @@ struct Shared {
 }
 
 impl Shared {
-    fn answer(&self, id: &ContractInstanceId, result: Result<Vec<u8>, String>) {
+    fn answer(&self, id: &ContractInstanceId, result: Result<Got, String>) {
         for reply in self.pending.borrow_mut().remove(id).unwrap_or_default() {
             // The asker may have timed out and gone; nothing to tell then.
             let _ = reply.send(result.clone());
@@ -58,9 +66,16 @@ impl Shared {
         match result {
             Ok(HostResponse::ContractResponse(ContractResponse::GetResponse {
                 key,
+                contract,
                 state,
-                ..
-            })) => self.answer(key.id(), Ok(state.as_ref().to_vec())),
+            })) => self.answer(
+                key.id(),
+                Ok(Got {
+                    state: state.as_ref().to_vec(),
+                    code: contract
+                        .map(|c| (c.key().encoded_code_hash(), c.params().as_ref().to_vec())),
+                }),
+            ),
             Ok(HostResponse::ContractResponse(ContractResponse::NotFound { instance_id })) => {
                 self.answer(&instance_id, Err("not found on the network".into()))
             }
@@ -94,6 +109,21 @@ pub struct Node {
 
 impl Fetch for Rc<Node> {
     async fn get(&self, _name: &str, id: ContractInstanceId) -> Result<Vec<u8>, String> {
+        Ok(self.request(id, false).await?.state)
+    }
+}
+
+impl Node {
+    /// GET `id` with its contract (code hash and parameters), for the reader.
+    pub async fn get_contract(&self, id: ContractInstanceId) -> Result<Got, String> {
+        let got = self.request(id, true).await?;
+        match got.code {
+            Some(_) => Ok(got),
+            None => Err("the node returned the state without its contract".into()),
+        }
+    }
+
+    async fn request(&self, id: ContractInstanceId, with_code: bool) -> Result<Got, String> {
         let (tx, rx) = oneshot::channel();
         {
             let mut api = self.api.lock().await;
@@ -110,7 +140,7 @@ impl Fetch for Rc<Node> {
                 .push(tx);
             let request = ClientRequest::ContractOp(ContractRequest::Get {
                 key: id,
-                return_contract_code: false,
+                return_contract_code: with_code,
                 subscribe: false,
                 blocking_subscribe: false,
             });
@@ -129,9 +159,6 @@ impl Fetch for Rc<Node> {
             )),
         }
     }
-}
-
-impl Node {
     async fn connect(&self) -> Result<WebApi, String> {
         let (url, host) = websocket_url()?;
         let socket = web_sys::WebSocket::new(&url)

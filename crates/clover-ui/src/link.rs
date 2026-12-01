@@ -114,6 +114,36 @@ pub fn state_hash(q: &str, page: usize, all: bool, idx: Option<&str>) -> String 
     hash
 }
 
+/// The URL hash of the reader (DESIGN §6 "Reader") for `r`, over the search for
+/// `q` (kept, so its words are highlighted and Back returns to its results):
+/// `#q=…&read=<contract>~<kind>~<item>&idx=…`, the item percent-encoded.
+pub fn read_hash(q: &str, r: &clover_index::ReadRef, idx: Option<&str>) -> String {
+    let mut hash = state_hash(q, 1, false, None);
+    hash += if hash == "#" { "read=" } else { "&read=" };
+    hash += &format!(
+        "{}~{}~{}",
+        encode(&r.contract),
+        encode(&r.kind),
+        encode(&r.item)
+    );
+    if let Some(idx) = idx {
+        hash += "&idx=";
+        hash += idx;
+    }
+    hash
+}
+
+/// The doc the reader shows, from a hash written by [`read_hash`].
+pub fn hash_read(hash: &str) -> Option<clover_index::ReadRef> {
+    let mut parts = hash_param(hash, "read")?.splitn(3, '~');
+    let (contract, kind, item) = (parts.next()?, parts.next()?, parts.next()?);
+    (!contract.is_empty() && !kind.is_empty()).then(|| clover_index::ReadRef {
+        contract: decode(contract),
+        kind: decode(kind),
+        item: decode(item),
+    })
+}
+
 /// The URL hash of the search tips page: `#help`, with the trust list's
 /// `idx=` kept (`#help&idx=…`).
 pub fn help_hash(idx: Option<&str>) -> String {
@@ -268,6 +298,25 @@ mod tests {
     use super::*;
 
     const ID: &str = "E4m5WbaC4cdbpDjL82WfYUnrM9iMnfaaN8Tsn7UHPMjZ";
+
+    #[test]
+    fn reader_hash() {
+        let r = clover_index::ReadRef {
+            contract: "Ex88TLL48HQPA6CuYQuhc2zKFjcEdUeHbreNBrfVL2Sw".into(),
+            kind: "radica-feed".into(),
+            item: "comment/p~1/a&b c".into(),
+        };
+        let h = read_hash("cats & dogs", &r, Some("X:l"));
+        assert!(h.starts_with("#q=cats%20%26%20dogs&read=Ex88"), "{h}");
+        assert_eq!(hash_read(&h), Some(r.clone()));
+        assert_eq!(hash_query(&h).as_deref(), Some("cats & dogs"));
+        assert_eq!(hash_param(&h, "idx"), Some("X:l"));
+        let bare = read_hash("", &r, None);
+        assert!(bare.starts_with("#read="), "{bare}");
+        assert_eq!(hash_read(&bare), Some(r));
+        assert_eq!(hash_read("#q=a"), None);
+        assert_eq!(hash_read("#read=~x~y"), None);
+    }
 
     #[test]
     fn freenet_links_go_through_the_node() {

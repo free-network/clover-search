@@ -36,8 +36,8 @@ use anyhow::{Context, Result, bail, ensure};
 use clover_index::{
     BUILTIN_APPS, BlockDoc, BlockRef, BucketRef, ChunkHash, ChunkKind, Display, DocInputs, DocKind,
     DocMeta, FORMAT_VERSION, MANIFEST_SHARD, Manifest, Media, NSFW, PassageBlock, Posting, Preview,
-    RangeRef, TOKENIZER_VERSION, TYPE_TERM_PREFIX, TopSite, TopSites, Weights, app_slug, bucket_of,
-    cut_ranges, cut_words, encode, encode_with_dict, layout_bucket, quantize_pagerank,
+    RangeRef, ReadRef, TOKENIZER_VERSION, TYPE_TERM_PREFIX, TopSite, TopSites, Weights, app_slug,
+    bucket_of, cut_ranges, cut_words, encode, encode_with_dict, layout_bucket, quantize_pagerank,
     split_passages, teaser, to_cbor, tokenize, train_dictionary, type_term,
 };
 use rayon::prelude::*;
@@ -145,6 +145,10 @@ pub fn payload_hash(payload: &[u8]) -> String {
 struct StoreData {
     /// doc_id → contract id, for every doc with a doc row.
     docs: HashMap<u64, String>,
+    /// doc_id → its key within its contract.
+    items: HashMap<u64, String>,
+    /// contract id → its kind (`processed.kind`).
+    kinds: HashMap<String, String>,
     /// Docs flagged not safe for work.
     nsfw: HashSet<u64>,
     /// Doc → the contract holding the media file it previews.
@@ -208,9 +212,24 @@ fn load_store(crawl_db: &Path, processed_db: &Path) -> Result<StoreData> {
         );
     }
 
-    let mut stmt = conn.prepare("SELECT doc_id, contract_id FROM docs")?;
-    let docs = stmt
-        .query_map([], |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?)))?
+    let mut docs = HashMap::new();
+    let mut items = HashMap::new();
+    let mut stmt = conn.prepare("SELECT doc_id, contract_id, item_key FROM docs")?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)? as u64,
+            r.get::<_, String>(1)?,
+            r.get(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (doc, contract, item) = row?;
+        docs.insert(doc, contract);
+        items.insert(doc, item);
+    }
+    let kinds = conn
+        .prepare("SELECT contract_id, kind FROM processed")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
     let nsfw = conn
         .prepare("SELECT doc_id FROM docs WHERE nsfw")?
@@ -302,6 +321,8 @@ fn load_store(crawl_db: &Path, processed_db: &Path) -> Result<StoreData> {
     Ok(StoreData {
         apps,
         docs,
+        items,
+        kinds,
         nsfw,
         previews,
         media,
@@ -612,6 +633,11 @@ fn read_corpus(searcher: &Searcher, schema: &Schema, store: &StoreData) -> Resul
                 source: store.sources.get(&contract).cloned(),
                 aliases: store.aliases.get(&contract).cloned().unwrap_or_default(),
                 preview,
+                read: store.kinds.get(&contract).map(|kind| ReadRef {
+                    contract: contract.clone(),
+                    kind: kind.clone(),
+                    item: store.items.get(&doc_id).cloned().unwrap_or_default(),
+                }),
             };
             let app = store.apps.get(&contract).with_context(|| {
                 format!("doc {doc_id}: its contract {contract} has no processed row")

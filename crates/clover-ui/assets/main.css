@@ -619,3 +619,19 @@ footer a { color: var(--green); }
   background: rgba(0, 0, 0, 0.25); color: #fff; font: inherit; font-size: 0.8rem; font-weight: 600;
 }
 .preview-load:hover, .preview-load:focus-visible { background: rgba(0, 0, 0, 0.45); }
+
+/* ---- the reader (DESIGN §6 "Reader"): a doc read live from its contract ---- */
+.read-link { font-weight: 600; }
+.reader { margin: 1rem 0; }
+.reader-back { display: inline-block; margin-bottom: 0.8rem; }
+.reader-status { color: var(--muted); }
+.reader-status.error { color: var(--red-strong); }
+.reader-doc mark { background: var(--green-soft); color: inherit; border-radius: 2px; padding: 0 1px; }
+.reader-doc {
+  padding: 0.9rem 1.1rem; margin: 0 0 0.8rem; border: 1px solid var(--card-border);
+  border-radius: 0.9rem; background: var(--card); box-shadow: var(--shadow);
+}
+.reader-doc.reply { margin-left: 1.5rem; }
+.reader-doc h2 { margin: 0 0 0.3rem; font-size: 1.2rem; overflow-wrap: anywhere; }
+.reader-doc .meta { display: flex; flex-wrap: wrap; gap: 0.4rem; color: var(--muted); font-size: 0.88rem; }
+.reader-text { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.55; margin: 0.6rem 0 0; }

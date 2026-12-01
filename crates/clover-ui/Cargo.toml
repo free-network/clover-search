@@ -24,6 +24,8 @@ blurhash = "0.2.3"
 # wasm-bindgen-cli 0.2.118): dx refuses a dioxus or wasm-bindgen of another
 # version. Bump these together with the flake.
 dioxus = { version = "=0.7.10", features = ["web"] }
+# The reader runs the crawler's extractors on contracts fetched live.
+clover-extract = { path = "../clover-extract" }
 freenet-stdlib = { version = "0.12.2", features = ["net"] }
 js-sys = "=0.3.95"
 wasm-bindgen = "=0.2.118"

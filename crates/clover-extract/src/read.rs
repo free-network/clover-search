@@ -1,0 +1,130 @@
+//! The UI's reader (DESIGN §6 "Reader"): a doc's text, extracted live from its
+//! contract with the crawler's own extractors.
+
+use anyhow::{Context, Result};
+
+use crate::calliope::{self, CalliopeKind};
+use crate::kinds::*;
+use crate::{Doc, asocial, delta, freebird, freenames, generic, pixie, radica, river, website};
+
+/// Every doc in contract `id` (base58 `code_hash`, `params`) of kind `kind` (a
+/// [`crate::kinds`] name): its extractor's docs, or for kinds without one (unknown
+/// contracts and the rest) the generic JSON / CBOR / text pull. Media files give none.
+pub fn read(
+    kind: &str,
+    id: &str,
+    code_hash: &str,
+    state: &[u8],
+    params: &[u8],
+) -> Result<Vec<Doc>> {
+    let need = || {
+        Some(params)
+            .filter(|p| !p.is_empty())
+            .context("the node returned no contract parameters")
+    };
+    let ex = match kind {
+        WEBSITE => website::extract(id, state, None)?,
+        FREENAMES_REGISTRY => freenames::extract_registry(state)?.0,
+        FREEBIRD_DIRECTORY => freebird::extract_directory(state)?.0,
+        FREEBIRD_INBOX => freebird::extract_inbox(state)?.0,
+        FREEBIRD_FEED => {
+            freebird::extract_feed(id, &freebird::author_from_params(need()?)?, state)?.0
+        }
+        RADICA_FEED => radica::extract_feed(id, state)?,
+        RADICA_LOG => radica::extract_log(id, state)?,
+        CALLIOPE_BOARD | CALLIOPE_THREAD => {
+            let k = if kind == CALLIOPE_BOARD {
+                CalliopeKind::Board
+            } else {
+                CalliopeKind::Thread
+            };
+            let slug = calliope::require_slug(k, id, Some(need()?))?;
+            match k {
+                CalliopeKind::Board => calliope::extract_board(id, &slug, state)?,
+                _ => calliope::extract_thread(id, &slug, state)?,
+            }
+        }
+        PIXIE_IMAGE => pixie::extract_image(id, state)?,
+        PIXIE_ALBUM => pixie::extract_album(id, state)?,
+        ASOCIAL_STORE => asocial::extract(id, state, Some(need()?))?,
+        RIVER_ROOM => river::extract_room(&river::owner_from_params(need()?)?, id, state)?,
+        DELTA_SITE => delta::extract_site(id, code_hash, state)?,
+        RADICA_MEDIA | CALLIOPE_BLOB | PIXIE_SEALED => return Ok(vec![]),
+        _ => generic::extract(id, id, "", state),
+    };
+    Ok(ex.docs)
+}
+
+/// The docs to show for item `item`: the item, then its replies (a post's comments),
+/// in the contract's order. Empty when the contract no longer holds it.
+pub fn select<'a>(docs: &'a [Doc], item: &str) -> Vec<&'a Doc> {
+    let replies = item
+        .strip_prefix("post/")
+        .map(|id| format!("comment/{id}/"));
+    let is_reply = |d: &Doc| replies.as_ref().is_some_and(|p| d.item_key.starts_with(p));
+    let mut out: Vec<&Doc> = docs.iter().filter(|d| d.item_key == item).collect();
+    if !out.is_empty() {
+        out.extend(docs.iter().filter(|d| is_reply(d)));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::DocKind;
+
+    fn doc(item: &str) -> Doc {
+        Doc {
+            item_key: item.into(),
+            kind: DocKind::Page,
+            title: String::new(),
+            text: item.into(),
+            link: String::new(),
+            author: None,
+            ts: None,
+            noindex: false,
+            nsfw: false,
+            preview: None,
+        }
+    }
+
+    #[test]
+    fn item_and_replies() {
+        let docs: Vec<Doc> = [
+            "profile",
+            "post/1",
+            "comment/1/a",
+            "post/2",
+            "comment/2/b",
+            "comment/1/c",
+        ]
+        .map(doc)
+        .into();
+        let keys = |item| {
+            select(&docs, item)
+                .iter()
+                .map(|d| d.item_key.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(keys("post/1"), ["post/1", "comment/1/a", "comment/1/c"]);
+        assert_eq!(keys("profile"), ["profile"]);
+        assert!(keys("post/9").is_empty());
+    }
+
+    #[test]
+    fn unknown_contracts_get_the_generic_pull() {
+        let state = br#"{"notes":[{"title":"Garden","body":"Plant tulips in autumn please"}]}"#;
+        let docs = read(UNKNOWN, "ID", "", state, b"").unwrap();
+        assert!(docs.iter().any(|d| d.text.contains("tulips")), "{docs:?}");
+        assert!(
+            read(RADICA_MEDIA, "ID", "", b"\x89PNG", b"")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            read(RIVER_ROOM, "ID", "", b"", b"").is_err(),
+            "needs parameters"
+        );
+    }
+}

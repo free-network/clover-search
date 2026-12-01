@@ -148,6 +148,7 @@ pub fn mini_build(docs: &[MiniDoc], n_buckets: u32, block_docs: usize, built_at:
                     source: None,
                     aliases: vec![],
                     preview: None,
+                    read: None,
                 },
                 first: 0,
                 passages: passages[i].clone(),

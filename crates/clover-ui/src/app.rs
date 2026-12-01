@@ -11,8 +11,8 @@ use std::rc::Rc;
 use std::str::FromStr;
 
 use clover_index::{
-    BUILTIN_APPS, DocKind, EXPAND_TOP, Manifest, Preview, SNIPPET_CHARS, TopSite, highlight,
-    known_types, page_range, parse_query, query_prefix, remove_type, snippet_window,
+    BUILTIN_APPS, DocKind, EXPAND_TOP, Manifest, Preview, ReadRef, SNIPPET_CHARS, TopSite,
+    highlight, known_types, page_range, parse_query, query_prefix, remove_type, snippet_window,
     tokenize_query, type_prefix,
 };
 use dioxus::prelude::*;
@@ -124,6 +124,15 @@ pub fn App() -> Element {
     let mut all_words = use_signal(|| link::hash_all(&initial_hash));
     // Show NSFW results (DESIGN §6 "NSFW"): kept in the URL hash, off by default.
     let mut show_nsfw = use_signal(|| link::hash_nsfw(&initial_hash));
+    // The doc the reader shows (`&read=` in the hash, over the search; DESIGN §6
+    // "Reader"). Results open it through the context.
+    let mut reading = use_context_provider(|| {
+        Signal::new(
+            Some(&initial_hash)
+                .filter(|h| !link::is_help(h) && !link::is_top(h))
+                .and_then(|h| link::hash_read(h)),
+        )
+    });
     // Bumped on every keystroke and search: a completion fetch started for an
     // older value is dropped.
     let mut typed = use_signal(|| 0u64);
@@ -151,6 +160,14 @@ pub fn App() -> Element {
             let wants_top = link::is_top(&hash) && !wants_help;
             if *top_page.peek() != wants_top {
                 top_page.set(wants_top);
+            }
+            let r = if wants_help || wants_top {
+                None
+            } else {
+                link::hash_read(&hash)
+            };
+            if *reading.peek() != r {
+                reading.set(r);
             }
             if wants_help || wants_top {
                 // The search behind the tips and top sites pages stays as it was.
@@ -294,6 +311,8 @@ pub fn App() -> Element {
                 link::help_hash(idx.as_deref())
             } else if *top_page.peek() {
                 link::top_hash(idx.as_deref())
+            } else if let Some(r) = &*reading.peek() {
+                link::read_hash(&query.peek(), r, idx.as_deref())
             } else {
                 link::state_hash(
                     &query.peek(),
@@ -317,6 +336,7 @@ pub fn App() -> Element {
         suggestions.write().close();
         help.set(false);
         top_page.set(false);
+        reading.set(None);
         set_hash(
             &link::state_hash(&q, 1, false, trust.peek().hash_value().as_deref()),
             *show_nsfw.peek(),
@@ -366,6 +386,7 @@ pub fn App() -> Element {
         suggestions.write().close();
         settings_open.set(false);
         top_page.set(false);
+        reading.set(None);
         set_hash(
             &link::help_hash(trust.peek().hash_value().as_deref()),
             *show_nsfw.peek(),
@@ -378,6 +399,7 @@ pub fn App() -> Element {
         suggestions.write().close();
         settings_open.set(false);
         help.set(false);
+        reading.set(None);
         set_hash(
             &link::top_hash(trust.peek().hash_value().as_deref()),
             *show_nsfw.peek(),
@@ -604,6 +626,8 @@ pub fn App() -> Element {
                                 link::help_hash(trust.peek().hash_value().as_deref())
                             } else if *top_page.peek() {
                                 link::top_hash(trust.peek().hash_value().as_deref())
+                            } else if let Some(r) = &*reading.peek() {
+                                link::read_hash(&query.peek(), r, trust.peek().hash_value().as_deref())
                             } else {
                                 link::state_hash(
                                     &query.peek(),
@@ -638,6 +662,29 @@ pub fn App() -> Element {
                         bar: top_progress(),
                         names: names.clone(),
                         retry: move |_| top_lists.restart(),
+                    }
+                } else if let Some(r) = reading() {
+                    Reader {
+                        key: "{r.contract}~{r.item}",
+                        r,
+                        query: q.clone(),
+                        back: link::with_nsfw(
+                            &link::state_hash(&q, page(), all_words(), idx_value.as_deref()),
+                            show_nsfw(),
+                        ),
+                        on_back: move |e: MouseEvent| {
+                            e.prevent_default();
+                            set_hash(
+                                &link::state_hash(
+                                    &query.peek(),
+                                    *page.peek(),
+                                    *all_words.peek(),
+                                    trust.peek().hash_value().as_deref(),
+                                ),
+                                *show_nsfw.peek(),
+                            );
+                            reading.set(None);
+                        },
                     }
                 } else if !home {
                     // While a search runs, `results` still holds the previous one: show the
@@ -925,6 +972,8 @@ fn Results(
                         hit,
                         words: words.clone(),
                         now,
+                        query: query.clone(),
+                        idx: idx.clone(),
                     }
                 }
             }
@@ -1118,7 +1167,15 @@ fn MediaPreview(preview: Preview, title: String) -> Element {
 }
 
 #[component]
-fn ResultItem(hit: MergedHit, found_by: Vec<String>, words: Vec<String>, now: u64) -> Element {
+fn ResultItem(
+    hit: MergedHit,
+    found_by: Vec<String>,
+    words: Vec<String>,
+    now: u64,
+    query: String,
+    idx: Option<String>,
+) -> Element {
+    let mut reading = use_context::<Signal<Option<ReadRef>>>();
     let h = &hit.hit;
     let inputs = h.ranked.inputs;
     let kind = inputs.kind.name();
@@ -1166,6 +1223,10 @@ fn ResultItem(hit: MergedHit, found_by: Vec<String>, words: Vec<String>, now: u6
         .as_ref()
         .map(|m| m.aliases.clone())
         .unwrap_or_default();
+    let read = h.meta.as_ref().and_then(|m| m.read.clone()).map(|r| {
+        let href = link::read_hash(&query, &r, idx.as_deref());
+        (r, href)
+    });
     rsx! {
         li { class: "result",
             Clover { class: "bullet", stem: false }
@@ -1215,6 +1276,133 @@ fn ResultItem(hit: MergedHit, found_by: Vec<String>, words: Vec<String>, now: u6
                     for name in found_by.iter() {
                         span { key: "{name}", class: "badge index", title: "Found in this index", "{name}" }
                     }
+                    if let Some((r, href)) = read {
+                        a {
+                            class: "read-link",
+                            href: "{href}",
+                            title: "Fetch this from your node and read it here",
+                            onclick: move |e| {
+                                e.prevent_default();
+                                let nsfw = current_hash().is_some_and(|h| link::hash_nsfw(&h));
+                                set_hash(&href, nsfw);
+                                reading.set(Some(r.clone()));
+                                if let Some(w) = web_sys::window() {
+                                    w.scroll_to_with_x_and_y(0.0, 0.0);
+                                }
+                            },
+                            "Read"
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The reader (DESIGN §6 "Reader"): the doc's contract fetched from the node and read
+/// with the crawler's extractors, the item and its replies shown in full with the
+/// query's words highlighted.
+#[component]
+fn Reader(r: ReadRef, query: String, back: String, on_back: EventHandler<MouseEvent>) -> Element {
+    let node = use_context::<Rc<Node>>();
+    let mut whole = use_signal(|| false);
+    let docs = {
+        let r = r.clone();
+        use_resource(move || {
+            let (node, r) = (node.clone(), r.clone());
+            async move {
+                let id = ContractInstanceId::from_str(&r.contract).map_err(|e| e.to_string())?;
+                let got = node.get_contract(id).await?;
+                let (code_hash, params) = got.code.unwrap_or_default();
+                clover_extract::read::read(&r.kind, &r.contract, &code_hash, &got.state, &params)
+                    .map_err(|e| format!("{e:#}"))
+            }
+        })
+    };
+    let terms = tokenize_query(&clover_index::parse_query(&query).text);
+    let body = match &*docs.read() {
+        None => {
+            rsx! { p { class: "reader-status", role: "status", "Fetching the contract from your node…" } }
+        }
+        Some(Err(e)) => rsx! {
+            p { class: "reader-status error", role: "alert", "Could not read it: {e}" }
+            button { class: "link-button", r#type: "button", onclick: move |_| docs.clone().restart(), "Retry" }
+        },
+        Some(Ok(all)) => {
+            let item = clover_extract::read::select(all, &r.item);
+            let shown: Vec<_> = if whole() || item.is_empty() {
+                all.iter().collect()
+            } else {
+                item.clone()
+            };
+            let more = all.len() > item.len();
+            let toggle = if whole() {
+                "Show only this item".to_owned()
+            } else {
+                format!("Show everything in this contract ({} items)", all.len())
+            };
+            rsx! {
+                if item.is_empty() {
+                    p { class: "reader-status",
+                        if all.is_empty() { "Nothing readable in this contract." } else { "The contract no longer holds this item; here is everything it holds." }
+                    }
+                }
+                for (i, d) in shown.into_iter().enumerate() {
+                    ReaderDoc { key: "{i}-{d.item_key}", doc: d.clone(), terms: terms.clone(), reply: i > 0 && !whole() }
+                }
+                if more && !item.is_empty() {
+                    button {
+                        class: "link-button",
+                        r#type: "button",
+                        onclick: move |_| whole.toggle(),
+                        "{toggle}"
+                    }
+                }
+            }
+        }
+    };
+    rsx! {
+        article { class: "reader",
+            a { class: "reader-back", href: "{back}", onclick: move |e| on_back.call(e), "← Back to results" }
+            {body}
+        }
+    }
+}
+
+#[component]
+fn ReaderDoc(doc: clover_extract::Doc, terms: Vec<String>, reply: bool) -> Element {
+    let title = highlight(&doc.title, &terms);
+    let text = highlight(&doc.text, &terms);
+    let when = doc
+        .ts
+        .map(|ts| link::relative_time(ts, js_sys::Date::now() as u64));
+    let open = link::resolve(&doc.link).ok();
+    rsx! {
+        section { class: if reply { "reader-doc reply" } else { "reader-doc" },
+            if !doc.title.trim().is_empty() {
+                h2 {
+                    for (i, (t, hit)) in title.into_iter().enumerate() {
+                        if hit { mark { key: "{i}", "{t}" } } else { span { key: "{i}", "{t}" } }
+                    }
+                }
+            }
+            div { class: "meta",
+                if doc.nsfw {
+                    span { class: "badge nsfw", "NSFW" }
+                }
+                if let Some(a) = &doc.author {
+                    span { "by {a}" }
+                }
+                if let Some(w) = when {
+                    span { "· {w}" }
+                }
+                if let Some(t) = open {
+                    a { href: "{t.href()}", target: "_blank", rel: "noopener", "Open in its app" }
+                }
+            }
+            p { class: "reader-text",
+                for (i, (t, hit)) in text.into_iter().enumerate() {
+                    if hit { mark { key: "{i}", "{t}" } } else { span { key: "{i}", "{t}" } }
                 }
             }
         }

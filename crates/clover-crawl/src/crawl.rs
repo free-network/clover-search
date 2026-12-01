@@ -223,13 +223,6 @@ fn push_discovered(list: &mut Vec<Discovered>, d: Discovered) {
     }
 }
 
-/// The owner a River room's parameters name.
-fn room_owner_from_params(params: &[u8]) -> Result<[u8; 32]> {
-    let p: river_core::room_state::ChatRoomParametersV1 =
-        ciborium::from_reader(params).context("decoding River room parameters")?;
-    Ok(p.owner.to_bytes())
-}
-
 /// What [`extract_pure`] gives, per kind.
 pub(crate) enum Raw {
     Plain(Extracted),
@@ -291,7 +284,7 @@ pub(crate) fn extract_pure(
         Kind::RiverRoom => {
             let params = params?;
             plain(
-                room_owner_from_params(params)
+                river::owner_from_params(params)
                     .and_then(|owner| river::extract_room(&owner, id, state)),
             )
         }
@@ -814,7 +807,7 @@ impl<'a> Crawler<'a> {
     /// Atlas.
     fn river_owner(&mut self, id: &str, params: Option<&[u8]>) -> Result<[u8; 32]> {
         if let Some(params) = params {
-            let owner = room_owner_from_params(params)?;
+            let owner = river::owner_from_params(params)?;
             self.store
                 .add_river_rooms(&[(id.to_owned(), bs58::encode(owner).into_string())])?;
             return Ok(owner);

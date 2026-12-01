@@ -63,7 +63,16 @@ footer (`#help` in the address).
 Contracts that are images, videos, audio or PDFs have the type `image`, `video`,
 `audio` or `pdf` (by their content, whatever app made them), and so do posts that
 show an image (Calliope and Radica posts): `type:image cat`. Images show as a blurred preview; click it to fetch
-the image from your node (nothing is fetched before you click).
+the image from your node (nothing is fetched before you click). Click a loaded image to
+see it full screen.
+
+### Reading a result
+
+**Read** under a result fetches its contract from your node and shows the whole text
+right here: a post with its comments, a page, a profile, with your search words
+highlighted. **Show everything in this contract** shows the rest of the feed, thread or
+site. Contracts of apps the index doesn't know are read too, as well as their data
+allows. The reader's address keeps your search, so Back returns to the results.
 
 ### NSFW
 

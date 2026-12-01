@@ -976,6 +976,20 @@ an optional doc-table column like `nsfw`, and the preview (contract, MIME type, 
 BlurHash) an optional `DocMeta.preview`; older readers ignore both. The UI draws the
 BlurHash blurred and fetches the image from the user's own node only when it is clicked
 (user decision: nothing is prefetched; NSFW results the same way), as a `blob:` URL.
+A loaded image opens full screen on click.
+
+### Reader
+
+Every doc's `DocMeta.read` (optional, older readers ignore it) names its contract, the
+crawler's kind for it (`clover_extract::kinds`) and its item key. **Read** on a result
+opens the reader at `#q=…&read=<contract>~<kind>~<item>` (the query stays, so Back
+returns to the results and its words are highlighted). The UI GETs the contract with its
+code from the user's node and runs the crawler's own extractor for that kind
+(`clover_extract::read`; the extractors live in `clover-extract`, which builds for
+wasm): the item and its replies (a post's comments) in full, or on request everything
+the contract holds. Kinds without an extractor (unknown contracts, Atlas indexes,
+pointers, zones) get the generic JSON / CBOR / text-run pull; media files give nothing.
+Websites are read from their static HTML (no headless render in the browser).
 
 ### Top sites
 
@@ -1506,6 +1520,13 @@ being a media file; images carry a BlurHash; results show it blurred and fetch t
 from the user's node only on click, NSFW ones too (§6 "Media"). Pixie's public images and
 albums are indexed (every released generation); encrypted ones are not. Repos the user
 names for apps go into `seeds.toml` as `[[source]]` entries (Radica, Pixie).
+
+**Reader (2026-12-01, user decisions).** "Read on clover-search" fetches a doc's
+contract live in the browser and extracts it with the crawler's extractors (moved to
+`clover-extract` so they build for wasm; web archives decoded with pure-Rust
+`lzma-rust2`), shows the item and its replies with a link to the whole contract, in a
+reader view whose URL holds the query and `read=`, with the query's words highlighted.
+Contracts without an extractor get the generic pull (§6 "Reader").
 
 ## 12. Index v6 (as implemented, user decision 2026-11-30)
 

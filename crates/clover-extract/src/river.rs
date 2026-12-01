@@ -135,6 +135,13 @@ struct RoomHead {
 /// A room's state → one `Room` doc (name and description) if the room is
 /// public, nothing if it is private. The configuration's signature must verify
 /// against `owner_vk`. Links are taken from the name and description only.
+/// The room owner's key, from a room contract's parameters.
+pub fn owner_from_params(params: &[u8]) -> Result<[u8; 32]> {
+    let p: river_core::room_state::ChatRoomParametersV1 =
+        ciborium::from_reader(params).context("decoding River room parameters")?;
+    Ok(p.owner.to_bytes())
+}
+
 pub fn extract_room(owner_vk: &[u8; 32], room_id: &str, state: &[u8]) -> Result<Extracted> {
     let vk = VerifyingKey::from_bytes(owner_vk)
         .map_err(|_| anyhow!("room owner key is not an ed25519 key"))?;

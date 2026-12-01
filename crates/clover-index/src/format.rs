@@ -844,6 +844,20 @@ pub struct DocMeta {
     /// A media file to preview with the doc. Optional: readers that predate it ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<Preview>,
+    /// Where the doc's text lives, for reading it live from the node (DESIGN §6
+    /// "Reader"). Optional: readers that predate it ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read: Option<ReadRef>,
+}
+
+/// The contract a doc was extracted from, how to extract it and which item it is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadRef {
+    pub contract: String,
+    /// The crawler's name for the contract's kind (`clover_extract::read`).
+    pub kind: String,
+    /// The doc's key within its contract.
+    pub item: String,
 }
 
 /// Some docs' passages, in `(doc, passage)` order, each doc with its metadata.
@@ -1328,6 +1342,11 @@ pub(crate) mod tests {
                         height: 6,
                         blurhash: "LEHV6nWB2yk8pyo0adR*.7kCMdnj".into(),
                         file: None,
+                    }),
+                    read: (i == 2).then(|| ReadRef {
+                        contract: "C".into(),
+                        kind: "radica-feed".into(),
+                        item: "post/1".into(),
                     }),
                 },
                 first: 0,

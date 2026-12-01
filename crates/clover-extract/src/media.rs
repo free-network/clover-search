@@ -21,8 +21,10 @@ pub struct MediaInfo {
 }
 
 /// BlurHash components: enough for a recognizable blur, ~30 characters.
+#[cfg(feature = "media")]
 const COMPONENTS: (u32, u32) = (4, 3);
 /// Images are scaled to fit this before hashing (BlurHash needs no more).
+#[cfg(feature = "media")]
 const HASH_SIZE: u32 = 32;
 
 /// The media file `state` is, if any (images, video, audio, PDF). Image size and

@@ -892,6 +892,7 @@ version = "0.1.0"
 dependencies = [
  "blurhash",
  "bs58",
+ "clover-extract",
  "clover-index",
  "dioxus",
  "ed25519-dalek 2.2.0",

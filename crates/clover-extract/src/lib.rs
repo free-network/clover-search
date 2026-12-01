@@ -14,8 +14,10 @@ pub mod radica;
 use serde::{Deserialize, Serialize};
 
 pub mod generic;
+pub mod kinds;
 pub mod links;
 pub mod media;
+pub mod read;
 pub mod render;
 pub mod river;
 pub mod unknown;

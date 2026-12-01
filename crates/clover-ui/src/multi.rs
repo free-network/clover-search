@@ -422,6 +422,7 @@ mod tests {
                 source: None,
                 aliases: vec![],
                 preview: None,
+                read: None,
             }),
             passage: None,
         }
