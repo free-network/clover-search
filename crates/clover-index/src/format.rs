@@ -1185,7 +1185,16 @@ pub(crate) mod tests {
                     }],
                 },
             )]),
-            docs: BTreeMap::from([(4, inputs), (900, DocInputs { nsfw: true, ..inputs })]),
+            docs: BTreeMap::from([
+                (4, inputs),
+                (
+                    900,
+                    DocInputs {
+                        nsfw: true,
+                        ..inputs
+                    },
+                ),
+            ]),
             display: BTreeMap::from([(
                 4,
                 Display {

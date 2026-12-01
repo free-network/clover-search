@@ -38,6 +38,7 @@ fn doc(key: &str, title: &str, text: &str, author: Option<&str>) -> Doc {
         author: author.map(Into::into),
         ts: author.map(|_| NOW),
         noindex: false,
+        nsfw: false,
     }
 }
 
@@ -116,6 +117,7 @@ pub(crate) fn crawl() -> Crawl {
                 item_key: d.item_key.clone(),
                 kind: "page".into(),
                 hash: "h".into(),
+                nsfw: false,
             })
             .collect();
         let discovered: Vec<Discovered> = links
@@ -227,7 +229,7 @@ pub(crate) fn add_doc(c: &Crawl, contract: &str, item_key: &str, text: &str) -> 
     Connection::open(c.db())
         .unwrap()
         .execute(
-            "INSERT INTO docs VALUES (?1, ?2, ?3, 'page', 'h')",
+            "INSERT INTO docs (doc_id, contract_id, item_key, kind, hash) VALUES (?1, ?2, ?3, 'page', 'h')",
             rusqlite::params![id as i64, contract, item_key],
         )
         .unwrap();
@@ -306,6 +308,7 @@ fn add_contract(c: &Crawl, id: &str, kind: &str, docs: &[Doc]) -> Vec<u32> {
             item_key: d.item_key.clone(),
             kind: "page".into(),
             hash: "h".into(),
+            nsfw: d.nsfw,
         })
         .collect();
     store
@@ -569,6 +572,7 @@ fn types_app_table_and_type_queries() {
     let c = crawl();
     let mut peep = doc("E/peep", "", "freenet hello from freebird", Some("alice"));
     peep.kind = extract::DocKind::Peep;
+    peep.nsfw = true;
     add_contract(&c, "E", "freebird-feed", &[peep]);
     let mut rec = doc("F/rec", "Record", "freenet app record", None);
     rec.kind = extract::DocKind::App;
@@ -595,8 +599,8 @@ fn types_app_table_and_type_queries() {
     apps.push("bob-search".into());
     assert_eq!(report.apps, apps);
     assert_eq!(report.docs_without_app, 1);
-    // Kinds page, peep, app; apps website, freebird, bob-search.
-    assert_eq!(report.n_type_terms, 6);
+    // Kinds page, peep, app; apps website, freebird, bob-search; nsfw.
+    assert_eq!(report.n_type_terms, 7);
     assert_eq!(manifest(&c).apps, apps);
     let head = head_of(&c, "freenet");
     assert_eq!(head.docs[&f_ids[0]].app, Some(6));
@@ -629,6 +633,9 @@ fn types_app_table_and_type_queries() {
     );
     assert_eq!(typed("type:peep type:bob-search freenet ").len(), 2);
     assert!(typed("type:river").is_empty(), "known, but no docs");
+    assert!(!head.docs[&f_ids[0]].nsfw);
+    assert_eq!(typed("type:nsfw"), ["freenet:E/peep"]);
+    assert_eq!(typed("freenet -type:website -type:app -type:nsfw "), [""; 0]);
 
     let r = query_built(&c.out(), "type:nope freenet ", 1, NOW).unwrap();
     assert!(r.hits.is_empty());

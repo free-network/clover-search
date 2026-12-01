@@ -204,6 +204,8 @@ static PROCESSED_MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
              ) WITHOUT ROWID;
              CREATE INDEX app_reads_site ON app_reads (site_id);",
         ),
+        // NSFW docs (DESIGN.md §6 "NSFW"): flagged by their source.
+        M::up("ALTER TABLE docs ADD COLUMN nsfw INTEGER NOT NULL DEFAULT 0;"),
     ])
 });
 
@@ -344,6 +346,7 @@ pub struct DocRow {
     pub item_key: String,
     pub kind: String,
     pub hash: String,
+    pub nsfw: bool,
 }
 
 /// Everything derived from one contract's state, written to the processed database in one
@@ -810,7 +813,7 @@ impl Store {
 
     pub fn docs_of(&self, contract_id: &str) -> Result<Vec<DocRow>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT doc_id, item_key, kind, hash FROM docs WHERE contract_id = ?1 ORDER BY doc_id",
+            "SELECT doc_id, item_key, kind, hash, nsfw FROM docs WHERE contract_id = ?1 ORDER BY doc_id",
         )?;
         let rows = stmt.query_map([contract_id], |r| {
             Ok(DocRow {
@@ -818,6 +821,7 @@ impl Store {
                 item_key: r.get(1)?,
                 kind: r.get(2)?,
                 hash: r.get(3)?,
+                nsfw: r.get(4)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -890,13 +894,21 @@ impl Store {
         {
             let mut keep = tx.prepare_cached("INSERT INTO current_docs VALUES (?1)")?;
             let mut upsert = tx.prepare_cached(
-                "INSERT INTO docs (doc_id, contract_id, item_key, kind, hash)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT (doc_id) DO UPDATE SET kind = excluded.kind, hash = excluded.hash",
+                "INSERT INTO docs (doc_id, contract_id, item_key, kind, hash, nsfw)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT (doc_id) DO UPDATE
+                 SET kind = excluded.kind, hash = excluded.hash, nsfw = excluded.nsfw",
             )?;
             for d in f.docs {
                 keep.execute([d.doc_id as i64])?;
-                upsert.execute(params![d.doc_id as i64, f.id, d.item_key, d.kind, d.hash])?;
+                upsert.execute(params![
+                    d.doc_id as i64,
+                    f.id,
+                    d.item_key,
+                    d.kind,
+                    d.hash,
+                    d.nsfw
+                ])?;
             }
         }
         tx.execute(
@@ -1779,6 +1791,7 @@ mod tests {
             item_key: "/a".into(),
             kind: "page".into(),
             hash: "h1".into(),
+            nsfw: false,
         }];
         s.record_processed(&processed("A", "S", &docs)).unwrap();
         assert_eq!(s.docs_of("A").unwrap(), docs);

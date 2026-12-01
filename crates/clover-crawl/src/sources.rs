@@ -782,6 +782,7 @@ mod tests {
             author: None,
             ts: None,
             noindex: false,
+            nsfw: false,
         };
         let ids = store.assign_doc_ids(site, &["index.html".into()]).unwrap();
         {
@@ -801,6 +802,7 @@ mod tests {
                     item_key: "index.html".into(),
                     kind: "page".into(),
                     hash: "h".into(),
+                    nsfw: false,
                 }],
                 links: &[],
                 title: None,

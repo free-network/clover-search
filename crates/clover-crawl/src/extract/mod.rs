@@ -31,6 +31,8 @@ pub struct Doc {
     pub ts: Option<u64>,
     /// Opted out of indexing (links are still followed).
     pub noindex: bool,
+    /// Flagged not safe for work by its source (`type:nsfw`).
+    pub nsfw: bool,
 }
 
 pub use clover_index::DocKind;

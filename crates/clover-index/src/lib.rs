@@ -34,6 +34,6 @@ pub use prefix::{
 pub use query::{PAGE_SIZE, Query, RankError, RankedHit, Ranking, page_count, page_range, rank};
 pub use tokenize::{TOKENIZER_VERSION, expansion_prefix, query_prefix, tokenize, tokenize_query};
 pub use types::{
-    BUILTIN_APPS, ParsedQuery, TYPE_TERM_PREFIX, TypeFilter, app_slug, complete_type, known_types,
-    parse_query, remove_type, type_prefix, type_term,
+    BUILTIN_APPS, NSFW, ParsedQuery, TYPE_TERM_PREFIX, TypeFilter, app_slug, complete_type,
+    known_types, parse_query, remove_type, type_prefix, type_term,
 };

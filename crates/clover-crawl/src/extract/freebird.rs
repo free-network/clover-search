@@ -518,6 +518,7 @@ pub fn extract_feed(
             author: Some(b58(author)),
             ts: None,
             noindex,
+            nsfw: false,
         });
     }
 
@@ -542,6 +543,7 @@ pub fn extract_feed(
             author: Some(display.clone()),
             ts: Some(post.time),
             noindex,
+            nsfw: false,
         });
     }
     if bad > 0 {

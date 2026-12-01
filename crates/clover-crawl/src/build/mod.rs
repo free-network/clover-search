@@ -35,7 +35,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail, ensure};
 use clover_index::{
     BUILTIN_APPS, BlockDoc, BlockRef, BucketRef, ChunkHash, ChunkKind, Display, DocInputs, DocKind,
-    DocMeta, FORMAT_VERSION, MANIFEST_SHARD, Manifest, PassageBlock, Posting, RangeRef,
+    DocMeta, FORMAT_VERSION, MANIFEST_SHARD, Manifest, NSFW, PassageBlock, Posting, RangeRef,
     TOKENIZER_VERSION, TYPE_TERM_PREFIX, TopSite, TopSites, Weights, app_slug, bucket_of,
     cut_ranges, cut_words, encode, encode_with_dict, layout_bucket, quantize_pagerank,
     split_passages, teaser, to_cbor, tokenize, train_dictionary, type_term,
@@ -145,6 +145,8 @@ pub fn payload_hash(payload: &[u8]) -> String {
 struct StoreData {
     /// doc_id → contract id, for every doc with a doc row.
     docs: HashMap<u64, String>,
+    /// Docs flagged not safe for work.
+    nsfw: HashSet<u64>,
     blocked_contracts: HashSet<String>,
     blocked_authors: HashSet<String>,
     contracts: Vec<String>,
@@ -205,6 +207,10 @@ fn load_store(crawl_db: &Path, processed_db: &Path) -> Result<StoreData> {
     let mut stmt = conn.prepare("SELECT doc_id, contract_id FROM docs")?;
     let docs = stmt
         .query_map([], |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let nsfw = conn
+        .prepare("SELECT doc_id FROM docs WHERE nsfw")?
+        .query_map([], |r| Ok(r.get::<_, i64>(0)? as u64))?
         .collect::<rusqlite::Result<_>>()?;
     let strings = |sql: &str| -> Result<Vec<String>> {
         let mut stmt = conn.prepare(sql)?;
@@ -271,6 +277,7 @@ fn load_store(crawl_db: &Path, processed_db: &Path) -> Result<StoreData> {
     Ok(StoreData {
         apps,
         docs,
+        nsfw,
         blocked_contracts,
         blocked_authors,
         contracts,
@@ -458,7 +465,11 @@ fn top_sites(
         let main = format!("freenet:{contract}/index.html");
         let e = sites.entry(contract).or_insert((0, 0, d));
         e.0 += 1;
-        e.1 += d.passages.iter().map(|p| p.split_whitespace().count()).sum::<usize>();
+        e.1 += d
+            .passages
+            .iter()
+            .map(|p| p.split_whitespace().count())
+            .sum::<usize>();
         if d.meta.link == main {
             e.2 = d;
         }
@@ -575,6 +586,7 @@ fn read_corpus(searcher: &Searcher, schema: &Schema, store: &StoreData) -> Resul
                 kind,
                 app: None, // set from the app table below
                 ts,
+                nsfw: store.nsfw.contains(&doc_id),
             };
             let data = DocData {
                 meta,
@@ -717,14 +729,17 @@ fn read_corpus(searcher: &Searcher, schema: &Schema, store: &StoreData) -> Resul
         d.inputs.app = doc_apps.get(&id).map(|a| app_index[a.as_str()]);
         docs_without_app += u64::from(d.inputs.app.is_none());
         total_dl += u64::from(d.inputs.dl);
-        // Its type terms: its kind and its app (a kind and an app of the same name are
-        // one type).
+        // Its type terms: its kind, its app (a kind and an app of the same name are
+        // one type) and nsfw if flagged.
         let mut types = vec![d.inputs.kind.name()];
         if let Some(a) = d.inputs.app {
             let a = apps[usize::from(a)].as_str();
             if !types.contains(&a) {
                 types.push(a);
             }
+        }
+        if d.inputs.nsfw && !types.contains(&NSFW) {
+            types.push(NSFW);
         }
         for ty in types {
             type_postings

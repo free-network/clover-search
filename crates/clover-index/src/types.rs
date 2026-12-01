@@ -178,9 +178,8 @@ impl TypeFilter {
             .app
             .and_then(|i| manifest.apps.get(usize::from(i)))
             .map(String::as_str);
-        let has = |t: &String| {
-            t == f.kind.name() || Some(t.as_str()) == app || (f.nsfw && t == NSFW)
-        };
+        let has =
+            |t: &String| t == f.kind.name() || Some(t.as_str()) == app || (f.nsfw && t == NSFW);
         (self.include.is_empty() || self.include.iter().any(has)) && !self.exclude.iter().any(has)
     }
 }

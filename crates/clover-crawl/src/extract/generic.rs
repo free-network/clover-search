@@ -332,6 +332,7 @@ impl Collector {
             author: None,
             ts: None,
             noindex: false,
+            nsfw: false,
         })
     }
 }

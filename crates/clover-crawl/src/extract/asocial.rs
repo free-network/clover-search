@@ -432,6 +432,7 @@ fn work(out: &mut Out, entry: &Entry, catalogs: &[String]) {
         author: Some(key_b58(publisher)),
         ts: Some(ms(entry.published_at())),
         noindex: unlisted,
+        nsfw: false,
     });
 }
 
@@ -471,6 +472,7 @@ fn own(out: &mut Out, owner: PublicKey, store: &Store, catalogs: &[String]) {
             author: Some(author.clone()),
             ts: None,
             noindex: false,
+            nsfw: false,
         });
     }
     for list in Playlists::of(store).iter() {
@@ -493,6 +495,7 @@ fn own(out: &mut Out, owner: PublicKey, store: &Store, catalogs: &[String]) {
             author: Some(author.clone()),
             ts: Some(ms(list.at())),
             noindex: false,
+            nsfw: false,
         });
     }
 }
@@ -550,6 +553,7 @@ fn discussion(
             author: Some(key_b58(c.author())),
             ts: Some(ms(c.written_at())),
             noindex: false,
+            nsfw: false,
         });
     }
     Ok(())

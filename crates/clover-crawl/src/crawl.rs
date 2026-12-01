@@ -1412,6 +1412,7 @@ impl<'a> Crawler<'a> {
                 item_key: doc.item_key.clone(),
                 kind: doc_kind_str(doc.kind).to_string(),
                 hash,
+                nsfw: doc.nsfw,
             });
         }
         for (item_key, (doc_id, _)) in &previous {
@@ -1750,6 +1751,7 @@ mod tests {
             author: None,
             ts: None,
             noindex,
+            nsfw: false,
         }
     }
 
