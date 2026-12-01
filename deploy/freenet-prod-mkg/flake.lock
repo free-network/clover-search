@@ -8,11 +8,11 @@
         "rust-overlay": "rust-overlay_2"
       },
       "locked": {
-        "lastModified": 1796085235,
-        "narHash": "sha256-EDXFRvKb4ZW3x60nkNhhU7pGXFpbWGdU/qsjpGj43r8=",
+        "lastModified": 1796086088,
+        "narHash": "sha256-TvPDnHlInS0K9R7BvU9YeipIxX8WPLeVn1/bXxrp8m4=",
         "owner": "free-network",
         "repo": "clover-search",
-        "rev": "cec2decdfcabfb95f60755a3c3e5772acad24fe3",
+        "rev": "25209f355653d66b032f01dd2ba7f36ddd38e093",
         "type": "github"
       },
       "original": {
