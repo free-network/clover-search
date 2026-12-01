@@ -58,13 +58,20 @@ footer (`#help` in the address).
 * The filter applies to every doc the words find, so `type:peep freenet`
   finds every peep with `freenet`, however many pages of websites match too.
 
+### NSFW
+
+Posts their authors mark not safe for work (Radica's NSFW flag) have the type
+`nsfw` and carry an **NSFW** badge. They are hidden unless **Show NSFW
+results** is on in the settings (⚙), or the query asks for them:
+`type:nsfw` lists only them.
+
 Types are what a doc **is**:
 
 | Type | Docs |
 |---|---|
 | `page` | web pages, Delta pages, asocial works and playlists |
-| `peep` | Freebird peeps, asocial comments |
-| `profile` | Freebird and asocial profiles |
+| `peep` | Freebird peeps, Radica posts and comments, asocial comments |
+| `profile` | Freebird, Radica and asocial profiles |
 | `room` | River rooms |
 | `app` | records of an app's own contracts |
 
@@ -78,6 +85,7 @@ and where it **comes from**:
 | `asocial` | asocial |
 | `delta` | Delta |
 | `freenames` | FreeNames |
+| `radica` | Radica |
 | e.g. `freefold` | an app's own contracts, named after the app: lowercase ASCII letters and digits, anything else becomes `-` (`My App` → `my-app`) |
 
 The UI lists the exact app types of the index you search.

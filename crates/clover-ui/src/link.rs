@@ -165,6 +165,39 @@ pub fn hash_all(hash: &str) -> bool {
     hash_param(hash, "all") == Some("1")
 }
 
+/// Whether a URL hash asks to show NSFW results (`nsfw=1`, DESIGN §6 "NSFW").
+pub fn hash_nsfw(hash: &str) -> bool {
+    hash_param(hash, "nsfw") == Some("1")
+}
+
+/// `hash` with `nsfw=1` added when `on`: the setting is kept in every hash the page
+/// writes, like the trust list.
+pub fn with_nsfw(hash: &str, on: bool) -> String {
+    match (on, hash) {
+        (false, _) => hash.to_owned(),
+        (true, "#") => "#nsfw=1".to_owned(),
+        (true, _) => format!("{hash}&nsfw=1"),
+    }
+}
+
+/// The query an index is asked: `-type:nsfw` in front unless NSFW results are shown or
+/// the query asks for `type:nsfw` itself. In front, so an unfinished last word stays a
+/// prefix.
+pub fn search_query(q: &str, show_nsfw: bool) -> String {
+    let parsed = clover_index::parse_query(q);
+    if show_nsfw
+        || parsed
+            .include
+            .iter()
+            .chain(&parsed.exclude)
+            .any(|t| t == clover_index::NSFW)
+    {
+        q.to_owned()
+    } else {
+        format!("-type:{} {q}", clover_index::NSFW)
+    }
+}
+
 /// The raw (still encoded) value of `key=` in a URL hash.
 pub fn hash_param<'a>(hash: &'a str, key: &str) -> Option<&'a str> {
     let hash = hash.strip_prefix('#').unwrap_or(hash);
@@ -331,6 +364,26 @@ mod tests {
         assert_eq!(hash_query("#river-processed=1"), None);
         assert_eq!(hash_query(""), None);
         assert_eq!(hash_query("#qq=a"), None);
+    }
+
+    #[test]
+    fn nsfw_setting() {
+        assert_eq!(with_nsfw("#", true), "#nsfw=1");
+        assert_eq!(with_nsfw("#q=a", true), "#q=a&nsfw=1");
+        assert_eq!(with_nsfw("#q=a", false), "#q=a");
+        assert!(hash_nsfw(&with_nsfw("#help&idx=X", true)));
+        assert!(!hash_nsfw("#q=a"));
+        assert_eq!(search_query("freen", false), "-type:nsfw freen");
+        assert_eq!(
+            clover_index::query_prefix(
+                &clover_index::parse_query(&search_query("freen", false)).text
+            )
+            .as_deref(),
+            Some("freen")
+        );
+        assert_eq!(search_query("freen", true), "freen");
+        assert_eq!(search_query("x type:nsfw", false), "x type:nsfw");
+        assert_eq!(search_query("x -type:NSFW", false), "x -type:NSFW");
     }
 
     #[test]

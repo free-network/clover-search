@@ -117,6 +117,8 @@ pub fn App() -> Element {
     // The unfinished last word expands to all its completions, not only the most
     // frequent ("Show all words starting with …"); a new search resets it.
     let mut all_words = use_signal(|| link::hash_all(&initial_hash));
+    // Show NSFW results (DESIGN §6 "NSFW"): kept in the URL hash, off by default.
+    let mut show_nsfw = use_signal(|| link::hash_nsfw(&initial_hash));
     // Bumped on every keystroke and search: a completion fetch started for an
     // older value is dropped.
     let mut typed = use_signal(|| 0u64);
@@ -132,6 +134,10 @@ pub fn App() -> Element {
             }
             if *trust_problems.peek() != problems {
                 trust_problems.set(problems);
+            }
+            let nsfw = link::hash_nsfw(&hash);
+            if *show_nsfw.peek() != nsfw {
+                show_nsfw.set(nsfw);
             }
             let wants_help = link::is_help(&hash);
             if *help.peek() != wants_help {
@@ -171,6 +177,7 @@ pub fn App() -> Element {
         let q = query();
         let p = page();
         let all = all_words();
+        let asked = link::search_query(&q, show_nsfw());
         let publishers = trust.read().all();
         async move {
             partial.set(None);
@@ -189,22 +196,24 @@ pub fn App() -> Element {
                 // Wave 1 renders the page from the heads' titles and teasers; wave 2
                 // adds the passages; then, if the order isn't proven, more postings.
                 let first =
-                    multi::search_all(&refs, &q, now, p, Mode::TierA, false, all, report).await;
+                    multi::search_all(&refs, &asked, now, p, Mode::TierA, false, all, report).await;
                 if first.all_failed().is_some() {
                     first
                 } else {
                     partial.set(Some((q.clone(), p, first)));
                     let shown =
-                        multi::search_all(&refs, &q, now, p, Mode::TierA, true, all, report).await;
+                        multi::search_all(&refs, &asked, now, p, Mode::TierA, true, all, report)
+                            .await;
                     if shown.approximate && shown.all_failed().is_none() {
                         partial.set(Some((q.clone(), p, shown)));
-                        multi::search_all(&refs, &q, now, p, Mode::Exact, true, all, report).await
+                        multi::search_all(&refs, &asked, now, p, Mode::Exact, true, all, report)
+                            .await
                     } else {
                         shown
                     }
                 }
             } else {
-                multi::search_all(&refs, &q, now, p, Mode::Complete, true, all, report).await
+                multi::search_all(&refs, &asked, now, p, Mode::Complete, true, all, report).await
             };
             status.with_mut(|st| {
                 for (r, (_, engine)) in search.indexes.iter().zip(&indexes) {
@@ -275,18 +284,21 @@ pub fn App() -> Element {
     // The page shown (tips, top sites or the search) stays.
     let change_trust = move |t: TrustList| {
         let idx = t.hash_value();
-        set_hash(&if *help.peek() {
-            link::help_hash(idx.as_deref())
-        } else if *top_page.peek() {
-            link::top_hash(idx.as_deref())
-        } else {
-            link::state_hash(
-                &query.peek(),
-                *page.peek(),
-                *all_words.peek(),
-                idx.as_deref(),
-            )
-        });
+        set_hash(
+            &if *help.peek() {
+                link::help_hash(idx.as_deref())
+            } else if *top_page.peek() {
+                link::top_hash(idx.as_deref())
+            } else {
+                link::state_hash(
+                    &query.peek(),
+                    *page.peek(),
+                    *all_words.peek(),
+                    idx.as_deref(),
+                )
+            },
+            *show_nsfw.peek(),
+        );
         trust_problems.set(vec![]);
         trust.set(t);
     };
@@ -300,12 +312,10 @@ pub fn App() -> Element {
         suggestions.write().close();
         help.set(false);
         top_page.set(false);
-        set_hash(&link::state_hash(
-            &q,
-            1,
-            false,
-            trust.peek().hash_value().as_deref(),
-        ));
+        set_hash(
+            &link::state_hash(&q, 1, false, trust.peek().hash_value().as_deref()),
+            *show_nsfw.peek(),
+        );
         if *query.peek() == q && *page.peek() == 1 {
             // Searching the same words again retries a failed search.
             results.restart();
@@ -317,12 +327,15 @@ pub fn App() -> Element {
     // Another page of the same results: its doc shards are fetched (the rest
     // comes from the session cache).
     let go_page = move |p: usize| {
-        set_hash(&link::state_hash(
-            &query.peek(),
-            p,
-            *all_words.peek(),
-            trust.peek().hash_value().as_deref(),
-        ));
+        set_hash(
+            &link::state_hash(
+                &query.peek(),
+                p,
+                *all_words.peek(),
+                trust.peek().hash_value().as_deref(),
+            ),
+            *show_nsfw.peek(),
+        );
         page.set(p);
         if let Some(w) = web_sys::window() {
             w.scroll_to_with_x_and_y(0.0, 0.0);
@@ -348,7 +361,10 @@ pub fn App() -> Element {
         suggestions.write().close();
         settings_open.set(false);
         top_page.set(false);
-        set_hash(&link::help_hash(trust.peek().hash_value().as_deref()));
+        set_hash(
+            &link::help_hash(trust.peek().hash_value().as_deref()),
+            *show_nsfw.peek(),
+        );
         help.set(true);
     };
     let open_top = move |e: MouseEvent| {
@@ -357,7 +373,10 @@ pub fn App() -> Element {
         suggestions.write().close();
         settings_open.set(false);
         help.set(false);
-        set_hash(&link::top_hash(trust.peek().hash_value().as_deref()));
+        set_hash(
+            &link::top_hash(trust.peek().hash_value().as_deref()),
+            *show_nsfw.peek(),
+        );
         top_page.set(true);
     };
 
@@ -496,7 +515,7 @@ pub fn App() -> Element {
                         e.prevent_default();
                         help.set(false);
                         top_page.set(false);
-                        set_hash(&link::state_hash("", 1, false, trust.peek().hash_value().as_deref()));
+                        set_hash(&link::state_hash("", 1, false, trust.peek().hash_value().as_deref()), *show_nsfw.peek());
                         typed += 1;
                         suggestions.write().close();
                         draft.set(String::new());
@@ -572,6 +591,25 @@ pub fn App() -> Element {
             }
             if settings_open() {
                 Settings {
+                    nsfw: show_nsfw(),
+                    on_nsfw: move |on: bool| {
+                        show_nsfw.set(on);
+                        set_hash(
+                            &if *help.peek() {
+                                link::help_hash(trust.peek().hash_value().as_deref())
+                            } else if *top_page.peek() {
+                                link::top_hash(trust.peek().hash_value().as_deref())
+                            } else {
+                                link::state_hash(
+                                    &query.peek(),
+                                    *page.peek(),
+                                    *all_words.peek(),
+                                    trust.peek().hash_value().as_deref(),
+                                )
+                            },
+                            on,
+                        );
+                    },
                     trust: trust(),
                     status: status(),
                     problems: trust_problems(),
@@ -616,7 +654,7 @@ pub fn App() -> Element {
                                             1,
                                             true,
                                             trust.peek().hash_value().as_deref(),
-                                        ));
+                                        ),*show_nsfw.peek());
                                         page.set(1);
                                         all_words.set(true);
                                     },
@@ -645,7 +683,7 @@ pub fn App() -> Element {
                                             1,
                                             true,
                                             trust.peek().hash_value().as_deref(),
-                                        ));
+                                        ),*show_nsfw.peek());
                                         page.set(1);
                                         all_words.set(true);
                                     },
@@ -1039,6 +1077,9 @@ fn ResultItem(hit: MergedHit, found_by: Vec<String>, words: Vec<String>, now: u6
                 }
                 div { class: "meta",
                     span { class: "badge kind kind-{kind}", "{kind}" }
+                    if h.ranked.inputs.nsfw {
+                        span { class: "badge nsfw", title: "Marked not safe for work by its author", "NSFW" }
+                    }
                     if let Some(author) = &author {
                         span { "by {author}" }
                     }
@@ -1225,6 +1266,8 @@ fn TopSiteItem(rank: usize, site: TopSite) -> Element {
 /// the URL hash).
 #[component]
 fn Settings(
+    nsfw: bool,
+    on_nsfw: EventHandler<bool>,
     trust: TrustList,
     status: HashMap<[u8; 32], IndexStatus>,
     problems: Vec<String>,
@@ -1254,6 +1297,14 @@ fn Settings(
             div { class: "settings-head",
                 h2 { id: "settings-title", "Indexes searched" }
                 button { class: "link-button", r#type: "button", onclick: move |e| on_close.call(e), "Close" }
+            }
+            label { class: "nsfw-setting",
+                input {
+                    r#type: "checkbox",
+                    checked: nsfw,
+                    onchange: move |e: FormEvent| on_nsfw.call(e.checked()),
+                }
+                " Show NSFW results (posts their authors marked not safe for work)"
             }
             p { class: "hint",
                 "Anyone can run a clover-search crawler and publish an index under their own key. "
@@ -1568,6 +1619,7 @@ fn Help(
                 li { "Several " code { "type:" } " are OR-ed: " {ex("type:peep type:room freenet")} ". A " code { "-type:" } " always wins: " {ex("type:asocial -type:peep")} "." }
                 li { code { "type:" } " alone lists every doc of that type, best first: " {ex("type:asocial")} ", " {ex("type:room")} "." }
                 li { "After " code { "type:" } " the suggestions list the types. Active filters show as chips under the box; × removes one." }
+                li { "Posts their authors mark not safe for work have type " code { "nsfw" } " and are hidden unless “Show NSFW results” is on in the settings (⚙), or you ask for " {ex("type:nsfw")} "." }
                 li { "The filter applies to every doc the words find, however many pages match. An unknown type shows a notice with the valid ones." }
             }
             h3 { "What a doc is" }
@@ -1697,7 +1749,8 @@ fn current_hash() -> Option<String> {
 
 /// Put `hash` in our own URL and, inside the node's shell, in the address bar
 /// (the shell's `{__freenet_shell__, type: "hash"}` message).
-fn set_hash(hash: &str) {
+fn set_hash(hash: &str, nsfw: bool) {
+    let hash = &link::with_nsfw(hash, nsfw);
     let Some(window) = web_sys::window() else {
         return;
     };
