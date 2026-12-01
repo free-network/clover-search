@@ -30,6 +30,7 @@ use crate::store::{
     Confidence, DocRow, Due, Method, ProcessedOutcome, Revive, Source, Status, Store, Stored,
 };
 use crate::text_index::{TextIndex, doc_kind_str};
+use clover_render::Render;
 
 const HOUR: i64 = 60 * 60;
 const DAY: i64 = 24 * HOUR;
@@ -268,6 +269,7 @@ pub(crate) fn extract_pure(
     code_hash: &str,
     state: &[u8],
     params: Option<&[u8]>,
+    render: Option<&Render>,
 ) -> Option<Result<Raw>> {
     let plain = |r: Result<Extracted>| Some(r.map(Raw::Plain));
     let freebird = |r: Result<(Extracted, Vec<freebird::Author>)>| {
@@ -294,7 +296,7 @@ pub(crate) fn extract_pure(
         Kind::AtlasIndex => Some(atlas::read_index(state).map(Raw::AtlasIndex)),
         Kind::Asocial => plain(asocial::extract(id, state, params)),
         Kind::DeltaSite => plain(delta::extract_site(id, code_hash, state)),
-        Kind::Website => plain(website::extract(id, state)),
+        Kind::Website => plain(website::extract(id, state, render)),
         Kind::Unknown => plain(Ok(unknown::extract(id, state))),
         Kind::AppOwned { site_id, label } => plain(Ok(generic::extract(id, site_id, label, state))),
         Kind::FreenamesRegistry => plain(freenames::extract_registry(state).map(|(ex, _)| ex)),
@@ -313,6 +315,18 @@ struct NameCache {
     registry: Option<(String, Vec<(String, String)>)>,
     /// zone state blob → records, aliased `@` (root) and `@/<record>`.
     zones: HashMap<String, Vec<Alias>>,
+}
+
+/// A stored render (zstd JSON in the blob store).
+pub(crate) fn load_render(blobs: &Blobs, blob: &str) -> Result<Render> {
+    serde_json::from_slice(&blobs.get(blob)?).context("decoding render")
+}
+
+/// Words of `text` for view coverage: lowercase alphanumeric runs.
+fn words(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
 }
 
 pub async fn crawl<F: Fetcher>(
@@ -345,6 +359,7 @@ pub(crate) async fn crawl_with<F: Fetcher>(
     let mut busy: HashSet<String> = HashSet::new();
     let budget_left = |started: usize| opts.max_fetches.is_none_or(|max| started < max);
     let mut next_refresh = Instant::now();
+    let mut next_render_check = Instant::now();
     // Set when a fetch found the node unreachable: start nothing new, let the fetches in
     // flight finish, then wait for the node.
     let mut outage: Option<anyhow::Error> = None;
@@ -359,6 +374,10 @@ pub(crate) async fn crawl_with<F: Fetcher>(
             let store: &Store = c.store;
             through_outages(fetcher, move || seed_from_node(store, fetcher)).await?;
             next_refresh = Instant::now() + NODE_CACHE_REFRESH;
+        }
+        if Instant::now() >= next_render_check {
+            c.redo_rendered(unix_now())?;
+            next_render_check = Instant::now() + RENDER_CHECK;
         }
         let free = opts.concurrency - in_flight.len();
         if outage.is_none() && free > 0 && budget_left(started) {
@@ -388,7 +407,9 @@ pub(crate) async fn crawl_with<F: Fetcher>(
                 bail!("the frontier is empty; add seeds first");
             };
             let due_in = Duration::from_secs((at - unix_now()).max(0) as u64);
-            let wait = due_in.min(next_refresh.saturating_duration_since(Instant::now()));
+            let wait = due_in
+                .min(next_refresh.saturating_duration_since(Instant::now()))
+                .min(next_render_check.saturating_duration_since(Instant::now()));
             info!(seconds = wait.as_secs(), "nothing due; waiting");
             tokio::time::sleep(wait).await;
             continue;
@@ -429,7 +450,13 @@ pub(crate) struct Crawler<'a> {
     /// Set while reprocessing stored content: every id found is enqueued with
     /// [`Revive::Always`], and counted here.
     pub(crate) rediscovered: Option<Rediscovered>,
+    /// `(website, render blob)` pairs [`Crawler::redo_rendered`] tried this run, so one
+    /// that fails is not retried every check.
+    rendered_tried: HashSet<(String, String)>,
 }
+
+/// How often the crawl looks for websites with a new render (written by `render`).
+const RENDER_CHECK: Duration = Duration::from_secs(60);
 
 /// Ids found while reprocessing stored content.
 #[derive(Debug, Default)]
@@ -445,6 +472,8 @@ struct Applied<'a> {
     id: &'a str,
     kind: &'a Kind,
     state_hash: &'a str,
+    /// The render the docs were extracted with (websites).
+    render_blob: Option<&'a str>,
     now: i64,
 }
 
@@ -455,6 +484,8 @@ pub(crate) struct Input<'a> {
     pub state: &'a [u8],
     /// The stored instance parameters (`None` for contracts crawled before they were kept).
     pub params: Option<&'a [u8]>,
+    /// The latest good headless render (websites, DESIGN.md §13).
+    pub render_blob: Option<&'a str>,
     pub now: i64,
 }
 
@@ -491,6 +522,7 @@ impl<'a> Crawler<'a> {
             batch: false,
             pending: false,
             rediscovered: None,
+            rendered_tried: HashSet::new(),
         })
     }
 
@@ -827,11 +859,13 @@ impl<'a> Crawler<'a> {
         // extractor keeps them.
         self.store_blobs(id, &fetched)?;
         let params = self.store.params_of(id)?;
+        let render_blob = self.store.render_blob_of(id)?;
         let input = Input {
             id,
             code_hash: &code_hash,
             state: &fetched.state,
             params: params.as_deref(),
+            render_blob: render_blob.as_deref(),
             now,
         };
         // The fetch is recorded in the crawl database before the processed data is written.
@@ -858,7 +892,7 @@ impl<'a> Crawler<'a> {
             input.code_hash,
             input.state,
             &self.resolved,
-            || self.store.app_for_code(input.code_hash),
+            || self.store.app_for(input.id, input.code_hash),
         )?;
         self.process_as(input, kind, None, record)
     }
@@ -874,17 +908,25 @@ impl<'a> Crawler<'a> {
     ) -> Result<Outcome> {
         let Input {
             id,
-            code_hash,
             state,
             params,
+            render_blob,
             now,
+            ..
         } = *input;
+        let render = match (&kind, render_blob) {
+            (Kind::Website, Some(blob)) => match load_render(self.blobs, blob) {
+                Ok(r) => Some(r),
+                Err(e) => return Ok(Outcome::Failed(format!("render {blob}: {e:#}"))),
+            },
+            _ => None,
+        };
         if kind == Kind::FreenamesZone
             && let Some(persona) = params.and_then(|p| p.get(..32))
         {
             self.store.set_zone_persona(id, &hex::encode(persona))?;
         }
-        let extracted = match self.extract(id, &kind, code_hash, state, params, pure) {
+        let extracted = match self.extract(input, &kind, pure, render.as_ref()) {
             Ok(x) => x,
             Err(e) => {
                 return Ok(Outcome::Failed(format!(
@@ -910,11 +952,78 @@ impl<'a> Crawler<'a> {
                 id,
                 kind: &kind,
                 state_hash: &blobs::hash(state),
+                render_blob: render.as_ref().and(render_blob),
                 now,
             },
             &extracted,
         )?;
         Ok(Outcome::Processed)
+    }
+
+    /// Drop rendered views (DESIGN.md §13) whose words, minus the landing view's (the app's
+    /// chrome), all occur in the record docs of the contracts the app read: the per-record
+    /// docs already cover them. Records are those of read contracts the generic extractor
+    /// handles (unknown or app-owned), extracted from their stored state.
+    fn drop_covered_views(&self, site: &str, ex: &mut Extracted, render: &Render) -> Result<()> {
+        let is_view = |d: &Doc| d.item_key.starts_with(website::VIEW_KEY_PREFIX);
+        if !ex.docs.iter().any(is_view) {
+            return Ok(());
+        }
+        let mut records = HashSet::new();
+        for read in &render.reads {
+            let kind = self.store.kind(read)?;
+            if !matches!(
+                kind.as_deref(),
+                Some(classify::UNKNOWN | classify::APP_OWNED)
+            ) {
+                continue;
+            }
+            let Some(stored) = self.store.stored(read)? else {
+                continue;
+            };
+            let state = self.blobs.get(&stored.state_blob)?;
+            for d in generic::extract(read, site, "", &state).docs {
+                records.extend(words(&d.title).chain(words(&d.text)));
+            }
+        }
+        let chrome: HashSet<String> = render
+            .views
+            .first()
+            .map(|v| words(&v.text).collect())
+            .unwrap_or_default();
+        let before = ex.docs.len();
+        ex.docs.retain(|d| {
+            !is_view(d) || !words(&d.text).all(|w| chrome.contains(&w) || records.contains(&w))
+        });
+        if ex.docs.len() < before {
+            debug!(%site, dropped = before - ex.docs.len(), "rendered views covered by app records");
+        }
+        Ok(())
+    }
+
+    /// Re-extract, from their stored state, the websites whose latest render is not the
+    /// one their docs came from (the render service wrote a new one). Returns how many.
+    pub(crate) fn redo_rendered(&mut self, now: i64) -> Result<usize> {
+        let mut done = 0;
+        for id in self.store.rendered_since_processed()? {
+            let Some(s) = self.store.stored(&id)? else {
+                continue;
+            };
+            let Some(blob) = s.render_blob.clone() else {
+                continue;
+            };
+            if !self.rendered_tried.insert((id.clone(), blob)) {
+                continue;
+            }
+            match self.process_stored(&s, now)? {
+                Outcome::Processed => done += 1,
+                Outcome::Failed(why) => warn!(%id, "re-extracting with its new render: {why}"),
+            }
+        }
+        if done > 0 {
+            info!(websites = done, "re-extracted with new renders");
+        }
+        Ok(done)
     }
 
     /// [`Crawler::process`] a contract from its stored state, recording nothing about
@@ -930,6 +1039,7 @@ impl<'a> Crawler<'a> {
             code_hash,
             state: &state,
             params: s.params.as_deref(),
+            render_blob: s.render_blob.as_deref(),
             now,
         };
         // The kind may differ from the one the contract was scheduled under when it was
@@ -978,18 +1088,23 @@ impl<'a> Crawler<'a> {
         Ok(())
     }
 
-    /// `params` are the instance's stored parameters; `pure` is [`extract_pure`]'s result
-    /// when it was run already (on another thread).
+    /// `pure` is [`extract_pure`]'s result when it was run already (on another thread);
+    /// `render` the website's latest render.
     fn extract(
         &mut self,
-        id: &str,
+        input: &Input,
         kind: &Kind,
-        code_hash: &str,
-        state: &[u8],
-        params: Option<&[u8]>,
         pure: Option<Result<Raw>>,
+        render: Option<&Render>,
     ) -> Result<Extracted> {
-        let pure = pure.or_else(|| extract_pure(id, kind, code_hash, state, params));
+        let &Input {
+            id,
+            code_hash,
+            state,
+            params,
+            ..
+        } = input;
+        let pure = pure.or_else(|| extract_pure(id, kind, code_hash, state, params, render));
         let mut ex = match kind {
             Kind::RiverPointer => {
                 let hash = river::room_code_hash_from_pointer(state)?;
@@ -1094,6 +1209,9 @@ impl<'a> Crawler<'a> {
                 ex
             }
         };
+        if let Some(render) = render {
+            self.drop_covered_views(id, &mut ex, render)?;
+        }
         for link in std::mem::take(&mut ex.name_links) {
             match self.resolve_name_link(&link)? {
                 Some(target) if target != id => push_discovered(
@@ -1347,6 +1465,8 @@ impl<'a> Crawler<'a> {
             aliases: &extracted.aliases,
             code_links: &extracted.code_links,
             app_code: &extracted.app_code,
+            app_reads: &extracted.app_reads,
+            render_blob: a.render_blob,
             versions,
         })?;
         if reclassified > 0 {
@@ -1648,6 +1768,7 @@ mod tests {
                 id,
                 kind: &kind,
                 state_hash,
+                render_blob: None,
                 now,
             },
             ex,
@@ -1827,6 +1948,100 @@ mod tests {
             e.store.app_for_code("CODE").unwrap().unwrap().label,
             "title of index.html"
         );
+    }
+
+    /// A render written by the render service (DESIGN.md §13) is merged at the crawl's next
+    /// check: its views become docs (one covered by the app's records is dropped), and the
+    /// contract the app read is attributed to it.
+    #[tokio::test]
+    async fn renders_are_merged_and_their_reads_attributed() {
+        use clover_render::{Render, View};
+        let (site, u) = (id(1), id(2));
+        let mut e = env();
+        let mut node = fake_node();
+        let page = b"<html><head><title>Shell</title></head><body></body></html>".to_vec();
+        node.states.insert(
+            site.clone(),
+            Some(website::tests::container_bytes(&[("index.html", page)])),
+        );
+        node.states.insert(
+            u.clone(),
+            Some(b"{\"post\": \"hello wide world\"}".to_vec()),
+        );
+        for x in [&site, &u] {
+            e.store.add_seed(x).unwrap();
+        }
+        e.crawl(&node).await;
+        assert_eq!(e.store.kind(&site).unwrap().as_deref(), Some("website"));
+        assert_eq!(e.store.kind(&u).unwrap().as_deref(), Some("unknown"));
+        let due = e.store.due_renders(unix_now(), 10).unwrap();
+        assert_eq!(
+            due.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+            [site.as_str()]
+        );
+
+        let view = |route: &str, text: &str| View {
+            route: route.into(),
+            text: text.into(),
+            ..Default::default()
+        };
+        let render = Render {
+            views: vec![
+                view("", "Menu Home"),
+                view("#/post", "Menu Home Hello world, wide"),
+                view("#/about", "Menu about this app"),
+            ],
+            reads: vec![u.clone()],
+            ..Default::default()
+        };
+        let (blob, _) = e.blobs.put(&serde_json::to_vec(&render).unwrap()).unwrap();
+        let state_blob = due[0].state_blob.clone();
+        let now = unix_now();
+        assert_eq!(
+            e.store
+                .record_render(&site, &blob, &state_blob, now, now + 100)
+                .unwrap(),
+            None
+        );
+        assert!(e.store.due_renders(now, 10).unwrap().is_empty());
+        assert_eq!(
+            e.store.rendered_since_processed().unwrap(),
+            std::slice::from_ref(&site)
+        );
+
+        e.crawl(&node).await;
+        assert!(e.store.rendered_since_processed().unwrap().is_empty());
+        let keys: Vec<String> = e
+            .store
+            .docs_of(&site)
+            .unwrap()
+            .into_iter()
+            .map(|d| d.item_key)
+            .collect();
+        assert_eq!(keys, ["index.html", "render:#/about"]);
+        assert_eq!(e.store.kind(&u).unwrap().as_deref(), Some("app-owned"));
+        assert_eq!(e.store.app_for(&u, "CODE").unwrap().unwrap().site_id, site);
+
+        // A second site reading it too makes the attribution ambiguous.
+        let other = id(3);
+        let ex = Extracted {
+            app_reads: vec![u.clone()],
+            ..Default::default()
+        };
+        e.store.add_seed(&other).unwrap();
+        apply(&mut e, &other, Kind::Website, "O", &ex);
+        assert_eq!(e.store.app_for(&u, "CODE").unwrap(), None);
+
+        // A newer render replaces the old blob, which nothing references any more.
+        let (newer, _) = e.blobs.put(b"{\"views\":[]}").unwrap();
+        assert_eq!(
+            e.store
+                .record_render(&site, &newer, &state_blob, now, now)
+                .unwrap(),
+            Some(blob)
+        );
+        e.store.record_render_failure(&site, now + 50).unwrap();
+        assert_eq!(e.store.render_blob_of(&site).unwrap(), Some(newer));
     }
 
     /// `(kind, classify version, extractor version)` recorded for `id`.

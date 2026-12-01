@@ -1067,6 +1067,7 @@ mod tests {
             code_hash: &hash,
             state: &state,
             params,
+            render_blob: None,
             now: 0,
         };
         let failed = c.process(&input(None), |_, _| Ok(())).unwrap();

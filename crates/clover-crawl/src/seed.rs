@@ -233,9 +233,10 @@ impl NodeSubscriber {
                 .await
                 .map_err(|_| SubError::Connection(anyhow!("GET {key} timed out")))?;
             match r {
-                Ok(HostResponse::ContractResponse(ContractResponse::GetResponse { key: k, .. }))
-                    if *k.id() == instance =>
-                {
+                Ok(HostResponse::ContractResponse(ContractResponse::GetResponse {
+                    key: k,
+                    ..
+                })) if *k.id() == instance => {
                     return Ok(());
                 }
                 Ok(HostResponse::ContractResponse(ContractResponse::NotFound { instance_id }))

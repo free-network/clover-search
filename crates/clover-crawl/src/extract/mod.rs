@@ -64,6 +64,8 @@ pub struct Extracted {
     /// Delta site prefixes linked to (`<Delta container>/#<prefix>`), as found; the crawler
     /// derives their site ids from the current site contract code hash.
     pub delta_sites: Vec<String>,
+    /// Contracts a website's app read while rendered (DESIGN.md §13): app attribution.
+    pub app_reads: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

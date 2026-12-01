@@ -38,7 +38,9 @@ use tracing::{info, warn};
 
 use crate::blobs::Blobs;
 use crate::classify::{self, Kind, Resolved, Versions, classify};
-use crate::crawl::{Crawler, Input, Outcome, POINTERS, Raw, Rediscovered, extract_pure, unix_now};
+use crate::crawl::{
+    Crawler, Input, Outcome, POINTERS, Raw, Rediscovered, extract_pure, load_render, unix_now,
+};
 use crate::extract::delta;
 use crate::extract::freebird::FreebirdKind;
 use crate::extract::links;
@@ -328,11 +330,27 @@ fn prepare(
     let code_hash = code_hash_of(s)?;
     let state = blobs.get(&s.state_blob)?;
     let kind = classify(&s.id, code_hash, &state, resolved, || {
-        apps.get(code_hash)
+        apps.get(&s.id)
             .cloned()
-            .with_context(|| format!("internal: no app map entry for {code_hash}"))
+            .with_context(|| format!("internal: no app map entry for {}", s.id))
     })?;
-    let pure = extract_pure(&s.id, &kind, code_hash, &state, s.params.as_deref());
+    // A website's render is loaded here too; a bad one fails in `process_as`, which loads it
+    // again when `pure` is None.
+    let render = match (&kind, &s.render_blob) {
+        (Kind::Website, Some(blob)) => load_render(blobs, blob).ok(),
+        _ => None,
+    };
+    let pure = match (&kind, &s.render_blob, &render) {
+        (Kind::Website, Some(_), None) => None,
+        _ => extract_pure(
+            &s.id,
+            &kind,
+            code_hash,
+            &state,
+            s.params.as_deref(),
+            render.as_ref(),
+        ),
+    };
     Ok(Prepared { kind, state, pure })
 }
 
@@ -344,13 +362,11 @@ fn run_stage(
     now: i64,
     mut done: impl FnMut(&mut Crawler, &Stored, Outcome) -> Result<()>,
 ) -> Result<()> {
-    // The app map as this step's classification sees it (see the module docs).
+    // The app map as this step's classification sees it (see the module docs), by id
+    // (apps are found by code hash and by rendered reads).
     let mut apps: HashMap<String, Option<App>> = HashMap::new();
     for s in stage {
-        let code_hash = code_hash_of(s)?;
-        if !apps.contains_key(code_hash) {
-            apps.insert(code_hash.to_owned(), c.store.app_for_code(code_hash)?);
-        }
+        apps.insert(s.id.clone(), c.store.app_for(&s.id, code_hash_of(s)?)?);
     }
     let (blobs, resolved) = (c.blobs, c.resolved.clone());
     let stop = AtomicBool::new(false);
@@ -387,6 +403,7 @@ fn run_stage(
                     code_hash: code_hash_of(s)?,
                     state: &p.state,
                     params: s.params.as_deref(),
+                    render_blob: s.render_blob.as_deref(),
                     now,
                 };
                 let outcome = c.process_as(&input, p.kind, p.pure, |_, _| Ok(()))?;

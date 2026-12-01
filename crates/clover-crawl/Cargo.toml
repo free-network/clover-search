@@ -20,6 +20,7 @@ blake3 = "1.8.8"
 bs58 = "0.5"
 ciborium.workspace = true
 clover-index = { workspace = true, features = ["build"] }
+clover-render.workspace = true
 # Delta wire types (LGPL-3.0), pinned: site ids re-key on any change to them.
 delta-core = { git = "https://github.com/freenet/delta", rev = "bcf0f229faf0140a0121c53d24559a4db8996ae8" }
 ed25519-dalek = { version = "2.2", features = ["serde"] }

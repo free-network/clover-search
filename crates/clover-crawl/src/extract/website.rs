@@ -11,7 +11,7 @@
 //! ([`wasm_code_hash`]). Code hashes the app's JS/HTML lists next to one of those
 //! (see [`hash_runs`]) become `AppCode` entries too, with `file` = `js:<path>`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read};
 use std::path::Path;
 use std::sync::LazyLock;
@@ -20,6 +20,8 @@ use anyhow::Context;
 use regex::bytes::Regex;
 use scraper::{ElementRef, Html, Node};
 use xz2::read::XzDecoder;
+
+use clover_render::Render;
 
 use super::links::{self, LinkSet};
 use super::{AppCode, Doc, DocKind, Extracted};
@@ -62,13 +64,19 @@ fn read_len(b: &[u8]) -> Option<(u64, &[u8])> {
     Some((u64::from_be_bytes(*len), rest))
 }
 
-pub fn extract(contract_id: &str, state: &[u8]) -> anyhow::Result<Extracted> {
+/// `render` is the site's latest headless render, merged as DESIGN.md §13 describes.
+pub fn extract(
+    contract_id: &str,
+    state: &[u8],
+    render: Option<&Render>,
+) -> anyhow::Result<Extracted> {
     let web = web_bytes(state).context("state is not a web container")?;
     let mut links = LinkSet::new(contract_id);
     let mut docs = Vec::new();
     let mut disallow_all = false;
     let mut app_code = Vec::new();
     let mut script_runs = Vec::new();
+    let mut descriptions = HashMap::new();
     // `src`/`href` values on index.html, and code links of each script/wasm asset.
     let mut index_refs = Vec::new();
     let mut asset_code = Vec::new();
@@ -125,7 +133,9 @@ pub fn extract(contract_id: &str, state: &[u8]) -> anyhow::Result<Extracted> {
             }
         } else if ext == "html" || ext == "htm" {
             let mut refs = Vec::new();
-            docs.push(page(contract_id, &path, &bytes, &mut links, &mut refs));
+            let (doc, description) = page(contract_id, &path, &bytes, &mut links, &mut refs);
+            descriptions.insert(path.clone(), description);
+            docs.push(doc);
             if path == "index.html" {
                 index_refs = refs;
             }
@@ -154,6 +164,9 @@ pub fn extract(contract_id: &str, state: &[u8]) -> anyhow::Result<Extracted> {
             urls.into_iter().for_each(|u| links.add_code_link(u));
         }
     }
+    if let Some(render) = render {
+        merge_render(contract_id, render, &mut docs, &descriptions, &mut links);
+    }
     if disallow_all {
         docs.iter_mut().for_each(|d| d.noindex = true);
     }
@@ -178,6 +191,7 @@ pub fn extract(contract_id: &str, state: &[u8]) -> anyhow::Result<Extracted> {
     Ok(Extracted {
         docs,
         app_code,
+        app_reads: render.map(|r| r.reads.clone()).unwrap_or_default(),
         ..links.into_extracted()
     })
 }
@@ -251,13 +265,14 @@ fn references(r: &str, path: &str) -> bool {
     r == path || r.strip_suffix(path).is_some_and(|p| p.ends_with('/'))
 }
 
+/// The page's doc and its meta description (empty when it has none).
 fn page(
     contract_id: &str,
     path: &str,
     bytes: &[u8],
     links: &mut LinkSet,
     refs: &mut Vec<String>,
-) -> Doc {
+) -> (Doc, String) {
     let html = Html::parse_document(&String::from_utf8_lossy(bytes));
     let (mut title, mut h1, mut description) = (None, None, None);
     let mut noindex = false;
@@ -314,8 +329,83 @@ fn page(
         .flatten()
         .find(|t| !t.is_empty())
         .unwrap_or_else(|| path.to_owned());
-    let text = normalize(&format!("{} {body}", description.unwrap_or_default()));
-    doc(contract_id, path, title, text, noindex)
+    let description = description.unwrap_or_default();
+    let text = normalize(&format!("{description} {body}"));
+    (doc(contract_id, path, title, text, noindex), description)
+}
+
+/// Prefix of the `item_key` of a rendered view that is not a static page.
+pub const VIEW_KEY_PREFIX: &str = "render:";
+
+/// Merge a headless render into the static docs (DESIGN.md §13): a view of a static page
+/// replaces that page's text (its meta description kept in front, its `noindex` kept);
+/// other views become docs keyed `render:<route>` (`@<n>` for the n-th clicked state of a
+/// route) unless their text duplicates a doc. Rendered text and links are scanned for
+/// contract links but never for code-host links, and the contracts the app read are links.
+fn merge_render(
+    contract_id: &str,
+    render: &Render,
+    docs: &mut Vec<Doc>,
+    descriptions: &HashMap<String, String>,
+    links: &mut LinkSet,
+) {
+    links.scan_code = false;
+    for id in &render.reads {
+        links.add_link(id);
+    }
+    let fallback_title = render
+        .views
+        .first()
+        .map(|v| v.title.clone())
+        .filter(|t| !t.is_empty())
+        .or_else(|| {
+            docs.iter()
+                .find(|d| d.item_key == "index.html")
+                .map(|d| d.title.clone())
+        })
+        .unwrap_or_else(|| contract_id.chars().take(8).collect());
+    let mut clicked: HashMap<&str, usize> = HashMap::new();
+    // Texts of the views merged so far (a doc's text may also carry its description).
+    let mut seen: HashSet<String> = HashSet::new();
+    for view in &render.views {
+        links.scan(view.text.as_bytes());
+        for href in &view.links {
+            links.scan(href.as_bytes());
+        }
+        let text = normalize(&view.text);
+        if text.is_empty() || seen.contains(&text) {
+            continue;
+        }
+        let route = view.route.trim_start_matches(['.', '/']);
+        let key = if !view.clicks.is_empty() {
+            let n = clicked.entry(view.route.as_str()).or_default();
+            *n += 1;
+            format!("{VIEW_KEY_PREFIX}{route}@{n}")
+        } else if route.contains('#') {
+            format!("{VIEW_KEY_PREFIX}{route}")
+        } else if route.is_empty() {
+            "index.html".to_owned()
+        } else {
+            route.to_owned()
+        };
+        let title = Some(view.title.clone()).filter(|t| !t.is_empty());
+        seen.insert(text.clone());
+        if let Some(d) = docs.iter_mut().find(|d| d.item_key == key) {
+            let description = descriptions
+                .get(&key)
+                .map(String::as_str)
+                .unwrap_or_default();
+            d.text = normalize(&format!("{description} {text}"));
+            if let Some(t) = title {
+                d.title = t;
+            }
+        } else if !docs.iter().any(|d| d.text == text) {
+            let title = title.unwrap_or_else(|| fallback_title.clone());
+            let mut d = doc(contract_id, &key, title, text, false);
+            d.link = format!("freenet:{contract_id}/{route}");
+            docs.push(d);
+        }
+    }
 }
 
 fn doc(contract_id: &str, path: &str, title: String, text: String, noindex: bool) -> Doc {
@@ -419,9 +509,8 @@ pub(crate) mod tests {
             <body><h1>About us</h1>
             <a href="https://github.com/random/mention">x</a></body></html>"#
             .to_owned();
-        let js = format!(
-            r#"fetch("/v1/contract/web/{ATLAS}/"); // https://github.com/owner/source"#
-        );
+        let js =
+            format!(r#"fetch("/v1/contract/web/{ATLAS}/"); // https://github.com/owner/source"#);
         let files = [
             ("./index.html", index),
             ("about.html", about),
@@ -438,7 +527,7 @@ pub(crate) mod tests {
         assert!(!is_webapp(&state[..state.len() - 1]));
         assert!(!is_webapp(b"not a container"));
 
-        let out = extract(OWN, &state).unwrap();
+        let out = extract(OWN, &state, None).unwrap();
         let [index, about, notes] = &out.docs[..] else {
             panic!("{:#?}", out.docs)
         };
@@ -479,7 +568,10 @@ pub(crate) mod tests {
                 "https://github.com/owner/source"
             ]
         );
-        assert!(references("/v1/contract/web/X/assets/app.js", "assets/app.js"));
+        assert!(references(
+            "/v1/contract/web/X/assets/app.js",
+            "assets/app.js"
+        ));
         assert!(!references("/v1/contract/web/X/myapp.js", "app.js"));
         assert!(out.aliases.is_empty());
         assert_eq!(
@@ -490,7 +582,7 @@ pub(crate) mod tests {
         // robots.txt opts the whole site out; links are still followed.
         let mut files = files.to_vec();
         files.push(("robots.txt", "User-agent: *\nDisallow: /\n".to_owned()));
-        let out = extract(OWN, &container(&files)).unwrap();
+        let out = extract(OWN, &container(&files), None).unwrap();
         assert!(out.docs.iter().all(|d| d.noindex));
         assert_eq!(out.discovered.len(), 4);
     }
@@ -506,7 +598,7 @@ pub(crate) mod tests {
         let id = format!("freenet:{BLOG}");
         png[..id.len()].copy_from_slice(id.as_bytes());
         let state = container_bytes(&[("big.txt", text.clone().into_bytes()), ("big.png", png)]);
-        let out = extract(OWN, &state).unwrap();
+        let out = extract(OWN, &state, None).unwrap();
         let [d] = &out.docs[..] else {
             panic!("{:#?}", out.docs.len())
         };
@@ -551,7 +643,7 @@ pub(crate) mod tests {
             ("junk.wasm", b"not wasm".to_vec()),
             ("app.js", js.into_bytes()),
         ];
-        let out = extract(OWN, &container_bytes(&files)).unwrap();
+        let out = extract(OWN, &container_bytes(&files), None).unwrap();
         let code = |h: &str, f: &str| AppCode {
             code_hash: h.to_owned(),
             file: f.to_owned(),
@@ -565,6 +657,92 @@ pub(crate) mod tests {
                 code(&older, "js:app.js")
             ]
         );
+    }
+
+    #[test]
+    fn render_merges_with_static_docs() {
+        use clover_render::View;
+        let index = r#"<html><head><title>Shell</title>
+            <meta name="description" content="An app"></head>
+            <body><noscript>needs js</noscript></body></html>"#;
+        let hidden = r#"<html><head><meta name="robots" content="noindex"></head>
+            <body>static secret</body></html>"#;
+        let state = container(&[
+            ("index.html", index.to_owned()),
+            ("secret.html", hidden.to_owned()),
+            (
+                "old.html",
+                "<html><body>only static</body></html>".to_owned(),
+            ),
+        ]);
+        let view = |route: &str, clicks: &[&str], title: &str, text: &str| View {
+            route: route.into(),
+            clicks: clicks.iter().map(|c| c.to_string()).collect(),
+            title: title.into(),
+            text: text.into(),
+            links: vec![],
+        };
+        let mut landing = view("", &[], "Live App", "Welcome   to the app");
+        landing.links = vec![format!("/v1/contract/web/{BLOG}/")];
+        let render = Render {
+            views: vec![
+                landing,
+                view("secret.html", &[], "", "rendered secret"),
+                view(
+                    "#/about",
+                    &[],
+                    "",
+                    "About us https://github.com/some/mention",
+                ),
+                view("#/about", &["More"], "", "About us and more"),
+                view("#/dup", &[], "", "Welcome to the app"),
+                view("#/empty", &[], "", "  "),
+            ],
+            reads: vec![ATLAS.to_owned()],
+            ..Default::default()
+        };
+        let out = extract(OWN, &state, Some(&render)).unwrap();
+        let docs: Vec<_> = out
+            .docs
+            .iter()
+            .map(|d| {
+                (
+                    d.item_key.as_str(),
+                    d.title.as_str(),
+                    d.text.as_str(),
+                    d.noindex,
+                )
+            })
+            .collect();
+        assert_eq!(
+            docs,
+            [
+                ("index.html", "Live App", "An app Welcome to the app", false),
+                ("secret.html", "secret.html", "rendered secret", true),
+                ("old.html", "old.html", "only static", false),
+                (
+                    "render:#/about",
+                    "Live App",
+                    "About us https://github.com/some/mention",
+                    false
+                ),
+                ("render:#/about@1", "Live App", "About us and more", false),
+            ]
+        );
+        assert_eq!(out.docs[3].link, format!("freenet:{OWN}/#/about"));
+        // Rendered text never gives code links; the app's reads and rendered links are links.
+        assert!(out.code_links.is_empty());
+        assert_eq!(out.app_reads, [ATLAS]);
+        let ids: Vec<_> = out
+            .discovered
+            .iter()
+            .map(|d| (d.id.as_str(), d.candidate))
+            .collect();
+        assert_eq!(ids, [(ATLAS, false), (BLOG, false)]);
+        // Without a render: static docs only.
+        let plain = extract(OWN, &state, None).unwrap();
+        assert_eq!(plain.docs[0].text, "An app");
+        assert!(plain.app_reads.is_empty());
     }
 
     /// Needs a local node that can fetch Freebird's site. Its only GitHub URL is in its UI
@@ -585,7 +763,7 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .expect("Freebird site not found");
-        let out = extract(FREEBIRD, &site.state).unwrap();
+        let out = extract(FREEBIRD, &site.state, None).unwrap();
         assert!(out.code_links.is_empty(), "{:?}", out.code_links);
     }
 
@@ -607,7 +785,7 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .expect("Freefold site not found");
-        let out = extract(FREEFOLD, &site.state).unwrap();
+        let out = extract(FREEFOLD, &site.state, None).unwrap();
         let hash_of = |file: &str| {
             out.app_code
                 .iter()

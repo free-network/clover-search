@@ -140,6 +140,8 @@ pub(crate) fn crawl() -> Crawl {
                 aliases: &[],
                 code_links: &[],
                 app_code: &[],
+                app_reads: &[],
+                render_blob: None,
                 versions: (1, 1),
             })
             .unwrap();
@@ -318,6 +320,8 @@ fn add_contract(c: &Crawl, id: &str, kind: &str, docs: &[Doc]) -> Vec<u32> {
             aliases: &[],
             code_links: &[],
             app_code: &[],
+            app_reads: &[],
+            render_blob: None,
             versions: (1, 1),
         })
         .unwrap();

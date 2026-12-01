@@ -807,6 +807,8 @@ mod tests {
                 aliases: &[],
                 code_links: &[],
                 app_code: &[],
+                app_reads: &[],
+                render_blob: None,
                 versions: (1, 1),
             })
             .unwrap();
@@ -987,6 +989,8 @@ mod tests {
                     title: None,
                     aliases: &[],
                     code_links,
+                    app_reads: &[],
+                    render_blob: None,
                     versions: (1, 1),
                     app_code: &[],
                 })

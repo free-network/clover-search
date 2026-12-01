@@ -629,6 +629,7 @@ dependencies = [
  "chunk-contract",
  "ciborium",
  "clover-index",
+ "clover-render",
  "delta-core",
  "ed25519-dalek 2.2.0",
  "fn-atlas-common",

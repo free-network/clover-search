@@ -22,8 +22,9 @@ use rusqlite_migration::{M, Migrations};
 use crate::extract::{Alias, AppCode, Discovered};
 
 static CRAWL_MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
-    Migrations::new(vec![M::up(
-        "CREATE TABLE contracts (
+    Migrations::new(vec![
+        M::up(
+            "CREATE TABLE contracts (
             id TEXT PRIMARY KEY NOT NULL,
             code_hash TEXT,
             fetched_at INTEGER,
@@ -90,7 +91,22 @@ static CRAWL_MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
             zone_id TEXT PRIMARY KEY NOT NULL,
             persona TEXT NOT NULL
         );",
-    )])
+        ),
+        // Headless renders of websites (DESIGN.md §13): crawl data, written by `render`.
+        M::up(
+            "CREATE TABLE renders (
+            contract_id TEXT PRIMARY KEY NOT NULL,
+            -- Latest good render (zstd JSON `clover_render::Render` blob), kept on failures.
+            blob TEXT,
+            -- The site's state blob that render saw.
+            state_blob TEXT,
+            rendered_at INTEGER,
+            next_render INTEGER NOT NULL DEFAULT 0,
+            failures INTEGER NOT NULL DEFAULT 0
+        ) WITHOUT ROWID;
+        CREATE INDEX renders_blob ON renders (blob);",
+        ),
+    ])
 });
 
 static PROCESSED_MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
@@ -177,6 +193,17 @@ static PROCESSED_MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
             "ALTER TABLE processed ADD COLUMN classify_version INTEGER NOT NULL DEFAULT 0;
              ALTER TABLE processed ADD COLUMN extractor_version INTEGER NOT NULL DEFAULT 0;",
         ),
+        // Renders (DESIGN.md §13): the render a website was last extracted with, and the
+        // contracts each site's app read while rendered (app attribution).
+        M::up(
+            "ALTER TABLE processed ADD COLUMN render_blob TEXT;
+             CREATE TABLE app_reads (
+                contract_id TEXT NOT NULL,
+                site_id TEXT NOT NULL,
+                PRIMARY KEY (contract_id, site_id)
+             ) WITHOUT ROWID;
+             CREATE INDEX app_reads_site ON app_reads (site_id);",
+        ),
     ])
 });
 
@@ -228,7 +255,8 @@ pub struct Enqueued {
 
 /// How many contracts point at a blob, as state or as code.
 const BLOB_REFS: &str = "SELECT (SELECT count(*) FROM contracts WHERE state_blob = ?1)
-     + (SELECT count(*) FROM contracts WHERE code_blob = ?1)";
+     + (SELECT count(*) FROM contracts WHERE code_blob = ?1)
+     + (SELECT count(*) FROM renders WHERE blob = ?1)";
 
 /// `processed` gives the kind and the state hash last processed.
 const DUE_SELECT: &str = "SELECT c.id, c.code_hash, p.state_hash, p.kind, c.depth, c.status,
@@ -335,6 +363,10 @@ pub struct ProcessedOutcome<'a> {
     pub aliases: &'a [Alias],
     pub code_links: &'a [String],
     pub app_code: &'a [AppCode],
+    /// Contracts this site's app read while rendered (websites only).
+    pub app_reads: &'a [String],
+    /// The render blob the docs were extracted with (websites only).
+    pub render_blob: Option<&'a str>,
     /// `(classify, extractor)` processor versions (`classify::Versions`).
     pub versions: (u32, u32),
 }
@@ -346,6 +378,17 @@ pub struct Stored {
     pub code_hash: Option<String>,
     pub state_blob: String,
     pub params: Option<Vec<u8>>,
+    /// Latest good render (websites, DESIGN.md §13).
+    pub render_blob: Option<String>,
+}
+
+/// A website due for rendering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderDue {
+    pub id: String,
+    pub state_blob: String,
+    /// Consecutive failed renders.
+    pub failures: u32,
 }
 
 /// What `migrate-layout` copied.
@@ -806,19 +849,22 @@ impl Store {
         let tx = self.conn.savepoint()?;
         tx.execute(
             "INSERT INTO processed
-                (contract_id, kind, state_hash, title, classify_version, extractor_version)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                (contract_id, kind, state_hash, title, classify_version, extractor_version,
+                 render_blob)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT (contract_id) DO UPDATE SET
                 kind = excluded.kind, state_hash = excluded.state_hash, title = excluded.title,
                 classify_version = excluded.classify_version,
-                extractor_version = excluded.extractor_version",
+                extractor_version = excluded.extractor_version,
+                render_blob = excluded.render_blob",
             params![
                 f.id,
                 f.kind,
                 f.state_hash,
                 f.title,
                 f.versions.0,
-                f.versions.1
+                f.versions.1,
+                f.render_blob
             ],
         )?;
 
@@ -874,11 +920,19 @@ impl Store {
                 ins.execute(params![c.code_hash, f.id, c.file])?;
             }
         }
+        tx.execute("DELETE FROM app_reads WHERE site_id = ?1", [f.id])?;
+        {
+            let mut ins = tx.prepare_cached("INSERT OR IGNORE INTO app_reads VALUES (?1, ?2)")?;
+            for id in f.app_reads.iter().filter(|r| *r != f.id) {
+                ins.execute(params![id, f.id])?;
+            }
+        }
         let reclassify: Vec<String> = {
             let mut stmt = tx.prepare_cached(
                 "SELECT p.contract_id FROM processed p JOIN contracts c ON c.id = p.contract_id
                  WHERE p.kind = 'unknown'
-                   AND c.code_hash IN (SELECT code_hash FROM app_code WHERE site_id = ?1)",
+                   AND (c.code_hash IN (SELECT code_hash FROM app_code WHERE site_id = ?1)
+                        OR p.contract_id IN (SELECT contract_id FROM app_reads WHERE site_id = ?1))",
             )?;
             stmt.query_map([f.id], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?
@@ -946,6 +1000,108 @@ impl Store {
         Ok(orphans)
     }
 
+    /// Websites due for a render (DESIGN.md §13), at most `limit`: never rendered first,
+    /// then those whose state changed since their last good render, then the longest due.
+    pub fn due_renders(&self, now: i64, limit: usize) -> Result<Vec<RenderDue>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT c.id, c.state_blob, coalesce(r.failures, 0) FROM processed p
+             JOIN contracts c ON c.id = p.contract_id
+             LEFT JOIN renders r ON r.contract_id = c.id
+             WHERE p.kind = 'website' AND c.state_blob IS NOT NULL
+               AND (r.contract_id IS NULL OR r.next_render <= ?1
+                    OR (r.failures = 0 AND r.state_blob IS NOT c.state_blob))
+             ORDER BY r.contract_id IS NOT NULL, r.state_blob IS c.state_blob, r.next_render, c.id
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![now, limit as i64], |r| {
+            Ok(RenderDue {
+                id: r.get(0)?,
+                state_blob: r.get(1)?,
+                failures: r.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Record a good render of `id` (blob `blob`, of the site's state `state_blob`), due
+    /// again at `next`. Returns the previous render blob when nothing references it any
+    /// more; the caller deletes it.
+    pub fn record_render(
+        &mut self,
+        id: &str,
+        blob: &str,
+        state_blob: &str,
+        now: i64,
+        next: i64,
+    ) -> Result<Option<String>> {
+        let tx = self.conn.savepoint()?;
+        let old: Option<String> = tx
+            .query_row(
+                "SELECT blob FROM renders WHERE contract_id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        tx.execute(
+            "INSERT INTO renders (contract_id, blob, state_blob, rendered_at, next_render, failures)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0)
+             ON CONFLICT (contract_id) DO UPDATE SET blob = excluded.blob,
+                state_blob = excluded.state_blob, rendered_at = excluded.rendered_at,
+                next_render = excluded.next_render, failures = 0",
+            params![id, blob, state_blob, now, next],
+        )?;
+        let orphan = match old.filter(|o| o != blob) {
+            Some(o) if tx.query_row(BLOB_REFS, [&o], |r| r.get::<_, i64>(0))? == 0 => Some(o),
+            _ => None,
+        };
+        tx.commit()?;
+        Ok(orphan)
+    }
+
+    /// Record a failed render of `id` (the last good one is kept), retried at `retry`.
+    pub fn record_render_failure(&mut self, id: &str, retry: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO renders (contract_id, next_render, failures) VALUES (?1, ?2, 1)
+             ON CONFLICT (contract_id) DO UPDATE SET
+                next_render = excluded.next_render, failures = failures + 1",
+            params![id, retry],
+        )?;
+        Ok(())
+    }
+
+    /// The latest good render blob of `id`.
+    pub fn render_blob_of(&self, id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT blob FROM renders WHERE contract_id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    /// Websites whose latest good render is not the one their docs were extracted with.
+    pub fn rendered_since_processed(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT p.contract_id FROM processed p
+             JOIN renders r ON r.contract_id = p.contract_id
+             WHERE p.kind = 'website' AND r.blob IS NOT NULL AND r.blob IS NOT p.render_blob
+             ORDER BY p.contract_id",
+        )?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// How long a writer waits for the other process's lock (the render service shares
+    /// `crawl.sqlite` with the crawler, whose batches can hold it for a while).
+    pub fn set_busy_timeout(&self, timeout: std::time::Duration) -> Result<()> {
+        self.conn.busy_timeout(timeout)?;
+        Ok(())
+    }
+
     /// `(state_blob, code_blob)` of a contract.
     pub fn blobs_of(&self, id: &str) -> Result<Option<(Option<String>, Option<String>)>> {
         Ok(self
@@ -981,7 +1137,8 @@ impl Store {
 
     fn stored_where<P: rusqlite::Params>(&self, filter: &str, p: P) -> Result<Vec<Stored>> {
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT id, code_hash, state_blob, params FROM contracts
+            "SELECT id, code_hash, state_blob, params,
+                    (SELECT blob FROM renders WHERE contract_id = id) FROM contracts
              {} {} state_blob IS NOT NULL ORDER BY id",
             filter,
             if filter.is_empty() { "WHERE" } else { "AND" }
@@ -992,6 +1149,7 @@ impl Store {
                 code_hash: r.get(1)?,
                 state_blob: r.get(2)?,
                 params: r.get(3)?,
+                render_blob: r.get(4)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -1065,9 +1223,30 @@ impl Store {
                 |r| r.get(0),
             )
             .optional()?;
-        let Some(site_id) = site else {
-            return Ok(None);
+        site.map(|s| self.app_of_site(s)).transpose()
+    }
+
+    /// The app of contract `id` with code `code_hash`: by code ([`Store::app_for_code`]),
+    /// else the one site whose app read it while rendered (none when several did).
+    pub fn app_for(&self, id: &str, code_hash: &str) -> Result<Option<App>> {
+        if let Some(app) = self.app_for_code(code_hash)? {
+            return Ok(Some(app));
+        }
+        let sites: Vec<String> = {
+            let mut stmt = self
+                .conn
+                .prepare_cached("SELECT site_id FROM app_reads WHERE contract_id = ?1 LIMIT 2")?;
+            stmt.query_map([id], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?
         };
+        match <[String; 1]>::try_from(sites) {
+            Ok([site]) => self.app_of_site(site).map(Some),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// The app shipped by site `site_id`, labelled as [`Store::app_for_code`] describes.
+    fn app_of_site(&self, site_id: String) -> Result<App> {
         let alias: Option<String> = self
             .conn
             .query_row(
@@ -1088,7 +1267,7 @@ impl Store {
         let label = alias
             .or(title.filter(|t| !t.trim().is_empty()))
             .unwrap_or_else(|| site_id.chars().take(8).collect());
-        Ok(Some(App { site_id, label }))
+        Ok(App { site_id, label })
     }
 
     /// Alias names of `target`, leaving out those given by `except_source`.
@@ -1442,7 +1621,6 @@ impl Store {
     }
 
     /// The kind a contract was last processed as.
-    #[cfg(test)]
     pub fn kind(&self, id: &str) -> Result<Option<String>> {
         Ok(self
             .conn
@@ -1522,6 +1700,8 @@ mod tests {
             aliases: &[],
             code_links: &[],
             app_code: &[],
+            app_reads: &[],
+            render_blob: None,
             versions: (1, 1),
         }
     }
@@ -1672,7 +1852,11 @@ mod tests {
 
     fn next_fetch(s: &Store, id: &str) -> Option<i64> {
         s.conn
-            .query_row("SELECT next_fetch FROM contracts WHERE id = ?1", [id], |r| r.get(0))
+            .query_row(
+                "SELECT next_fetch FROM contracts WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
             .unwrap()
     }
 

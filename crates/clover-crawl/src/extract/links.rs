@@ -157,6 +157,11 @@ impl LinkSet {
         self.add(&bs58::encode(key).into_string(), true);
     }
 
+    /// Adds a contract id known to exist (e.g. one an app was seen reading), not a candidate.
+    pub fn add_link(&mut self, id: &str) {
+        self.add(id, false);
+    }
+
     /// Adds an already normalized repo URL (see [`normalize_code_url`]).
     pub fn add_code_link(&mut self, url: String) {
         if self.code_seen.insert(url.clone()) {
