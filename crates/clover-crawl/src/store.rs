@@ -500,10 +500,24 @@ fn open_migrated(path: &Path, migrations: &Migrations, what: &str) -> Result<Con
     create_parent(path)?;
     let mut conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
-    migrations
-        .to_latest(&mut conn)
-        .with_context(|| format!("migrating the {what} database {}", path.display()))?;
-    Ok(conn)
+    // The crawler and the renderer open the same databases; when both start at once, one
+    // may migrate between the other reading the schema version and applying it. Its retry
+    // reads the new version and has nothing left to do.
+    let mut attempt = 0;
+    loop {
+        match migrations.to_latest(&mut conn) {
+            Ok(()) => return Ok(conn),
+            Err(e) if attempt < 3 => {
+                attempt += 1;
+                tracing::warn!(what, error = %e, "migration failed; retrying (another process may be migrating)");
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("migrating the {what} database {}", path.display()));
+            }
+        }
+    }
 }
 
 impl Store {
