@@ -37,7 +37,7 @@ found_in = "node home page, Freebird"
 
 [[contract]]
 id = "8nXH9SDHE28yPVbudRJDnf3mJi1AFZeV9EYGsqeya1Nv"
-what = "Freebird web app (repo given by the user)"
+what = "Freebird web app"
 found_in = "Freebird common/src/attestation.rs"
 
 [[contract]]
