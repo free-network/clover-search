@@ -944,6 +944,14 @@ NFKC, and the English Snowball stemmer applied to every pure-ASCII token, with
 no language detection. This keeps docs and queries in agreement. Prefix
 search works on these terms (§5, §6); fuzzy matching comes later.
 
+### Top sites
+
+The build ranks every website with indexed docs by link-graph PageRank (§4; ties: more
+docs, then id) and publishes the top 100 as one `TopSites` chunk (kind 6), referenced
+by the manifest's optional `top_sites` field (readers that predate it ignore it). Each
+entry: id, title and opening text of its `index.html` doc (else its first), link,
+aliases, source repo, doc count. The UI shows it at `#top` (user decision 2026-12-01).
+
 ## 7. Seeds
 
 Every contract id found in the source trees, in `seeds.toml`:
@@ -1437,6 +1445,9 @@ website weekly in its own service; read-only proxy with axum + tokio-tungstenite
 (not Pingora); exploration follows links and `#` routes and clicks buttons; renders
 merge with static extraction as in §13's table, app records and views both kept with
 covered views dropped.
+
+**Top sites (2026-12-01, user decision).** A `#top` page of the 100 websites with
+the highest link-graph PageRank, published as one chunk (§6 "Top sites").
 
 ## 12. Index v6 (as implemented, user decision 2026-11-30)
 
