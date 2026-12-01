@@ -9,18 +9,23 @@ description = "Render Freenet web apps in headless Chromium behind a read-only n
 anyhow.workspace = true
 serde.workspace = true
 axum = { version = "0.8", default-features = false }
+blake3 = "1.8.8"
+chromiumoxide = "0.9"
 flatbuffers = "24.12.23"
 freenet-stdlib = { version = "0.12.2", features = ["net"] }
+futures = "0.3.34"
 futures-util = { version = "0.3", features = ["sink"] }
 http = "1"
 http-body = "1"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 reqwest = { version = "0.12", default-features = false, features = ["stream"] }
-tokio = { version = "1.54.1", features = ["rt", "net", "macros", "sync", "time"] }
+serde_json = "1"
+tokio = { version = "1.54.1", features = ["rt", "net", "macros", "sync", "time", "io-util"] }
 tokio-tungstenite = "0.27"
 tokio-util = { version = "0.7", features = ["rt"] }
+tracing = "0.1.44"
 
 [dev-dependencies]
 axum = { version = "0.8", default-features = false, features = ["tokio", "http1"] }
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time", "net", "io-util"] }
