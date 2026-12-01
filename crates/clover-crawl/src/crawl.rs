@@ -163,9 +163,8 @@ pub(crate) fn unix_now() -> i64 {
 fn recrawl_interval(kind: &str) -> Result<i64> {
     use classify::*;
     Ok(match kind {
-        WEBSITE | APP_OWNED | UNKNOWN | FREEBIRD_INBOX | RIVER_ROOM | ATLAS_INDEX | DELTA_SITE => {
-            DAY
-        }
+        WEBSITE | APP_OWNED | UNKNOWN | FREEBIRD_INBOX | RIVER_ROOM | ATLAS_INDEX | DELTA_SITE
+        | CALLIOPE_BLOB => DAY,
         // Also re-resolved at the start of every run.
         RIVER_POINTER | ATLAS_POINTER | DELTA_POINTER => DAY,
         FREENAMES_REGISTRY | FREENAMES_ZONE | FREEBIRD_FEED | FREEBIRD_DIRECTORY => HOUR,
@@ -298,10 +297,11 @@ pub(crate) fn extract_pure(
         Kind::AtlasIndex => Some(atlas::read_index(state).map(Raw::AtlasIndex)),
         Kind::Radica(RadicaKind::Feed) => plain(radica::extract_feed(id, state)),
         Kind::Radica(RadicaKind::Log) => plain(radica::extract_log(id, state)),
+        Kind::Calliope(CalliopeKind::Blob) => plain(Ok(Extracted::default())),
         Kind::Calliope(k) => plain(calliope::require_slug(*k, id, params).and_then(
             |slug| match k {
                 CalliopeKind::Board => calliope::extract_board(id, &slug, state),
-                CalliopeKind::Thread => calliope::extract_thread(id, &slug, state),
+                _ => calliope::extract_thread(id, &slug, state),
             },
         )),
         Kind::Asocial => plain(asocial::extract(id, state, params)),
@@ -1195,6 +1195,7 @@ impl<'a> Crawler<'a> {
                 let index = required(pure, kind)?.atlas_index()?;
                 self.atlas_index(id, index, current)?
             }
+            Kind::Calliope(CalliopeKind::Blob) => required(pure, kind)?.plain()?,
             Kind::Calliope(k) => {
                 let mut ex = required(pure, kind)?.plain()?;
                 let slug = calliope::require_slug(*k, id, params)?;

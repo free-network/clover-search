@@ -52,6 +52,7 @@ pub const RADICA_FEED: &str = "radica-feed";
 pub const RADICA_LOG: &str = "radica-log";
 pub const CALLIOPE_BOARD: &str = "calliope-board";
 pub const CALLIOPE_THREAD: &str = "calliope-thread";
+pub const CALLIOPE_BLOB: &str = "calliope-blob";
 pub const ASOCIAL_STORE: &str = "asocial-store";
 pub const RIVER_ROOM: &str = "river-room";
 pub const ATLAS_INDEX: &str = "atlas-index";
@@ -62,7 +63,7 @@ pub const UNKNOWN: &str = "unknown";
 /// when classification changes (a new kind, a new known code hash, a changed rule): every
 /// processed contract is then re-classified and re-extracted from its stored state and
 /// parameters, with no network GET (DESIGN.md §3, "Processor versions").
-pub const CLASSIFY_VERSION: u32 = 3;
+pub const CLASSIFY_VERSION: u32 = 4;
 
 // One version per extractor kind, below. Each covers the extractor module and its part of
 // `Crawler::extract` / `Crawler::apply` (crawl.rs); `extract/links.rs` and the link
@@ -101,6 +102,8 @@ pub const RADICA_LOG_VERSION: u32 = 1;
 pub const CALLIOPE_BOARD_VERSION: u32 = 1;
 /// `calliope::extract_thread` and its NSFW marking. Bump when this extractor's output changes.
 pub const CALLIOPE_THREAD_VERSION: u32 = 1;
+/// Calliope images: nothing. Bump when this extractor's output changes.
+pub const CALLIOPE_BLOB_VERSION: u32 = 1;
 /// `extract/asocial.rs`. Bump when this extractor's output changes.
 pub const ASOCIAL_STORE_VERSION: u32 = 1;
 /// `river::extract_room`. Bump when this extractor's output changes.
@@ -114,7 +117,7 @@ pub const DELTA_SITE_VERSION: u32 = 1;
 pub const UNKNOWN_VERSION: u32 = 1;
 
 /// Every kind's stored name.
-pub const KIND_NAMES: [&str; 19] = [
+pub const KIND_NAMES: [&str; 20] = [
     RIVER_POINTER,
     ATLAS_POINTER,
     DELTA_POINTER,
@@ -129,6 +132,7 @@ pub const KIND_NAMES: [&str; 19] = [
     RADICA_LOG,
     CALLIOPE_BOARD,
     CALLIOPE_THREAD,
+    CALLIOPE_BLOB,
     ASOCIAL_STORE,
     RIVER_ROOM,
     ATLAS_INDEX,
@@ -153,6 +157,7 @@ pub fn extractor_version(kind: &str) -> Result<u32> {
         RADICA_LOG => RADICA_LOG_VERSION,
         CALLIOPE_BOARD => CALLIOPE_BOARD_VERSION,
         CALLIOPE_THREAD => CALLIOPE_THREAD_VERSION,
+        CALLIOPE_BLOB => CALLIOPE_BLOB_VERSION,
         ASOCIAL_STORE => ASOCIAL_STORE_VERSION,
         RIVER_ROOM => RIVER_ROOM_VERSION,
         ATLAS_INDEX => ATLAS_INDEX_VERSION,
@@ -201,6 +206,7 @@ impl Kind {
             Kind::Radica(RadicaKind::Log) => RADICA_LOG,
             Kind::Calliope(CalliopeKind::Board) => CALLIOPE_BOARD,
             Kind::Calliope(CalliopeKind::Thread) => CALLIOPE_THREAD,
+            Kind::Calliope(CalliopeKind::Blob) => CALLIOPE_BLOB,
             Kind::Asocial => ASOCIAL_STORE,
             Kind::RiverRoom => RIVER_ROOM,
             Kind::AtlasIndex => ATLAS_INDEX,

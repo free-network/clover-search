@@ -33,6 +33,8 @@ const ADMIN: &str = "1bd0be8881d887d02fd56c3c800e736b8fb18e6faf8987fafbc4677fea7
 
 const BOARD_CODE_HASH: &str = "22ab1dd66e1128ccbe678b8a8203f39c9aebd06c6b45f12bef1a2c12a893ea36";
 const THREAD_CODE_HASH: &str = "27581540617754e5e4440eabad77c3e6bef05cb82fa33570d788b71257981a9a";
+/// `freepic_blob`: one uploaded image (raw bytes). Recognized so it is never indexed.
+const BLOB_CODE_HASH: &str = "00f3920a73aa993aa2a8d3d7032836f9b170ba396236e3c386070611b0ce7654";
 
 /// The board registry's slug (`app.js` `C_`).
 pub const REGISTRY: &str = "@boards";
@@ -61,6 +63,8 @@ const SEP: char = '\u{1f}';
 pub enum CalliopeKind {
     Board,
     Thread,
+    /// An image: nothing is indexed or followed.
+    Blob,
 }
 
 fn b58_of_hex(h: &str) -> String {
@@ -69,14 +73,16 @@ fn b58_of_hex(h: &str) -> String {
 
 static BOARD_B58: LazyLock<String> = LazyLock::new(|| b58_of_hex(BOARD_CODE_HASH));
 static THREAD_B58: LazyLock<String> = LazyLock::new(|| b58_of_hex(THREAD_CODE_HASH));
+static BLOB_B58: LazyLock<String> = LazyLock::new(|| b58_of_hex(BLOB_CODE_HASH));
 static ADMIN_BYTES: LazyLock<Vec<u8>> =
     LazyLock::new(|| hex::decode(ADMIN).expect("admin key constant is hex"));
 
 /// Base58 code hash of every Calliope contract kind we read.
-pub fn code_hashes() -> [(CalliopeKind, String); 2] {
+pub fn code_hashes() -> [(CalliopeKind, String); 3] {
     [
         (CalliopeKind::Board, BOARD_B58.clone()),
         (CalliopeKind::Thread, THREAD_B58.clone()),
+        (CalliopeKind::Blob, BLOB_B58.clone()),
     ]
 }
 
@@ -129,6 +135,7 @@ pub fn slug_of(kind: CalliopeKind, params: &[u8]) -> Option<String> {
     let rest = match kind {
         CalliopeKind::Board => rest,
         CalliopeKind::Thread => rest.get(16..)?,
+        CalliopeKind::Blob => return None,
     };
     String::from_utf8(rest.to_vec()).ok()
 }
