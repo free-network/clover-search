@@ -228,9 +228,45 @@ pub trait Putter {
     ) -> impl Future<Output = Result<()>>;
 }
 
+/// Waits before the 2nd, 3rd, … attempt of a PUT; its length is the number of retries.
+const RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_secs(10),
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+];
+
+/// One PUT, retried after [`RETRY_DELAYS`] (a PUT can time out on the live network).
+async fn put_retrying<P: Putter>(
+    putter: &mut P,
+    contract: Contract,
+    params: &[u8],
+    state: &[u8],
+    what: &str,
+) -> Result<()> {
+    let mut attempt = 0;
+    loop {
+        match putter.put(contract, params.to_vec(), state.to_vec()).await {
+            Ok(()) => return Ok(()),
+            Err(e) if attempt < RETRY_DELAYS.len() => {
+                let wait = RETRY_DELAYS[attempt];
+                attempt += 1;
+                tracing::warn!(
+                    what,
+                    attempt,
+                    retry_in_s = wait.as_secs(),
+                    "PUT failed, retrying: {e:#}"
+                );
+                tokio::time::sleep(wait).await;
+            }
+            Err(e) => return Err(e.context(format!("after {} attempts", attempt + 1))),
+        }
+    }
+}
+
 /// PUT every planned chunk, then the signed manifest, recording each as soon as the
-/// node accepts it, and finally the snapshot (which chunks are live). Stops at the
-/// first failure; the next run PUTs what is left.
+/// node accepts it, and finally the snapshot (which chunks are live). Each PUT is
+/// retried ([`RETRY_DELAYS`]); a PUT that still fails stops the run, and the next run
+/// PUTs what is left. Logs progress after every PUT.
 pub async fn execute<P: Putter>(
     state: &BuildState,
     key: &SigningKey,
@@ -239,21 +275,43 @@ pub async fn execute<P: Putter>(
     now_ms: impl Fn() -> u64,
 ) -> Result<usize> {
     let publisher = vk_base58(&key.verifying_key());
+    let total = plan.chunks.len() + usize::from(plan.signed.is_some());
+    let total_bytes: usize = plan.chunks.iter().map(|c| c.state.len()).sum();
+    let started = tokio::time::Instant::now();
+    let (mut done, mut done_bytes) = (0usize, 0usize);
+    let mut progress = |what: &str, bytes: usize| {
+        done += 1;
+        done_bytes += bytes;
+        let elapsed = started.elapsed().as_secs_f64();
+        let eta_s = (elapsed / done as f64 * (total - done) as f64).round() as u64;
+        tracing::info!(
+            done,
+            total,
+            what,
+            bytes,
+            done_bytes,
+            total_bytes,
+            elapsed_s = elapsed.round() as u64,
+            eta_s,
+            "published"
+        );
+    };
     for c in &plan.chunks {
         let params = chunk_contract::params(&c.hash.0, c.kind.byte());
-        putter
-            .put(Contract::Chunk, params, c.state.clone())
+        let what = format!("{} chunk {}", c.kind.name(), c.hash);
+        put_retrying(putter, Contract::Chunk, &params, &c.state, &what)
             .await
-            .with_context(|| format!("publishing {} chunk {}", c.kind.name(), c.hash))?;
+            .with_context(|| format!("publishing {what}"))?;
         state.record_chunk(&c.hash, c.kind, now_ms())?;
+        progress(&what, c.state.len());
     }
     if let Some(m) = &plan.signed {
         let params = shard_contract::params(&key.verifying_key(), MANIFEST_SHARD)?;
         let signed = shard_contract::sign_state(key, MANIFEST_SHARD, m.version, &m.payload)?;
-        putter
-            .put(Contract::Shard, params, signed)
+        put_retrying(putter, Contract::Shard, &params, &signed, "manifest")
             .await
             .context("publishing the manifest")?;
+        progress("manifest", m.payload.len());
         state.record_published(
             &publisher,
             MANIFEST_SHARD,
@@ -334,17 +392,24 @@ impl Putter for NodePutter {
             }))
             .await
             .map_err(|e| anyhow!("sending PUT {}: {e}", key.id()))?;
-        let response = tokio::time::timeout(self.timeout, self.api.recv())
-            .await
-            .map_err(|_| anyhow!("PUT {} timed out after {:?}", key.id(), self.timeout))?
-            .map_err(|e| anyhow!("PUT {} failed: {e}", key.id()))?;
-        match response {
-            HostResponse::ContractResponse(ContractResponse::PutResponse { key: k })
-                if k == key =>
-            {
-                Ok(())
+        let deadline = tokio::time::Instant::now() + self.timeout;
+        loop {
+            let response = tokio::time::timeout_at(deadline, self.api.recv())
+                .await
+                .map_err(|_| anyhow!("PUT {} timed out after {:?}", key.id(), self.timeout))?
+                .map_err(|e| anyhow!("PUT {} failed: {e}", key.id()))?;
+            match response {
+                HostResponse::ContractResponse(ContractResponse::PutResponse { key: k })
+                    if k == key =>
+                {
+                    return Ok(());
+                }
+                // The late answer to an earlier PUT that timed out on this connection.
+                HostResponse::ContractResponse(ContractResponse::PutResponse { key: k }) => {
+                    tracing::debug!(late = %k.id(), "skipping a late PUT response");
+                }
+                other => bail!("unexpected response to PUT {}: {other}", key.id()),
             }
-            other => bail!("unexpected response to PUT {}: {other}", key.id()),
         }
     }
 }

@@ -184,3 +184,55 @@ fn instance_ids_depend_on_params() {
     let b = instance_id(&wasm, &chunk_contract::params(&[0; 32], 1));
     assert_ne!(a, b);
 }
+
+/// Fails the first `fail` PUTs of every contract, then records like [`Recorder`].
+#[derive(Default)]
+struct Flaky {
+    fail: usize,
+    tries: std::collections::HashMap<Vec<u8>, usize>,
+    rec: Recorder,
+}
+
+impl Putter for Flaky {
+    async fn put(&mut self, contract: Contract, params: Vec<u8>, state: Vec<u8>) -> Result<()> {
+        let n = self.tries.entry(params.clone()).or_default();
+        *n += 1;
+        if *n <= self.fail {
+            bail!("PUT timed out");
+        }
+        self.rec.put(contract, params, state).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn puts_are_retried_then_give_up() {
+    let c = crawl();
+    let state = BuildState::open_in_memory().unwrap();
+    run_build(&c, &state, NOW).unwrap();
+    let k = key();
+    let p = plan(&state, &c.out(), &k.verifying_key(), None, NOW).unwrap();
+
+    // Every PUT fails as often as it may and still goes through.
+    let mut flaky = Flaky {
+        fail: RETRY_DELAYS.len(),
+        ..Default::default()
+    };
+    let n = execute(&state, &k, &p, &mut flaky, || NOW).await.unwrap();
+    assert_eq!(flaky.rec.0.len(), n);
+    assert!(flaky.tries.values().all(|&t| t == RETRY_DELAYS.len() + 1));
+
+    // One failure more: the first PUT gives up, nothing is recorded as published.
+    let state = BuildState::open_in_memory().unwrap();
+    run_build(&c, &state, NOW).unwrap();
+    let p = plan(&state, &c.out(), &k.verifying_key(), None, NOW).unwrap();
+    let mut flaky = Flaky {
+        fail: RETRY_DELAYS.len() + 1,
+        ..Default::default()
+    };
+    let err = execute(&state, &k, &p, &mut flaky, || NOW)
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("after 4 attempts"), "{err:#}");
+    assert!(flaky.rec.0.is_empty());
+    assert!(state.hosted_chunks(NOW, 0).unwrap().is_empty());
+}

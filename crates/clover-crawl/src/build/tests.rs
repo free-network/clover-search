@@ -365,7 +365,10 @@ fn build_then_query_locally() {
         .map(|s| (s.id.as_str(), s.link.as_str(), s.pages))
         .collect();
     assert_eq!(sites, [("A", "freenet:A/", 2), ("B", "freenet:B/", 1)]);
-    assert_eq!(top.sites[0].source.as_deref(), Some("https://github.com/high/a"));
+    assert_eq!(
+        top.sites[0].source.as_deref(),
+        Some("https://github.com/high/a")
+    );
     assert_eq!(report.chunks["tier"].count, 0);
     // Every chunk file is named by its content's hash.
     let m = manifest(&c);
