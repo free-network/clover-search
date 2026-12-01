@@ -5,7 +5,8 @@
 //! A doc has two types: its kind ([`DocKind::name`]: `page`, `peep`, `profile`,
 //! `room`, `app`) and its source app ([`crate::Manifest::apps`]: `website`,
 //! `freebird`, `river`, `asocial`, `delta`, `freenames`, or an app-owned contract's
-//! app as an [`app_slug`]). `type:x` keeps docs that have type `x` either way.
+//! app as an [`app_slug`]). `type:x` keeps docs that have type `x` either way. A doc
+//! its source flags as not safe for work also has type [`NSFW`].
 
 use crate::format::{DocInputs, DocKind, Manifest};
 
@@ -19,6 +20,9 @@ pub const TYPE_TERM_PREFIX: &str = "\u{1}type:";
 pub fn type_term(ty: &str) -> String {
     format!("{TYPE_TERM_PREFIX}{ty}")
 }
+
+/// The type of docs flagged not safe for work ([`DocInputs::nsfw`]).
+pub const NSFW: &str = "nsfw";
 
 /// The apps every index lists first in [`Manifest::apps`], in this order.
 pub const BUILTIN_APPS: [&str; 6] = [
@@ -53,6 +57,7 @@ pub fn app_slug(label: &str) -> String {
 /// Every type an index knows: the kinds, then its apps (without repeats).
 pub fn known_types(manifest: &Manifest) -> Vec<String> {
     let mut out: Vec<String> = DocKind::ALL.iter().map(|k| k.name().to_owned()).collect();
+    out.push(NSFW.to_owned());
     for a in &manifest.apps {
         if !out.contains(a) {
             out.push(a.clone());
@@ -165,15 +170,17 @@ impl TypeFilter {
         self.include.iter().map(|t| type_term(t)).collect()
     }
 
-    /// Does a doc with these inputs pass? Its types are its kind and its app (an app
-    /// index outside the table counts as no app). A type the index doesn't know matches
+    /// Does a doc with these inputs pass? Its types are its kind, its app (an app
+    /// index outside the table counts as no app) and [`NSFW`] if flagged. A type the index doesn't know matches
     /// no doc, so `type:unknown` alone keeps nothing.
     pub fn matches(&self, manifest: &Manifest, f: &DocInputs) -> bool {
         let app = f
             .app
             .and_then(|i| manifest.apps.get(usize::from(i)))
             .map(String::as_str);
-        let has = |t: &String| t == f.kind.name() || Some(t.as_str()) == app;
+        let has = |t: &String| {
+            t == f.kind.name() || Some(t.as_str()) == app || (f.nsfw && t == NSFW)
+        };
         (self.include.is_empty() || self.include.iter().any(has)) && !self.exclude.iter().any(has)
     }
 }
@@ -268,7 +275,7 @@ mod tests {
         assert_eq!(
             known_types(&m),
             s(&[
-                "page", "peep", "profile", "room", "app", "website", "freefold"
+                "page", "peep", "profile", "room", "app", "nsfw", "website", "freefold"
             ])
         );
         let p = parse_query("type:peep type:nope -type:freefold -type:zip x");
@@ -285,6 +292,7 @@ mod tests {
             ts: None,
             dl: 1,
             app,
+            nsfw: false,
         };
         let peep_asocial = f(DocKind::Peep, Some(1));
         let page_web = f(DocKind::Page, Some(0));
@@ -307,6 +315,15 @@ mod tests {
         // No app, or an app index outside the table: only the kind counts.
         assert!(filt("type:app").matches(&m, &app_none));
         assert!(!filt("type:freefold").matches(&m, &app_bad));
+        // NSFW is a type of flagged docs only.
+        let nsfw_peep = DocInputs {
+            nsfw: true,
+            ..peep_asocial
+        };
+        assert!(filt("type:nsfw").matches(&m, &nsfw_peep));
+        assert!(!filt("type:nsfw").matches(&m, &peep_asocial));
+        assert!(!filt("-type:nsfw").matches(&m, &nsfw_peep));
+        assert!(filt("-type:nsfw").matches(&m, &peep_asocial));
     }
 
     #[test]

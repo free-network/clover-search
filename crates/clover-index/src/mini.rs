@@ -108,6 +108,7 @@ pub fn mini_build(docs: &[MiniDoc], n_buckets: u32, block_docs: usize, built_at:
             kind: d.kind,
             app: d.app,
             ts: d.ts,
+            nsfw: false,
         };
         let mut types = vec![d.kind.name().to_owned()];
         if let Some(a) = d.app {

@@ -408,6 +408,7 @@ mod tests {
                     kind: DocKind::Page,
                     app: None,
                     ts: None,
+                    nsfw: false,
                 },
                 display: None,
             },

@@ -326,6 +326,8 @@ pub struct DocInputs {
     pub app: Option<u16>,
     /// Unix milliseconds.
     pub ts: Option<u64>,
+    /// Flagged not safe for work by its source (type `nsfw`, DESIGN §6 "NSFW").
+    pub nsfw: bool,
 }
 
 /// One doc containing a term.
@@ -586,6 +588,10 @@ mod doc_table {
         kind: Vec<u8>,
         app: Vec<u32>,
         ts: Vec<u64>,
+        /// Positions (into `docs`) of the NSFW docs, ascending. Optional: readers that
+        /// predate it ignore it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        nsfw: Vec<u32>,
     }
 
     pub fn serialize<S: Serializer>(t: &BTreeMap<u32, DocInputs>, s: S) -> Result<S::Ok, S::Error> {
@@ -615,6 +621,12 @@ mod doc_table {
                 .map(|d| d.app.map_or(0, |a| u32::from(a) + 1))
                 .collect(),
             ts: t.values().map(|d| d.ts.unwrap_or(0)).collect(),
+            nsfw: t
+                .values()
+                .enumerate()
+                .filter(|(_, d)| d.nsfw)
+                .map(|(i, _)| i as u32)
+                .collect(),
         }
         .serialize(s)
     }
@@ -637,6 +649,10 @@ mod doc_table {
         {
             return Err(D::Error::custom("doc table columns differ in length"));
         }
+        if w.nsfw.iter().any(|&i| i as usize >= n) {
+            return Err(D::Error::custom("nsfw doc position out of range"));
+        }
+        let nsfw: std::collections::HashSet<u32> = w.nsfw.into_iter().collect();
         let mut out = BTreeMap::new();
         let mut doc = 0u32;
         for i in 0..n {
@@ -661,6 +677,7 @@ mod doc_table {
                     kind,
                     app,
                     ts: (w.ts[i] != 0).then_some(w.ts[i]),
+                    nsfw: nsfw.contains(&(i as u32)),
                 },
             );
         }
@@ -1140,6 +1157,7 @@ pub(crate) mod tests {
             kind: DocKind::Peep,
             app: Some(1),
             ts: Some(5),
+            nsfw: false,
         };
         let postings = Postings::new(vec![
             Posting {
@@ -1167,7 +1185,7 @@ pub(crate) mod tests {
                     }],
                 },
             )]),
-            docs: BTreeMap::from([(4, inputs), (900, inputs)]),
+            docs: BTreeMap::from([(4, inputs), (900, DocInputs { nsfw: true, ..inputs })]),
             display: BTreeMap::from([(
                 4,
                 Display {
@@ -1281,6 +1299,7 @@ pub(crate) mod tests {
                         },
                         app: None,
                         ts: Some(1_000_000 + u64::from(i)),
+                        nsfw: false,
                     },
                 )
             })

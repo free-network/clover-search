@@ -152,6 +152,7 @@ mod tests {
             kind: DocKind::Page,
             app: None,
             ts: None,
+            nsfw: false,
         };
         let display = |doc: u32| Display {
             link: format!("freenet:x/{doc}"),
