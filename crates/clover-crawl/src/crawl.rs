@@ -165,7 +165,7 @@ fn recrawl_interval(kind: &str) -> Result<i64> {
     use classify::*;
     Ok(match kind {
         WEBSITE | APP_OWNED | UNKNOWN | FREEBIRD_INBOX | RIVER_ROOM | ATLAS_INDEX | DELTA_SITE
-        | CALLIOPE_BLOB | PIXIE_IMAGE | PIXIE_SEALED | PIXIE_ALBUM => DAY,
+        | CALLIOPE_BLOB | PIXIE_IMAGE | PIXIE_SEALED | PIXIE_ALBUM | RADICA_MEDIA => DAY,
         // Also re-resolved at the start of every run.
         RIVER_POINTER | ATLAS_POINTER | DELTA_POINTER => DAY,
         FREENAMES_REGISTRY | FREENAMES_ZONE | FREEBIRD_FEED | FREEBIRD_DIRECTORY => HOUR,
@@ -298,9 +298,9 @@ pub(crate) fn extract_pure(
         Kind::AtlasIndex => Some(atlas::read_index(state).map(Raw::AtlasIndex)),
         Kind::Radica(RadicaKind::Feed) => plain(radica::extract_feed(id, state)),
         Kind::Radica(RadicaKind::Log) => plain(radica::extract_log(id, state)),
-        Kind::Calliope(CalliopeKind::Blob) | Kind::Pixie(PixieKind::Sealed) => {
-            plain(Ok(Extracted::default()))
-        }
+        Kind::Calliope(CalliopeKind::Blob)
+        | Kind::Pixie(PixieKind::Sealed)
+        | Kind::Radica(RadicaKind::Media) => plain(Ok(Extracted::default())),
         Kind::Pixie(PixieKind::Image) => plain(pixie::extract_image(id, state)),
         Kind::Pixie(PixieKind::Album) => plain(pixie::extract_album(id, state)),
         Kind::Calliope(k) => plain(calliope::require_slug(*k, id, params).and_then(

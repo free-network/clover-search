@@ -35,6 +35,11 @@ const APP_PATH: &str = "/v1/contract/web/Ex88TLL48HQPA6CuYQuhc2zKFjcEdUeHbreNBrf
 /// `CURRENT.feed` and `CURRENT.log` (hex BLAKE3 of the wasm).
 const FEED_CODE_HASH: &str = "e2809fdacbeeccd70a43a9651d6d59b8591a2d35ca0581ef709dd02f17a53367";
 const LOG_CODE_HASH: &str = "1435c72b0274a050c127e452cb84659516d025c29d2a605053ef1297563e956f";
+/// `CURRENT.media`: one post image, content-addressed (params = BLAKE3 of the bytes).
+const MEDIA_CODE_HASH: &str = "393faa96c8109d08700643c3bc419266dce25a0f380db6e16ce4ee6a125d0762";
+
+/// A post's image reference (`ui/src/media.ts` `MEDIA_PREFIX`): `radica-media:<hash hex>`.
+const MEDIA_PREFIX: &str = "radica-media:";
 
 /// An article post's caption ends with this marker and the body's media hash
 /// (`ui/src/articles.ts` `ARTICLE_PREFIX`).
@@ -44,6 +49,8 @@ const ARTICLE_PREFIX: &str = "radica-article:";
 pub enum RadicaKind {
     Feed,
     Log,
+    /// A post image: no doc of its own (its post previews it).
+    Media,
 }
 
 fn b58_of_hex(h: &str) -> String {
@@ -52,24 +59,23 @@ fn b58_of_hex(h: &str) -> String {
 
 static FEED_B58: LazyLock<String> = LazyLock::new(|| b58_of_hex(FEED_CODE_HASH));
 static LOG_B58: LazyLock<String> = LazyLock::new(|| b58_of_hex(LOG_CODE_HASH));
+static MEDIA_B58: LazyLock<String> = LazyLock::new(|| b58_of_hex(MEDIA_CODE_HASH));
 
 /// Base58 code hash of every Radica contract kind we read.
-pub fn code_hashes() -> [(RadicaKind, String); 2] {
+pub fn code_hashes() -> [(RadicaKind, String); 3] {
     [
         (RadicaKind::Feed, FEED_B58.clone()),
         (RadicaKind::Log, LOG_B58.clone()),
+        (RadicaKind::Media, MEDIA_B58.clone()),
     ]
 }
 
 /// The Radica contract kind with this base58 code hash, if any.
 pub fn kind_of(code_hash: &str) -> Option<RadicaKind> {
-    if code_hash == *FEED_B58 {
-        Some(RadicaKind::Feed)
-    } else if code_hash == *LOG_B58 {
-        Some(RadicaKind::Log)
-    } else {
-        None
-    }
+    code_hashes()
+        .into_iter()
+        .find(|(_, h)| h == code_hash)
+        .map(|(k, _)| k)
 }
 
 fn instance_id(code_b58: &str, params: Vec<u8>) -> String {
@@ -88,6 +94,17 @@ pub fn feed_id(pubkey_hex: &str) -> Option<String> {
 /// The id of the log named `name`.
 pub fn log_id(name: &str) -> String {
     instance_id(&LOG_B58, format!("radica/{name}|{APP_PATH}").into_bytes())
+}
+
+/// The media contracts a post's `media_uri` names (space-separated; `data:` URIs of older
+/// posts and video refs are not contracts of their own).
+fn media_ids(media_uri: &str) -> Vec<String> {
+    media_uri
+        .split(' ')
+        .filter_map(|u| u.strip_prefix(MEDIA_PREFIX))
+        .filter_map(|h| hex::decode(h).ok().filter(|b| b.len() == 32))
+        .map(|b| instance_id(&MEDIA_B58, b))
+        .collect()
 }
 
 /// The `directory` log: every persona's hello.
@@ -128,6 +145,8 @@ struct Post {
     id: String,
     #[serde(default)]
     caption: String,
+    #[serde(default)]
+    media_uri: Option<String>,
     #[serde(default)]
     location: Option<String>,
     #[serde(default)]
@@ -239,10 +258,12 @@ pub fn extract_feed(feed_id: &str, state: &[u8]) -> anyhow::Result<Extracted> {
         });
     }
     let mut commenters = BTreeSet::new();
+    let mut media = Vec::new();
     for post in s.posts.values() {
         if s.deleted.contains_key(&post.id) {
             continue;
         }
+        let images = media_ids(post.media_uri.as_deref().unwrap_or_default());
         let link = post_link(&pk, &post.id);
         let mut text = caption_text(&post.caption);
         for extra in [&post.location, &post.event_date].into_iter().flatten() {
@@ -260,8 +281,9 @@ pub fn extract_feed(feed_id: &str, state: &[u8]) -> anyhow::Result<Extracted> {
             ts: Some(post.timestamp),
             noindex,
             nsfw: post.is_nsfw,
-            preview: None,
+            preview: images.first().cloned(),
         });
+        media.extend(images);
         for (key, c) in &post.comments {
             links.scan(c.text.as_bytes());
             commenters.insert(c.author.to_ascii_lowercase());
@@ -283,6 +305,14 @@ pub fn extract_feed(feed_id: &str, state: &[u8]) -> anyhow::Result<Extracted> {
         docs,
         ..links.into_extracted()
     };
+    for id in media {
+        if !out.discovered.iter().any(|d| d.id == id) {
+            out.discovered.push(Discovered {
+                id,
+                candidate: false,
+            });
+        }
+    }
     add_feeds(
         &mut out,
         feed_id,
@@ -305,7 +335,8 @@ mod tests {
             "posts": {
                 "p1": {"id": "p1", "author": owner, "category": "thought", "caption": "hello radica world", "timestamp": 5, "sig": "x",
                        "comments": {format!("{BOB}:c1"): {"id": "c1", "post_id": "p1", "author": BOB, "text": "nice post", "timestamp": 6, "sig": "x"}}},
-                "p2": {"id": "p2", "author": owner, "category": "moment", "caption": "spicy\nradica-article:abcd", "is_nsfw": true, "timestamp": 7, "sig": "x"},
+                "p2": {"id": "p2", "author": owner, "category": "moment", "caption": "spicy\nradica-article:abcd", "is_nsfw": true, "timestamp": 7, "sig": "x",
+                       "media_uri": format!("radica-media:{} data:image/png;base64,AAAA radica-media:{}", "ab".repeat(32), "cd".repeat(32))},
                 "p3": {"id": "p3", "author": owner, "category": "thought", "caption": "deleted", "timestamp": 8, "sig": "x"}
             },
             "following": [BOB],
@@ -372,6 +403,16 @@ mod tests {
         assert!(found.contains(&"9y6dAXDaEwWqQN2K7DrLk2HKLNumkymZXgMGqKoUCBYm"));
         assert!(found.contains(&feed_id(BOB).unwrap().as_str()));
         assert!(!found.contains(&id.as_str()));
+        // A post previews its first image contract; every one is followed.
+        let imgs = media_ids(&format!(
+            "radica-media:{} x radica-media:{}",
+            "ab".repeat(32),
+            "cd".repeat(32)
+        ));
+        assert_eq!(imgs.len(), 2);
+        assert_eq!(ex.docs[3].preview.as_ref(), Some(&imgs[0]));
+        assert!(found.contains(&imgs[1].as_str()));
+        assert_eq!(ex.docs[1].preview, None);
     }
 
     #[test]

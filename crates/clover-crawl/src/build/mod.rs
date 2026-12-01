@@ -323,7 +323,7 @@ fn builtin_app(kind: &str) -> Result<Option<&'static str>> {
         c::WEBSITE => "website",
         c::FREEBIRD_DIRECTORY | c::FREEBIRD_FEED | c::FREEBIRD_INBOX => "freebird",
         c::RIVER_ROOM => "river",
-        c::RADICA_FEED | c::RADICA_LOG => "radica",
+        c::RADICA_FEED | c::RADICA_LOG | c::RADICA_MEDIA => "radica",
         c::CALLIOPE_BOARD | c::CALLIOPE_THREAD | c::CALLIOPE_BLOB => "calliope",
         c::PIXIE_IMAGE | c::PIXIE_SEALED | c::PIXIE_ALBUM => "pixie",
         c::ASOCIAL_STORE => "asocial",

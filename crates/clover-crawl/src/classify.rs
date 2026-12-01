@@ -52,6 +52,7 @@ pub const FREEBIRD_FEED: &str = "freebird-feed";
 pub const FREEBIRD_INBOX: &str = "freebird-inbox";
 pub const RADICA_FEED: &str = "radica-feed";
 pub const RADICA_LOG: &str = "radica-log";
+pub const RADICA_MEDIA: &str = "radica-media";
 pub const CALLIOPE_BOARD: &str = "calliope-board";
 pub const CALLIOPE_THREAD: &str = "calliope-thread";
 pub const CALLIOPE_BLOB: &str = "calliope-blob";
@@ -68,7 +69,7 @@ pub const UNKNOWN: &str = "unknown";
 /// when classification changes (a new kind, a new known code hash, a changed rule): every
 /// processed contract is then re-classified and re-extracted from its stored state and
 /// parameters, with no network GET (DESIGN.md §3, "Processor versions").
-pub const CLASSIFY_VERSION: u32 = 6;
+pub const CLASSIFY_VERSION: u32 = 7;
 
 // One version per extractor kind, below. Each covers the extractor module and its part of
 // `Crawler::extract` / `Crawler::apply` (crawl.rs); `extract/links.rs` and the link
@@ -100,9 +101,11 @@ pub const FREEBIRD_FEED_VERSION: u32 = 1;
 /// `freebird::extract_inbox`. Bump when this extractor's output changes.
 pub const FREEBIRD_INBOX_VERSION: u32 = 1;
 /// `radica::extract_feed`. Bump when this extractor's output changes.
-pub const RADICA_FEED_VERSION: u32 = 1;
+pub const RADICA_FEED_VERSION: u32 = 2;
 /// `radica::extract_log`. Bump when this extractor's output changes.
 pub const RADICA_LOG_VERSION: u32 = 1;
+/// Radica post images: no docs. Bump when this extractor's output changes.
+pub const RADICA_MEDIA_VERSION: u32 = 1;
 /// `calliope::extract_board` and its NSFW marking. Bump when this extractor's output changes.
 pub const CALLIOPE_BOARD_VERSION: u32 = 1;
 /// `calliope::extract_thread` and its NSFW marking. Bump when this extractor's output changes.
@@ -128,7 +131,7 @@ pub const DELTA_SITE_VERSION: u32 = 1;
 pub const UNKNOWN_VERSION: u32 = 1;
 
 /// Every kind's stored name.
-pub const KIND_NAMES: [&str; 23] = [
+pub const KIND_NAMES: [&str; 24] = [
     RIVER_POINTER,
     ATLAS_POINTER,
     DELTA_POINTER,
@@ -141,6 +144,7 @@ pub const KIND_NAMES: [&str; 23] = [
     FREEBIRD_INBOX,
     RADICA_FEED,
     RADICA_LOG,
+    RADICA_MEDIA,
     CALLIOPE_BOARD,
     CALLIOPE_THREAD,
     CALLIOPE_BLOB,
@@ -169,6 +173,7 @@ pub fn extractor_version(kind: &str) -> Result<u32> {
         FREEBIRD_INBOX => FREEBIRD_INBOX_VERSION,
         RADICA_FEED => RADICA_FEED_VERSION,
         RADICA_LOG => RADICA_LOG_VERSION,
+        RADICA_MEDIA => RADICA_MEDIA_VERSION,
         CALLIOPE_BOARD => CALLIOPE_BOARD_VERSION,
         CALLIOPE_THREAD => CALLIOPE_THREAD_VERSION,
         CALLIOPE_BLOB => CALLIOPE_BLOB_VERSION,
@@ -221,6 +226,7 @@ impl Kind {
             Kind::Freebird(FreebirdKind::Inbox(_)) => FREEBIRD_INBOX,
             Kind::Radica(RadicaKind::Feed) => RADICA_FEED,
             Kind::Radica(RadicaKind::Log) => RADICA_LOG,
+            Kind::Radica(RadicaKind::Media) => RADICA_MEDIA,
             Kind::Calliope(CalliopeKind::Board) => CALLIOPE_BOARD,
             Kind::Calliope(CalliopeKind::Thread) => CALLIOPE_THREAD,
             Kind::Calliope(CalliopeKind::Blob) => CALLIOPE_BLOB,
