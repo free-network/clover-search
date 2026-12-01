@@ -152,6 +152,16 @@ fn board_link(slug: &str) -> String {
     format!("freenet:{WEBAPP_ID}/#/b/{slug}")
 }
 
+/// The app's page of one image (`#/m/<hash hex>`), from a blob's parameters (its hash).
+pub fn media_link(params: &[u8]) -> String {
+    format!("freenet:{WEBAPP_ID}/#/m/{}", hex::encode(params))
+}
+
+/// The blob holding the image with this hash.
+pub fn blob_id(hash: &[u8; 32]) -> String {
+    instance_id(&BLOB_B58, hash.to_vec())
+}
+
 /// A thread's page (`#/b/<slug>/t/<thread id>`); the app has no per-post link.
 pub fn thread_link(slug: &str, thread: &str) -> String {
     format!("freenet:{WEBAPP_ID}/#/b/{slug}/t/{thread}")
@@ -180,7 +190,15 @@ struct BoardState {
 }
 
 #[derive(Deserialize)]
+struct Image {
+    thumb: [u8; 32],
+    full: [u8; 32],
+}
+
+#[derive(Deserialize)]
 struct Post {
+    #[serde(default)]
+    image: Option<Image>,
     #[serde(default)]
     name: String,
     #[serde(default)]
@@ -291,6 +309,7 @@ pub fn extract_board(id: &str, slug: &str, state: &[u8]) -> anyhow::Result<Extra
                 ts: None,
                 noindex: false,
                 nsfw: b.nsfw,
+                preview: None,
             });
         }
         boards.iter().map(|b| board_id(&b.slug)).collect()
@@ -311,6 +330,7 @@ pub fn extract_board(id: &str, slug: &str, state: &[u8]) -> anyhow::Result<Extra
                     ts: Some(e.created_ms),
                     noindex: false,
                     nsfw: false,
+                    preview: None,
                 });
             }
         }
@@ -331,8 +351,9 @@ pub fn extract_board(id: &str, slug: &str, state: &[u8]) -> anyhow::Result<Extra
     Ok(out)
 }
 
-/// A thread's state on board `slug` → one `Peep` per post with text (by its name, linking
-/// to the thread). `@chat` threads give nothing. NSFW is set by the caller.
+/// A thread's state on board `slug` → one `Peep` per post with text or an image (by its
+/// name, linking to the thread, previewing the image's thumbnail blob), and the posts'
+/// image blobs. `@chat` threads give nothing. NSFW is set by the caller.
 pub fn extract_thread(id: &str, slug: &str, state: &[u8]) -> anyhow::Result<Extracted> {
     if slug == CHAT || !routable(slug) {
         return Ok(Extracted::default());
@@ -340,8 +361,13 @@ pub fn extract_thread(id: &str, slug: &str, state: &[u8]) -> anyhow::Result<Extr
     let s: ThreadState = ciborium::from_reader(state).context("decoding Calliope thread state")?;
     let mut links = LinkSet::new(id);
     let mut docs = Vec::new();
+    let mut blobs = Vec::new();
     for (i, p) in s.posts.iter().enumerate() {
-        if p.body.trim().is_empty() {
+        if let Some(im) = &p.image {
+            blobs.push(blob_id(&im.thumb));
+            blobs.push(blob_id(&im.full));
+        }
+        if p.body.trim().is_empty() && p.image.is_none() {
             continue;
         }
         links.scan(p.body.as_bytes());
@@ -358,12 +384,19 @@ pub fn extract_thread(id: &str, slug: &str, state: &[u8]) -> anyhow::Result<Extr
             ts: Some(p.created_ms),
             noindex: false,
             nsfw: false,
+            preview: p.image.as_ref().map(|im| blob_id(&im.thumb)),
         });
     }
-    Ok(Extracted {
+    let mut out = Extracted {
         docs,
         ..links.into_extracted()
-    })
+    };
+    for d in confirmed(blobs, id) {
+        if !out.discovered.iter().any(|x| x.id == d.id) {
+            out.discovered.push(d);
+        }
+    }
+    Ok(out)
 }
 
 /// Board slug → NSFW, for the caller to mark a board's or thread's docs.
@@ -507,8 +540,16 @@ mod tests {
             name: String,
             trip: Option<String>,
             body: String,
-            image: Option<u8>,
+            image: Option<Im>,
             created_ms: u64,
+        }
+        #[derive(Serialize)]
+        struct Im {
+            thumb: [u8; 32],
+            full: [u8; 32],
+            width: u16,
+            height: u16,
+            bytes: u32,
         }
         #[derive(Serialize)]
         struct T {
@@ -530,6 +571,16 @@ mod tests {
                 p("", "I think it is Tetris."),
                 p("bob", "  "),
                 p("ann", "Doom"),
+                P {
+                    image: Some(Im {
+                        thumb: [7; 32],
+                        full: [8; 32],
+                        width: 4,
+                        height: 3,
+                        bytes: 9,
+                    }),
+                    ..p("cat", "")
+                },
             ],
             removals: vec![],
         });
@@ -543,9 +594,12 @@ mod tests {
             docs,
             [
                 ("Anonymous in /videogames/", "I think it is Tetris."),
-                ("ann in /videogames/", "Doom")
+                ("ann in /videogames/", "Doom"),
+                ("cat in /videogames/", "")
             ]
         );
+        assert_eq!(ex.docs[2].preview, Some(blob_id(&[7; 32])));
+        assert!(ex.discovered.iter().any(|d| d.id == blob_id(&[8; 32])));
         assert_eq!(ex.docs[0].link, thread_link("videogames", &t));
         assert!(extract_thread(&t, CHAT, &st).unwrap().docs.is_empty());
     }

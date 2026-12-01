@@ -109,6 +109,7 @@ pub fn mini_build(docs: &[MiniDoc], n_buckets: u32, block_docs: usize, built_at:
             app: d.app,
             ts: d.ts,
             nsfw: false,
+            media: None,
         };
         let mut types = vec![d.kind.name().to_owned()];
         if let Some(a) = d.app {
@@ -146,6 +147,7 @@ pub fn mini_build(docs: &[MiniDoc], n_buckets: u32, block_docs: usize, built_at:
                     author: None,
                     source: None,
                     aliases: vec![],
+                    preview: None,
                 },
                 first: 0,
                 passages: passages[i].clone(),

@@ -6,9 +6,10 @@
 //! `room`, `app`) and its source app ([`crate::Manifest::apps`]: `website`,
 //! `freebird`, `river`, `asocial`, `delta`, `freenames`, or an app-owned contract's
 //! app as an [`app_slug`]). `type:x` keeps docs that have type `x` either way. A doc
-//! its source flags as not safe for work also has type [`NSFW`].
+//! its source flags as not safe for work also has type [`NSFW`], and a doc that is or
+//! shows a media file has its [`Media`] type (`image`, `video`, `audio`, `pdf`).
 
-use crate::format::{DocInputs, DocKind, Manifest};
+use crate::format::{DocInputs, DocKind, Manifest, Media};
 
 /// Start of every synthetic type term. U+0001 is not a word character, so the
 /// tokenizer (UAX #29 words) never produces it from text, and no text term can
@@ -60,6 +61,7 @@ pub fn app_slug(label: &str) -> String {
 pub fn known_types(manifest: &Manifest) -> Vec<String> {
     let mut out: Vec<String> = DocKind::ALL.iter().map(|k| k.name().to_owned()).collect();
     out.push(NSFW.to_owned());
+    out.extend(Media::ALL.iter().map(|m| m.name().to_owned()));
     for a in &manifest.apps {
         if !out.contains(a) {
             out.push(a.clone());
@@ -180,8 +182,12 @@ impl TypeFilter {
             .app
             .and_then(|i| manifest.apps.get(usize::from(i)))
             .map(String::as_str);
-        let has =
-            |t: &String| t == f.kind.name() || Some(t.as_str()) == app || (f.nsfw && t == NSFW);
+        let has = |t: &String| {
+            t == f.kind.name()
+                || Some(t.as_str()) == app
+                || (f.nsfw && t == NSFW)
+                || f.media.is_some_and(|m| t == m.name())
+        };
         (self.include.is_empty() || self.include.iter().any(has)) && !self.exclude.iter().any(has)
     }
 }
@@ -276,7 +282,8 @@ mod tests {
         assert_eq!(
             known_types(&m),
             s(&[
-                "page", "peep", "profile", "room", "app", "nsfw", "website", "freefold"
+                "page", "peep", "profile", "room", "app", "nsfw", "image", "video", "audio", "pdf",
+                "website", "freefold"
             ])
         );
         let p = parse_query("type:peep type:nope -type:freefold -type:zip x");
@@ -294,6 +301,7 @@ mod tests {
             dl: 1,
             app,
             nsfw: false,
+            media: None,
         };
         let peep_asocial = f(DocKind::Peep, Some(1));
         let page_web = f(DocKind::Page, Some(0));
@@ -325,6 +333,13 @@ mod tests {
         assert!(!filt("type:nsfw").matches(&m, &peep_asocial));
         assert!(!filt("-type:nsfw").matches(&m, &nsfw_peep));
         assert!(filt("-type:nsfw").matches(&m, &peep_asocial));
+        let image = DocInputs {
+            media: Some(Media::Image),
+            ..page_web
+        };
+        assert!(filt("type:image").matches(&m, &image));
+        assert!(!filt("type:image").matches(&m, &page_web));
+        assert!(!filt("type:video").matches(&m, &image));
     }
 
     #[test]

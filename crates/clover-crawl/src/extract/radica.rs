@@ -235,6 +235,7 @@ pub fn extract_feed(feed_id: &str, state: &[u8]) -> anyhow::Result<Extracted> {
             ts: None,
             noindex,
             nsfw: false,
+            preview: None,
         });
     }
     let mut commenters = BTreeSet::new();
@@ -259,6 +260,7 @@ pub fn extract_feed(feed_id: &str, state: &[u8]) -> anyhow::Result<Extracted> {
             ts: Some(post.timestamp),
             noindex,
             nsfw: post.is_nsfw,
+            preview: None,
         });
         for (key, c) in &post.comments {
             links.scan(c.text.as_bytes());
@@ -273,6 +275,7 @@ pub fn extract_feed(feed_id: &str, state: &[u8]) -> anyhow::Result<Extracted> {
                 ts: Some(c.timestamp),
                 noindex,
                 nsfw: post.is_nsfw,
+                preview: None,
             });
         }
     }

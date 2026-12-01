@@ -15,6 +15,7 @@ futures = "0.3.31"
 serde.workspace = true
 # State parsing and signature check only (no `publisher`); version pinned by Cargo.lock.
 signed-shard-contract = { git = "https://github.com/free-network/freenet-shared", default-features = false }
+blurhash = "0.2.3"
 
 # The app itself only exists in the browser. Native builds compile only the
 # pure modules (links, shard verification, query pipeline) for the unit tests.

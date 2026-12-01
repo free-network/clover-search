@@ -419,6 +419,7 @@ fn doc(contract_id: &str, path: &str, title: String, text: String, noindex: bool
         ts: None,
         noindex,
         nsfw: false,
+        preview: None,
     }
 }
 

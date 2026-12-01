@@ -35,8 +35,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail, ensure};
 use clover_index::{
     BUILTIN_APPS, BlockDoc, BlockRef, BucketRef, ChunkHash, ChunkKind, Display, DocInputs, DocKind,
-    DocMeta, FORMAT_VERSION, MANIFEST_SHARD, Manifest, NSFW, PassageBlock, Posting, RangeRef,
-    TOKENIZER_VERSION, TYPE_TERM_PREFIX, TopSite, TopSites, Weights, app_slug, bucket_of,
+    DocMeta, FORMAT_VERSION, MANIFEST_SHARD, Manifest, Media, NSFW, PassageBlock, Posting, Preview,
+    RangeRef, TOKENIZER_VERSION, TYPE_TERM_PREFIX, TopSite, TopSites, Weights, app_slug, bucket_of,
     cut_ranges, cut_words, encode, encode_with_dict, layout_bucket, quantize_pagerank,
     split_passages, teaser, to_cbor, tokenize, train_dictionary, type_term,
 };
@@ -147,6 +147,10 @@ struct StoreData {
     docs: HashMap<u64, String>,
     /// Docs flagged not safe for work.
     nsfw: HashSet<u64>,
+    /// Doc → the contract holding the media file it previews.
+    previews: HashMap<u64, String>,
+    /// Contract → the media file its state is.
+    media: HashMap<String, Preview>,
     blocked_contracts: HashSet<String>,
     blocked_authors: HashSet<String>,
     contracts: Vec<String>,
@@ -211,6 +215,26 @@ fn load_store(crawl_db: &Path, processed_db: &Path) -> Result<StoreData> {
     let nsfw = conn
         .prepare("SELECT doc_id FROM docs WHERE nsfw")?
         .query_map([], |r| Ok(r.get::<_, i64>(0)? as u64))?
+        .collect::<rusqlite::Result<_>>()?;
+    let previews = conn
+        .prepare("SELECT doc_id, preview FROM docs WHERE preview IS NOT NULL")?
+        .query_map([], |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let media = conn
+        .prepare("SELECT contract_id, mime, width, height, blurhash FROM media")?
+        .query_map([], |r| {
+            let contract: String = r.get(0)?;
+            Ok((
+                contract.clone(),
+                Preview {
+                    contract,
+                    mime: r.get(1)?,
+                    width: r.get(2)?,
+                    height: r.get(3)?,
+                    blurhash: r.get(4)?,
+                },
+            ))
+        })?
         .collect::<rusqlite::Result<_>>()?;
     let strings = |sql: &str| -> Result<Vec<String>> {
         let mut stmt = conn.prepare(sql)?;
@@ -278,6 +302,8 @@ fn load_store(crawl_db: &Path, processed_db: &Path) -> Result<StoreData> {
         apps,
         docs,
         nsfw,
+        previews,
+        media,
         blocked_contracts,
         blocked_authors,
         contracts,
@@ -567,6 +593,14 @@ fn read_corpus(searcher: &Searcher, schema: &Schema, store: &StoreData) -> Resul
                 parse_kind(&text(f_kind).with_context(|| format!("doc {doc_id} without kind"))?)?;
             let ts = d.get_first(f_ts).and_then(|v| v.as_u64());
             let body = text(f_text).unwrap_or_default();
+            // A preview whose contract was not found to be media (not crawled yet, or
+            // not a file) is left out.
+            let preview = store
+                .previews
+                .get(&doc_id)
+                .and_then(|c| store.media.get(c))
+                .cloned();
+            let media = preview.as_ref().and_then(|p| Media::of_mime(&p.mime));
             let meta = DocMeta {
                 link: text(f_link).with_context(|| format!("doc {doc_id} without link"))?,
                 title: text(f_title).unwrap_or_default(),
@@ -575,6 +609,7 @@ fn read_corpus(searcher: &Searcher, schema: &Schema, store: &StoreData) -> Resul
                 author,
                 source: store.sources.get(&contract).cloned(),
                 aliases: store.aliases.get(&contract).cloned().unwrap_or_default(),
+                preview,
             };
             let app = store.apps.get(&contract).with_context(|| {
                 format!("doc {doc_id}: its contract {contract} has no processed row")
@@ -589,6 +624,7 @@ fn read_corpus(searcher: &Searcher, schema: &Schema, store: &StoreData) -> Resul
                 app: None, // set from the app table below
                 ts,
                 nsfw: store.nsfw.contains(&doc_id),
+                media,
             };
             let data = DocData {
                 meta,
@@ -742,6 +778,11 @@ fn read_corpus(searcher: &Searcher, schema: &Schema, store: &StoreData) -> Resul
         }
         if d.inputs.nsfw && !types.contains(&NSFW) {
             types.push(NSFW);
+        }
+        if let Some(m) = d.inputs.media
+            && !types.contains(&m.name())
+        {
+            types.push(m.name());
         }
         for ty in types {
             type_postings

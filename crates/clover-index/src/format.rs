@@ -328,6 +328,56 @@ pub struct DocInputs {
     pub ts: Option<u64>,
     /// Flagged not safe for work by its source (type `nsfw`, DESIGN §6 "NSFW").
     pub nsfw: bool,
+    /// The kind of media the doc is or shows (its `type:`, DESIGN §6 "Media").
+    pub media: Option<Media>,
+}
+
+/// What kind of file a contract's state is, by its magic bytes (DESIGN §6 "Media").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Media {
+    Image,
+    Video,
+    Audio,
+    Pdf,
+}
+
+impl Media {
+    pub const ALL: [Media; 4] = [Media::Image, Media::Video, Media::Audio, Media::Pdf];
+
+    /// Lowercase name: the `type:` value.
+    pub fn name(self) -> &'static str {
+        match self {
+            Media::Image => "image",
+            Media::Video => "video",
+            Media::Audio => "audio",
+            Media::Pdf => "pdf",
+        }
+    }
+
+    /// The class of a MIME type, if it is one.
+    pub fn of_mime(mime: &str) -> Option<Media> {
+        let top = mime.split('/').next().unwrap_or_default();
+        match top {
+            "image" => Some(Media::Image),
+            "video" => Some(Media::Video),
+            "audio" => Some(Media::Audio),
+            _ if mime == "application/pdf" => Some(Media::Pdf),
+            _ => None,
+        }
+    }
+}
+
+/// A media file to preview with a doc: a contract whose state is the file. The UI draws
+/// `blurhash` and fetches the contract from the user's node only when it is clicked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Preview {
+    /// Base58 instance id of the contract holding the file.
+    pub contract: String,
+    pub mime: String,
+    pub width: u32,
+    pub height: u32,
+    /// BlurHash of the image (empty for other media).
+    pub blurhash: String,
 }
 
 /// One doc containing a term.
@@ -576,7 +626,7 @@ mod doc_table {
 
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-    use super::{DocInputs, DocKind};
+    use super::{DocInputs, DocKind, Media};
 
     #[derive(Serialize, Deserialize)]
     struct Wire {
@@ -592,6 +642,12 @@ mod doc_table {
         /// predate it ignore it.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         nsfw: Vec<u32>,
+        /// Positions of the docs with media, ascending, and each one's [`Media`] (index
+        /// into `Media::ALL`). Optional like `nsfw`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        media_docs: Vec<u32>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty", with = "serde_bytes")]
+        media: Vec<u8>,
     }
 
     pub fn serialize<S: Serializer>(t: &BTreeMap<u32, DocInputs>, s: S) -> Result<S::Ok, S::Error> {
@@ -627,6 +683,17 @@ mod doc_table {
                 .filter(|(_, d)| d.nsfw)
                 .map(|(i, _)| i as u32)
                 .collect(),
+            media_docs: t
+                .values()
+                .enumerate()
+                .filter(|(_, d)| d.media.is_some())
+                .map(|(i, _)| i as u32)
+                .collect(),
+            media: t
+                .values()
+                .filter_map(|d| d.media)
+                .map(|m| Media::ALL.iter().position(|x| *x == m).expect("a media") as u8)
+                .collect(),
         }
         .serialize(s)
     }
@@ -653,6 +720,16 @@ mod doc_table {
             return Err(D::Error::custom("nsfw doc position out of range"));
         }
         let nsfw: std::collections::HashSet<u32> = w.nsfw.into_iter().collect();
+        if w.media_docs.len() != w.media.len() || w.media_docs.iter().any(|&i| i as usize >= n) {
+            return Err(D::Error::custom("bad media column"));
+        }
+        let mut media = std::collections::HashMap::new();
+        for (&i, &m) in w.media_docs.iter().zip(&w.media) {
+            let m = *Media::ALL
+                .get(usize::from(m))
+                .ok_or_else(|| D::Error::custom("unknown media"))?;
+            media.insert(i, m);
+        }
         let mut out = BTreeMap::new();
         let mut doc = 0u32;
         for i in 0..n {
@@ -678,6 +755,7 @@ mod doc_table {
                     app,
                     ts: (w.ts[i] != 0).then_some(w.ts[i]),
                     nsfw: nsfw.contains(&(i as u32)),
+                    media: media.get(&(i as u32)).copied(),
                 },
             );
         }
@@ -759,6 +837,9 @@ pub struct DocMeta {
     pub source: Option<String>,
     /// FreeNames names pointing at this doc's contract.
     pub aliases: Vec<String>,
+    /// A media file to preview with the doc. Optional: readers that predate it ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<Preview>,
 }
 
 /// Some docs' passages, in `(doc, passage)` order, each doc with its metadata.
@@ -1158,6 +1239,7 @@ pub(crate) mod tests {
             app: Some(1),
             ts: Some(5),
             nsfw: false,
+            media: None,
         };
         let postings = Postings::new(vec![
             Posting {
@@ -1186,11 +1268,18 @@ pub(crate) mod tests {
                 },
             )]),
             docs: BTreeMap::from([
-                (4, inputs),
+                (
+                    4,
+                    DocInputs {
+                        media: Some(Media::Pdf),
+                        ..inputs
+                    },
+                ),
                 (
                     900,
                     DocInputs {
                         nsfw: true,
+                        media: Some(Media::Image),
                         ..inputs
                     },
                 ),
@@ -1228,6 +1317,13 @@ pub(crate) mod tests {
                     author: None,
                     source: Some("https://github.com/freenet/freenet-core".into()),
                     aliases: vec![],
+                    preview: (i == 3).then(|| Preview {
+                        contract: "C".into(),
+                        mime: "image/png".into(),
+                        width: 8,
+                        height: 6,
+                        blurhash: "LEHV6nWB2yk8pyo0adR*.7kCMdnj".into(),
+                    }),
                 },
                 first: 0,
                 passages: vec![format!(
@@ -1309,6 +1405,7 @@ pub(crate) mod tests {
                         app: None,
                         ts: Some(1_000_000 + u64::from(i)),
                         nsfw: false,
+                        media: None,
                     },
                 )
             })

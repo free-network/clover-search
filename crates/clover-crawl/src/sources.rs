@@ -783,6 +783,7 @@ mod tests {
             ts: None,
             noindex: false,
             nsfw: false,
+            preview: None,
         };
         let ids = store.assign_doc_ids(site, &["index.html".into()]).unwrap();
         {
@@ -803,6 +804,7 @@ mod tests {
                     kind: "page".into(),
                     hash: "h".into(),
                     nsfw: false,
+                    preview: None,
                 }],
                 links: &[],
                 title: None,
@@ -812,6 +814,7 @@ mod tests {
                 app_reads: &[],
                 render_blob: None,
                 versions: (1, 1),
+                media: None,
             })
             .unwrap();
         assert!(index.query("freenet/web", 10).unwrap().is_empty());
@@ -995,6 +998,7 @@ mod tests {
                     render_blob: None,
                     versions: (1, 1),
                     app_code: &[],
+                    media: None,
                 })
                 .unwrap();
         };

@@ -39,6 +39,7 @@ fn doc(key: &str, title: &str, text: &str, author: Option<&str>) -> Doc {
         ts: author.map(|_| NOW),
         noindex: false,
         nsfw: false,
+        preview: None,
     }
 }
 
@@ -118,6 +119,7 @@ pub(crate) fn crawl() -> Crawl {
                 kind: "page".into(),
                 hash: "h".into(),
                 nsfw: false,
+                preview: None,
             })
             .collect();
         let discovered: Vec<Discovered> = links
@@ -145,6 +147,7 @@ pub(crate) fn crawl() -> Crawl {
                 app_reads: &[],
                 render_blob: None,
                 versions: (1, 1),
+                media: None,
             })
             .unwrap();
         for (doc_id, d) in ids.iter().zip(docs) {
@@ -309,6 +312,7 @@ fn add_contract(c: &Crawl, id: &str, kind: &str, docs: &[Doc]) -> Vec<u32> {
             kind: "page".into(),
             hash: "h".into(),
             nsfw: d.nsfw,
+            preview: d.preview.clone(),
         })
         .collect();
     store
@@ -326,6 +330,7 @@ fn add_contract(c: &Crawl, id: &str, kind: &str, docs: &[Doc]) -> Vec<u32> {
             app_reads: &[],
             render_blob: None,
             versions: (1, 1),
+            media: None,
         })
         .unwrap();
     drop(store);
@@ -846,4 +851,33 @@ fn every_kind_has_an_app_rule() {
             builtin_app(k).unwrap();
         }
     }
+}
+
+/// A doc's preview: its media contract's type is the doc's `type:`, and the preview (with
+/// the BlurHash) is in its metadata; a preview of a contract that is no media is left out.
+#[test]
+fn previews_reach_the_index() {
+    let c = crawl();
+    let mut post = doc("M/post", "Cat", "freenet cat picture", None);
+    post.preview = Some("IMG".into());
+    let mut other = doc("M/other", "Dog", "freenet dog picture", None);
+    other.preview = Some("NOT_MEDIA".into());
+    let ids = add_contract(&c, "M", "calliope-thread", &[post, other]);
+    Connection::open(c.db())
+        .unwrap()
+        .execute(
+            "INSERT INTO media VALUES ('IMG', 'image/png', 40, 20, 'LEHV6nWB2yk8pyo0adR*.7kCMdnj')",
+            [],
+        )
+        .unwrap();
+    let state = BuildState::open_in_memory().unwrap();
+    run_build(&c, &state, NOW).unwrap();
+    let head = head_of(&c, "picture");
+    assert_eq!(head.docs[&ids[0]].media, Some(clover_index::Media::Image));
+    assert_eq!(head.docs[&ids[1]].media, None);
+    let r = query_built(&c.out(), "type:image", 1, NOW).unwrap();
+    assert_eq!(r.hits.len(), 1);
+    let p = r.hits[0].doc.preview.as_ref().unwrap();
+    assert_eq!((p.contract.as_str(), p.width, p.height), ("IMG", 40, 20));
+    assert_eq!(p.blurhash, "LEHV6nWB2yk8pyo0adR*.7kCMdnj");
 }

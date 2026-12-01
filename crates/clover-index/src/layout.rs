@@ -153,6 +153,7 @@ mod tests {
             app: None,
             ts: None,
             nsfw: false,
+            media: None,
         };
         let display = |doc: u32| Display {
             link: format!("freenet:x/{doc}"),

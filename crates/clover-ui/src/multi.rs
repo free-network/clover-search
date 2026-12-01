@@ -409,6 +409,7 @@ mod tests {
                     app: None,
                     ts: None,
                     nsfw: false,
+                    media: None,
                 },
                 display: None,
             },
@@ -420,6 +421,7 @@ mod tests {
                 author: None,
                 source: None,
                 aliases: vec![],
+                preview: None,
             }),
             passage: None,
         }

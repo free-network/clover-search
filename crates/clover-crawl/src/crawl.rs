@@ -1241,6 +1241,21 @@ impl<'a> Crawler<'a> {
         if let Some(render) = render {
             self.drop_covered_views(id, &mut ex, render)?;
         }
+        // Every state is checked for being a media file. A contract that is nothing more
+        // (no kind of its own, or an app's blob) is indexed as that file.
+        ex.media = crate::media::sniff(state);
+        if let Some(info) = &ex.media
+            && matches!(
+                kind,
+                Kind::Unknown | Kind::AppOwned { .. } | Kind::Calliope(CalliopeKind::Blob)
+            )
+        {
+            let link = match (kind, params) {
+                (Kind::Calliope(_), Some(p)) => calliope::media_link(p),
+                _ => format!("freenet:{id}"),
+            };
+            ex.docs = vec![crate::media::doc(id, info, link)];
+        }
         for link in std::mem::take(&mut ex.name_links) {
             match self.resolve_name_link(&link)? {
                 Some(target) if target != id => push_discovered(
@@ -1442,6 +1457,7 @@ impl<'a> Crawler<'a> {
                 kind: doc_kind_str(doc.kind).to_string(),
                 hash,
                 nsfw: doc.nsfw,
+                preview: doc.preview.clone(),
             });
         }
         for (item_key, (doc_id, _)) in &previous {
@@ -1497,6 +1513,7 @@ impl<'a> Crawler<'a> {
             app_code: &extracted.app_code,
             app_reads: &extracted.app_reads,
             render_blob: a.render_blob,
+            media: extracted.media.as_ref(),
             versions,
         })?;
         if reclassified > 0 {
@@ -1781,6 +1798,7 @@ mod tests {
             ts: None,
             noindex,
             nsfw: false,
+            preview: None,
         }
     }
 
@@ -2102,6 +2120,21 @@ mod tests {
     };
 
     /// An unknown contract and an app-owned one, crawled at the current versions.
+    /// A contract without a kind of its own whose state is an image is indexed as it.
+    #[tokio::test]
+    async fn unknown_image_is_a_media_doc() {
+        let mut e = env();
+        let mut node = fake_node();
+        let img = id(7);
+        e.store.add_seed(&img).unwrap();
+        node.states
+            .insert(img.clone(), Some(crate::media::tests::png(8, 4)));
+        e.crawl(&node).await;
+        let docs = e.store.docs_of(&img).unwrap();
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].preview.as_deref(), Some(img.as_str()));
+    }
+
     async fn unknown_and_app_owned(e: &mut Env, node: &mut FakeNode) -> (String, String) {
         let (site, u, a) = (id(1), id(2), id(3));
         let ex = Extracted {

@@ -35,6 +35,8 @@ pub struct Doc {
     pub noindex: bool,
     /// Flagged not safe for work by its source (`type:nsfw`).
     pub nsfw: bool,
+    /// The contract holding a media file to preview with this doc (DESIGN §6 "Media").
+    pub preview: Option<String>,
 }
 
 pub use clover_index::DocKind;
@@ -70,6 +72,8 @@ pub struct Extracted {
     pub delta_sites: Vec<String>,
     /// Contracts a website's app read while rendered (DESIGN.md §13): app attribution.
     pub app_reads: Vec<String>,
+    /// The media file the state is, if any (set for every kind by `Crawler::extract`).
+    pub media: Option<crate::media::MediaInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

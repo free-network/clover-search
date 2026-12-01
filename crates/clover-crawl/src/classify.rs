@@ -63,7 +63,7 @@ pub const UNKNOWN: &str = "unknown";
 /// when classification changes (a new kind, a new known code hash, a changed rule): every
 /// processed contract is then re-classified and re-extracted from its stored state and
 /// parameters, with no network GET (DESIGN.md §3, "Processor versions").
-pub const CLASSIFY_VERSION: u32 = 4;
+pub const CLASSIFY_VERSION: u32 = 5;
 
 // One version per extractor kind, below. Each covers the extractor module and its part of
 // `Crawler::extract` / `Crawler::apply` (crawl.rs); `extract/links.rs` and the link

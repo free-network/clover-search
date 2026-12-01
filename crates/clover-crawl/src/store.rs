@@ -206,6 +206,18 @@ static PROCESSED_MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
         ),
         // NSFW docs (DESIGN.md §6 "NSFW"): flagged by their source.
         M::up("ALTER TABLE docs ADD COLUMN nsfw INTEGER NOT NULL DEFAULT 0;"),
+        // Media (DESIGN.md §6 "Media"): what file a contract's state is, and the contract
+        // a doc previews.
+        M::up(
+            "CREATE TABLE media (
+                contract_id TEXT PRIMARY KEY NOT NULL,
+                mime TEXT NOT NULL,
+                width INTEGER NOT NULL,
+                height INTEGER NOT NULL,
+                blurhash TEXT NOT NULL
+             ) WITHOUT ROWID;
+             ALTER TABLE docs ADD COLUMN preview TEXT;",
+        ),
     ])
 });
 
@@ -347,6 +359,7 @@ pub struct DocRow {
     pub kind: String,
     pub hash: String,
     pub nsfw: bool,
+    pub preview: Option<String>,
 }
 
 /// Everything derived from one contract's state, written to the processed database in one
@@ -370,6 +383,8 @@ pub struct ProcessedOutcome<'a> {
     pub app_reads: &'a [String],
     /// The render blob the docs were extracted with (websites only).
     pub render_blob: Option<&'a str>,
+    /// The media file the state is, if any.
+    pub media: Option<&'a crate::media::MediaInfo>,
     /// `(classify, extractor)` processor versions (`classify::Versions`).
     pub versions: (u32, u32),
 }
@@ -813,7 +828,8 @@ impl Store {
 
     pub fn docs_of(&self, contract_id: &str) -> Result<Vec<DocRow>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT doc_id, item_key, kind, hash, nsfw FROM docs WHERE contract_id = ?1 ORDER BY doc_id",
+            "SELECT doc_id, item_key, kind, hash, nsfw, preview FROM docs
+             WHERE contract_id = ?1 ORDER BY doc_id",
         )?;
         let rows = stmt.query_map([contract_id], |r| {
             Ok(DocRow {
@@ -822,6 +838,7 @@ impl Store {
                 kind: r.get(2)?,
                 hash: r.get(3)?,
                 nsfw: r.get(4)?,
+                preview: r.get(5)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -894,10 +911,11 @@ impl Store {
         {
             let mut keep = tx.prepare_cached("INSERT INTO current_docs VALUES (?1)")?;
             let mut upsert = tx.prepare_cached(
-                "INSERT INTO docs (doc_id, contract_id, item_key, kind, hash, nsfw)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                "INSERT INTO docs (doc_id, contract_id, item_key, kind, hash, nsfw, preview)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                  ON CONFLICT (doc_id) DO UPDATE
-                 SET kind = excluded.kind, hash = excluded.hash, nsfw = excluded.nsfw",
+                 SET kind = excluded.kind, hash = excluded.hash, nsfw = excluded.nsfw,
+                     preview = excluded.preview",
             )?;
             for d in f.docs {
                 keep.execute([d.doc_id as i64])?;
@@ -907,7 +925,8 @@ impl Store {
                     d.item_key,
                     d.kind,
                     d.hash,
-                    d.nsfw
+                    d.nsfw,
+                    d.preview
                 ])?;
             }
         }
@@ -945,6 +964,13 @@ impl Store {
             for c in f.app_code {
                 ins.execute(params![c.code_hash, f.id, c.file])?;
             }
+        }
+        tx.execute("DELETE FROM media WHERE contract_id = ?1", [f.id])?;
+        if let Some(m) = f.media {
+            tx.execute(
+                "INSERT INTO media VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![f.id, m.mime, m.width, m.height, m.blurhash],
+            )?;
         }
         tx.execute("DELETE FROM app_reads WHERE site_id = ?1", [f.id])?;
         {
@@ -1729,6 +1755,7 @@ mod tests {
             app_reads: &[],
             render_blob: None,
             versions: (1, 1),
+            media: None,
         }
     }
 
@@ -1792,6 +1819,7 @@ mod tests {
             kind: "page".into(),
             hash: "h1".into(),
             nsfw: false,
+            preview: None,
         }];
         s.record_processed(&processed("A", "S", &docs)).unwrap();
         assert_eq!(s.docs_of("A").unwrap(), docs);

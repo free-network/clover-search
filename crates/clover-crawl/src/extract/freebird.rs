@@ -519,6 +519,7 @@ pub fn extract_feed(
             ts: None,
             noindex,
             nsfw: false,
+            preview: None,
         });
     }
 
@@ -544,6 +545,7 @@ pub fn extract_feed(
             ts: Some(post.time),
             noindex,
             nsfw: false,
+            preview: None,
         });
     }
     if bad > 0 {
