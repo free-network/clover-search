@@ -432,6 +432,13 @@ struct Corpus {
 
 /// How many sites the top sites list holds.
 const TOP_SITES: usize = 100;
+/// Words of indexed text a site needs to be a top site: drops shared assets (a nav
+/// script every page of a series includes) whose inbound links lift their PageRank.
+// ponytail: word floor, tell `<script src>` from `<a href>` links if it misfires.
+#[cfg(not(test))]
+const TOP_SITE_MIN_WORDS: usize = 30;
+#[cfg(test)]
+const TOP_SITE_MIN_WORDS: usize = 8;
 
 /// The [`TOP_SITES`] websites with indexed docs ranked highest by link-graph PageRank
 /// (then more docs, then id). Each is described by its `index.html` doc, else its first.
@@ -440,7 +447,7 @@ fn top_sites(
     store: &StoreData,
     pagerank: &HashMap<String, f32>,
 ) -> Vec<TopSite> {
-    let mut sites: HashMap<&str, (u32, &DocData)> = HashMap::new();
+    let mut sites: HashMap<&str, (u32, usize, &DocData)> = HashMap::new();
     for (id, d) in docs {
         let Some(contract) = store.docs.get(&u64::from(*id)) else {
             continue;
@@ -449,14 +456,19 @@ fn top_sites(
             continue;
         }
         let main = format!("freenet:{contract}/index.html");
-        let e = sites.entry(contract).or_insert((0, d));
+        let e = sites.entry(contract).or_insert((0, 0, d));
         e.0 += 1;
+        e.1 += d.passages.iter().map(|p| p.split_whitespace().count()).sum::<usize>();
         if d.meta.link == main {
-            e.1 = d;
+            e.2 = d;
         }
     }
     let rank = |c: &str| pagerank.get(c).copied().unwrap_or(0.0);
-    let mut ranked: Vec<_> = sites.into_iter().collect();
+    let mut ranked: Vec<_> = sites
+        .into_iter()
+        .filter(|(_, (_, words, _))| *words >= TOP_SITE_MIN_WORDS)
+        .map(|(c, (pages, _, d))| (c, (pages, d)))
+        .collect();
     ranked.sort_by(|(a, (na, _)), (b, (nb, _))| {
         rank(b).total_cmp(&rank(a)).then(nb.cmp(na)).then(a.cmp(b))
     });

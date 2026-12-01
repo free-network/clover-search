@@ -946,8 +946,8 @@ search works on these terms (§5, §6); fuzzy matching comes later.
 
 ### Top sites
 
-The build ranks every website with indexed docs by link-graph PageRank (§4; ties: more
-docs, then id) and publishes the top 100 as one `TopSites` chunk (kind 6), referenced
+The build ranks every website with at least 30 words of indexed text by link-graph
+PageRank (§4; ties: more docs, then id) and publishes the top 100 as one `TopSites` chunk (kind 6), referenced
 by the manifest's optional `top_sites` field (readers that predate it ignore it). Each
 entry: id, title and opening text of its `index.html` doc (else its first), link,
 aliases, source repo, doc count. The UI shows it at `#top` (user decision 2026-12-01):
@@ -1454,6 +1454,9 @@ covered views dropped.
 the highest link-graph PageRank, published as one chunk (§6 "Top sites").
 With several indexes the page shows each index's list under its name rather than
 merging them (the simpler of the two options the user offered).
+A site needs 30 words of indexed text to be listed (user request 2026-12-01): links are
+found by scanning text, so a `<script src>` counts like an `<a href>`, and a shared nav
+script every page of a series includes otherwise ranked #2.
 
 ## 12. Index v6 (as implemented, user decision 2026-11-30)
 
