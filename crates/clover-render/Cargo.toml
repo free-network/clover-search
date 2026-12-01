@@ -1,0 +1,10 @@
+[package]
+name = "clover-render"
+edition.workspace = true
+version.workspace = true
+license = "AGPL-3.0-or-later"
+description = "Render Freenet web apps in headless Chromium behind a read-only node proxy (DESIGN.md §13)"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
