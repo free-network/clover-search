@@ -1432,6 +1432,12 @@ Decisions needing approval (each the smallest reversible option; veto any):
 * `query --built` prints 20 per page (was the top 10) and a first line
   "N results, page p of P"; `--page` needs `--built`.
 
+**Rendering (2026-12-01, user decisions; §13).** Headless Chromium renders every
+website weekly in its own service; read-only proxy with axum + tokio-tungstenite
+(not Pingora); exploration follows links and `#` routes and clicks buttons; renders
+merge with static extraction as in §13's table, app records and views both kept with
+covered views dropped.
+
 ## 12. Index v6 (as implemented, user decision 2026-11-30)
 
 This adapts the architecture proposed in `freenet-search-architecture.md`
@@ -1599,3 +1605,58 @@ approved as built:
 * "Show all words starting with …" is kept in the URL as `&all=1`, next to
   `q`, `p` and `idx`, so reloads and shared links keep the full expansion. A
   new search drops it (user decision 2026-11-30).
+
+## 13. Rendering (headless Chromium, user decisions 2026-12-01)
+
+Static extraction (§3) sees only what a site ships. Apps that build their content in
+JS/wasm (Freefold, the River and Freebird UIs) show little or nothing until they run.
+`clover-search render` loads every website in headless Chromium through our node,
+reads what it shows, and hands that to the crawler as one more input of the website.
+
+**Components** (crate `clover-render`, AGPL like `clover-crawl`):
+
+* **Read-only proxy** (axum + tokio-tungstenite, already in the tree; Pingora was
+  considered and rejected: it passes upgraded WebSockets through as raw byte chunks).
+  One proxy per site render, on an ephemeral `127.0.0.1` port, so every site has its own
+  origin (separate storage) and its own read log. HTTP is forwarded to the node
+  unchanged (`Host`/`Origin` rewritten to the node's). WebSocket messages from the page
+  are decoded as `ClientRequest` (freenet-stdlib, `encodingProtocol` native or
+  flatbuffers, as the node does). `GET` and `SUBSCRIBE` pass and their contract ids are
+  logged; `PUT`, `UPDATE`, delegate and every other request get an error response in the
+  same encoding and never reach the node. Undecodable messages are dropped (fail closed).
+* **Driver** (chromiumoxide, CDP): one browser, sites in sequence. A site is loaded at
+  `/v1/contract/web/<id>/`; the app runs in the node's sandboxed iframe, which the
+  driver reads too. Per view: wait until network and DOM are quiet, then record
+  `document.title`, the visible text (`innerText`) and every link. Views are explored
+  breadth-first from the landing view: same-site links and `#` routes, and clicks on
+  visible buttons, tabs and link-like elements (reloading the view before each click).
+  A view is identified by its route plus a hash of its text; duplicates are dropped.
+  Limits: 50 views and 5 minutes per site. Popups, downloads and navigation away from
+  the site are blocked.
+
+**Data.** A render depends on the live network, so it is crawl data (never derived):
+the snapshot (`Render`: views, contract reads, the site's state hash it rendered) is a
+zstd JSON blob in the blob store, referenced from the `renders` table of
+`crawl.sqlite` (`contract_id`, `rendered_at`, `next_render`, `failures`, `blob`,
+`state_hash`). `reprocess` uses the stored renders.
+
+**Schedule.** A separate service (`clover-search-render`), so a Chromium crash or
+memory spike never stalls crawling. Every website is due weekly; a site whose state
+changed since its last render goes first; failures back off like fetches.
+
+**Merging with static extraction** (website extractor, both inputs):
+
+| What | When both exist |
+|---|---|
+| Same page (`index.html` ↔ landing view, a page path ↔ its view) | The render replaces the static doc under the same `item_key`; the static meta description is prepended; static `noindex` / `robots.txt` always win. |
+| Static pages the render didn't reach | Kept. |
+| Views only the render has (`#` routes, clicked states) | Own `page` docs, `item_key` `render:<route>[@<n>]`, link to the route. A view whose text duplicates another doc is dropped. |
+| Render missing, failed or older than the site's state | The last good render is still used and the site is re-rendered first; with no render at all, static docs only (logged). |
+| Contract links / discovery | Union (rendered text and links are scanned like any content). |
+| Code-host (GitHub) source links | Static only (`index.html` and the js/wasm it references): rendered text contains user content. |
+| App attribution | Union: code hashes (`app_code`) and contracts the app read through the proxy. Reads only claim contracts classified `unknown`, and only when exactly one site read them; shared kinds keep their own extractors. |
+| App records (generic extractor) vs. views showing them | Both. A view is dropped when its words, minus the landing view's words (app chrome), all occur in the record docs of contracts it read. |
+
+The crawler re-extracts a website when its render blob differs from the one it last
+processed (`processed.render_blob`), from the stored state, like outdated processor
+versions.
