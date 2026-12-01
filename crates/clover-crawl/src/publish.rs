@@ -276,7 +276,8 @@ pub async fn execute<P: Putter>(
 ) -> Result<usize> {
     let publisher = vk_base58(&key.verifying_key());
     let total = plan.chunks.len() + usize::from(plan.signed.is_some());
-    let total_bytes: usize = plan.chunks.iter().map(|c| c.state.len()).sum();
+    let total_bytes: usize = plan.chunks.iter().map(|c| c.state.len()).sum::<usize>()
+        + plan.signed.as_ref().map_or(0, |m| m.payload.len());
     let started = tokio::time::Instant::now();
     let (mut done, mut done_bytes) = (0usize, 0usize);
     let mut progress = |what: &str, bytes: usize| {
