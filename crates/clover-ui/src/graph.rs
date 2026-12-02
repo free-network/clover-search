@@ -57,7 +57,7 @@ pub fn layout(n: &Neighbourhood) -> Vec<Placed> {
         .take(DRAWN_PER_SIDE)
         .collect();
     let (cx, cy) = (WIDTH / 2.0, HEIGHT / 2.0);
-    let (rx, ry) = (WIDTH * 0.3, HEIGHT * 0.4);
+    let (rx, ry) = (WIDTH * 0.25, HEIGHT * 0.4);
     let mut out = Vec::new();
     for (side, ids) in [(true, &right), (false, &left)] {
         let k = ids.len();

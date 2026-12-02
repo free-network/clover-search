@@ -182,7 +182,7 @@ fn Centred(
                 {
                     let n = &graph.nodes[p.node as usize];
                     let id = n.id.clone();
-                    let label = graph::short(&graph::label(n), 26);
+                    let label = graph::short(&graph::label(n), 24);
                     let full = graph::label(n);
                     let anchor = if p.right { "start" } else { "end" };
                     let tx = if p.right { p.x + 12.0 } else { p.x - 12.0 };
