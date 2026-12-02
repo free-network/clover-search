@@ -88,8 +88,9 @@ results on the left while you read.
 Your settings (the indexes searched, NSFW, side by side) are saved on your own
 Freenet node. **Export** in the settings saves them to a file; **Import** loads such
 a file, for example on another node. A link that names indexes or NSFW applies to
-that visit without changing your saved settings. The dot next to the search box is
-green while the page is connected to your node and red while it reconnects.
+that visit without changing your saved settings. Right of **Top sites**, a dot shows
+the connection to your node: green **Connected**, red **Connecting...** or
+**Disconnected** (it reconnects by itself).
 
 ### NSFW
 
