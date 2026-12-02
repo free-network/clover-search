@@ -30,6 +30,7 @@ use crate::node::Node;
 use crate::pager::page_items;
 use crate::preview;
 use crate::progress::Bar;
+use crate::rich;
 use crate::suggest::{
     DEBOUNCE_MS, KeyOutcome, LISTBOX_ID, Nav, Suggestions, apply_choice, option_id,
     split_completion, type_suggestions,
@@ -1081,8 +1082,15 @@ fn object_url(bytes: &[u8], mime: &str) -> Result<String, String> {
 /// An image result's or post's preview: its BlurHash, blurred, until the user clicks to
 /// fetch the image from their node (nothing is fetched before; NSFW ones too).
 // ponytail: blob URLs are never revoked; a page holds few, add revoking on drop if not.
+///
+/// `url`, when set, is shown instead of fetching `preview.contract` (a `data:` image, or one
+/// on the web, which the button says). An empty `preview.mime` is sniffed from the state.
 #[component]
-fn MediaPreview(preview: Preview, title: String) -> Element {
+pub(crate) fn MediaPreview(
+    preview: Preview,
+    title: String,
+    #[props(default)] url: Option<String>,
+) -> Element {
     let node = use_context::<Rc<Node>>();
     let mut load = use_signal(|| Load::Idle);
     let mut expanded = use_signal(|| false);
@@ -1090,8 +1098,13 @@ fn MediaPreview(preview: Preview, title: String) -> Element {
     let cells = preview::cells(&preview.blurhash);
     let (contract, mime) = (preview.contract.clone(), preview.mime.clone());
     let file = preview.file.clone();
+    let web = url.as_deref().is_some_and(|u| !u.starts_with("data:"));
     let fetch = move |_| {
         if matches!(*load.peek(), Load::Loading | Load::Shown(_)) {
+            return;
+        }
+        if let Some(url) = &url {
+            load.set(Load::Shown(url.clone()));
             return;
         }
         // A file inside a web container (Pixie): the node serves it at its own URL.
@@ -1105,6 +1118,11 @@ fn MediaPreview(preview: Preview, title: String) -> Element {
             let result = async {
                 let id = ContractInstanceId::from_str(&contract).map_err(|e| e.to_string())?;
                 let bytes = node.get("image", id).await?;
+                if mime.is_empty() {
+                    let (bytes, mime) =
+                        clover_extract::media::image(&bytes).ok_or("not an image")?;
+                    return object_url(&bytes, &mime);
+                }
                 object_url(&bytes, &mime)
             }
             .await;
@@ -1152,11 +1170,12 @@ fn MediaPreview(preview: Preview, title: String) -> Element {
                     button {
                         class: "preview-load",
                         r#type: "button",
-                        title: "Fetch this image from your Freenet node",
+                        title: if web { "Load this image from the web, outside Freenet" } else { "Fetch this image from your Freenet node" },
                         onclick: fetch,
                         match state {
                             Load::Loading => "Loading…".to_owned(),
                             Load::Failed(e) => format!("Failed ({e}). Retry"),
+                            _ if web => "Load from the web".to_owned(),
                             _ => "Load image".to_owned(),
                         }
                     }
@@ -1314,8 +1333,23 @@ fn Reader(r: ReadRef, query: String, back: String, on_back: EventHandler<MouseEv
                 let id = ContractInstanceId::from_str(&r.contract).map_err(|e| e.to_string())?;
                 let got = node.get_contract(id).await?;
                 let (code_hash, params) = got.code.unwrap_or_default();
-                clover_extract::read::read(&r.kind, &r.contract, &code_hash, &got.state, &params)
-                    .map_err(|e| format!("{e:#}"))
+                let docs = clover_extract::read::read(
+                    &r.kind,
+                    &r.contract,
+                    &code_hash,
+                    &got.state,
+                    &params,
+                )
+                .map_err(|e| format!("{e:#}"))?;
+                // Website pages are shown as themselves, from the archive's HTML.
+                let pages: HashMap<String, String> = docs
+                    .iter()
+                    .filter_map(|d| {
+                        clover_extract::read::page_html(&r.kind, &got.state, &d.item_key)
+                            .map(|h| (d.item_key.clone(), h))
+                    })
+                    .collect();
+                Ok::<_, String>((docs, pages))
             }
         })
     };
@@ -1328,7 +1362,7 @@ fn Reader(r: ReadRef, query: String, back: String, on_back: EventHandler<MouseEv
             p { class: "reader-status error", role: "alert", "Could not read it: {e}" }
             button { class: "link-button", r#type: "button", onclick: move |_| docs.clone().restart(), "Retry" }
         },
-        Some(Ok(all)) => {
+        Some(Ok((all, pages))) => {
             let item = clover_extract::read::select(all, &r.item);
             let shown: Vec<_> = if whole() || item.is_empty() {
                 all.iter().collect()
@@ -1348,7 +1382,13 @@ fn Reader(r: ReadRef, query: String, back: String, on_back: EventHandler<MouseEv
                     }
                 }
                 for (i, d) in shown.into_iter().enumerate() {
-                    ReaderDoc { key: "{i}-{d.item_key}", doc: d.clone(), terms: terms.clone(), reply: i > 0 && !whole() }
+                    ReaderDoc {
+                        key: "{i}-{d.item_key}",
+                        doc: d.clone(),
+                        terms: terms.clone(),
+                        reply: i > 0 && !whole(),
+                        page: pages.get(&d.item_key).map(|h| (r.contract.clone(), h.clone())),
+                    }
                 }
                 if more && !item.is_empty() {
                     button {
@@ -1370,9 +1410,22 @@ fn Reader(r: ReadRef, query: String, back: String, on_back: EventHandler<MouseEv
 }
 
 #[component]
-fn ReaderDoc(doc: clover_extract::Doc, terms: Vec<String>, reply: bool) -> Element {
+fn ReaderDoc(
+    doc: clover_extract::Doc,
+    terms: Vec<String>,
+    reply: bool,
+    /// A website page: its contract and HTML.
+    page: Option<(String, String)>,
+) -> Element {
     let title = highlight(&doc.title, &terms);
-    let text = highlight(&doc.text, &terms);
+    let preview = doc.preview.clone().map(|contract| Preview {
+        contract,
+        mime: String::new(),
+        width: 0,
+        height: 0,
+        blurhash: String::new(),
+        file: None,
+    });
     let when = doc
         .ts
         .map(|ts| link::relative_time(ts, js_sys::Date::now() as u64));
@@ -1400,10 +1453,13 @@ fn ReaderDoc(doc: clover_extract::Doc, terms: Vec<String>, reply: bool) -> Eleme
                     a { href: "{t.href()}", target: "_blank", rel: "noopener", "Open in its app" }
                 }
             }
-            p { class: "reader-text",
-                for (i, (t, hit)) in text.into_iter().enumerate() {
-                    if hit { mark { key: "{i}", "{t}" } } else { span { key: "{i}", "{t}" } }
-                }
+            if let Some(p) = preview {
+                MediaPreview { preview: p, title: doc.title.clone() }
+            }
+            if let Some((contract, html)) = page {
+                rich::PageView { contract, path: doc.item_key.clone(), html, terms: terms.clone(), title: doc.title.clone() }
+            } else {
+                rich::Markdown { text: doc.text.clone(), terms: terms.clone() }
             }
         }
     }

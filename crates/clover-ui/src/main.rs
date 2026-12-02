@@ -20,6 +20,8 @@ mod trust;
 mod app;
 #[cfg(target_arch = "wasm32")]
 mod node;
+#[cfg(target_arch = "wasm32")]
+mod rich;
 
 /// `PUBLISHER_VK`, `SHARD_CODE_HASH` and `CHUNK_CODE_HASH`, from the build environment.
 #[cfg(clover_config)]

@@ -67,6 +67,22 @@ pub fn sniff(state: &[u8]) -> Option<MediaInfo> {
     Some(info)
 }
 
+/// The image a media contract's state holds and its MIME type: the state itself, or the
+/// file a web container's metadata names (Pixie images).
+pub fn image(state: &[u8]) -> Option<(Vec<u8>, String)> {
+    let is_image = |b: &[u8]| {
+        let mime = infer::get(b)?.mime_type();
+        (Media::of_mime(mime) == Some(Media::Image)).then(|| mime.to_owned())
+    };
+    if let Some(mime) = is_image(state) {
+        return Some((state.to_vec(), mime));
+    }
+    let meta: serde_json::Value = serde_json::from_slice(crate::website::web_meta(state)?).ok()?;
+    let bytes = crate::website::read_file(state, meta.get("file")?.as_str()?).ok()??;
+    let mime = is_image(&bytes)?;
+    Some((bytes, mime))
+}
+
 /// The doc of a contract that is nothing but a media file: findable by `type:image` etc.,
 /// titled by its format and size, previewed from itself.
 pub fn doc(id: &str, info: &MediaInfo, link: String) -> Doc {

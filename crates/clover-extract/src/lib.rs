@@ -19,6 +19,7 @@ pub mod links;
 pub mod media;
 pub mod read;
 pub mod render;
+pub mod rich;
 pub mod river;
 pub mod unknown;
 pub mod website;

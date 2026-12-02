@@ -229,6 +229,15 @@ mod tests {
         let m = ex.media.unwrap();
         assert_eq!((m.width, m.file.as_deref()), (30, Some("image.png")));
         assert!(!m.blurhash.is_empty());
+        // The reader loads the image the container names; a raw image is itself.
+        assert_eq!(
+            crate::media::image(&state),
+            Some((png.clone(), "image/png".into()))
+        );
+        assert_eq!(
+            crate::media::image(&png).map(|i| i.1).as_deref(),
+            Some("image/png")
+        );
 
         let album = br#"{"pixie_album":1,"title":"Trip","items":[{"key":"9y6dAXDaEwWqQN2K7DrLk2HKLNumkymZXgMGqKoUCBYm","file":"image.png","width":30,"height":10}]}"#;
         let state = container(&[0; 76], &[("index.html", b"x"), ("album.json", album)]);

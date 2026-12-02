@@ -991,6 +991,26 @@ the contract holds. Kinds without an extractor (unknown contracts, Atlas indexes
 pointers, zones) get the generic JSON / CBOR / text-run pull; media files give nothing.
 Websites are read from their static HTML (no headless render in the browser).
 
+Rendering (`clover_extract::rich`, drawn by `clover-ui/src/rich.rs`):
+
+* **App text** (posts, comments, profiles, generic pulls) is Markdown (pulldown-cmark:
+  tables, strikethrough, task lists; single line breaks kept). The parse becomes a tree
+  the UI draws with its own elements, so no HTML is ever injected; raw HTML in a post is
+  shown as text. Links resolve like result links (§5 "Links"); others are plain text.
+  Images load on click like result previews: Freenet ones from the node (a bare
+  contract is the image, sniffed; a path is a file in a web container), `data:` ones
+  inline, web ones behind a "Load from the web" button. A doc's `preview` is shown too.
+* **Website pages** (`.html`/`.htm` in the archive) show as themselves in an iframe
+  sandboxed with only `allow-popups` (no scripts, no same origin), from a `srcdoc`:
+  ammonia cleans the page (no scripts, handlers, forms, frames, `<link>` other than
+  stylesheets, `javascript:` URLs; the site's `<style>`, stylesheets, classes and
+  `style` attributes stay), query words are wrapped in `<mark>`, `freenet:` links point
+  at the node, and a `<base>` at the site's directory on the node plus a CSP meta
+  (`default-src 'none'`, images/styles/fonts only from the node and `data:`) keep every
+  fetch on the node. Our small stylesheet comes before the site's, so the site's wins.
+  Images on the web are counted; "Load N images from the web" re-renders with web
+  images and stylesheets allowed.
+
 ### Top sites
 
 The build ranks every website with at least 30 words of indexed text by link-graph
@@ -1527,6 +1547,11 @@ contract live in the browser and extracts it with the crawler's extractors (move
 `lzma-rust2`), shows the item and its replies with a link to the whole contract, in a
 reader view whose URL holds the query and `read=`, with the query's words highlighted.
 Contracts without an extractor get the generic pull (§6 "Reader").
+
+**Reader rendering (2026-12-02, user decisions).** App text renders as Markdown with
+click-to-load pictures like result previews; website pages render in a sandboxed
+iframe, cleaned with ammonia, with an injected stylesheet; web images and resources
+are blocked until the user clicks to load them (§6 "Reader").
 
 ## 12. Index v6 (as implemented, user decision 2026-11-30)
 

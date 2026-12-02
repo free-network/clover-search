@@ -74,6 +74,10 @@ highlighted. **Show everything in this contract** shows the rest of the feed, th
 site. Contracts of apps the index doesn't know are read too, as well as their data
 allows. The reader's address keeps your search, so Back returns to the results.
 
+Posts are shown with their formatting (Markdown) and pictures, which load when you
+click them. Web pages are shown as they look, with their scripts switched off. Nothing
+is fetched from the normal web until you click **Load from the web**.
+
 ### NSFW
 
 Posts their authors mark not safe for work (Radica's NSFW flag), and everything on

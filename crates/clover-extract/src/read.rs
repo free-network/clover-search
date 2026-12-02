@@ -55,6 +55,17 @@ pub fn read(
     Ok(ex.docs)
 }
 
+/// The HTML of website page `item`, for the reader's page view; `None` for other kinds
+/// and files.
+pub fn page_html(kind: &str, state: &[u8], item: &str) -> Option<String> {
+    let lower = item.to_ascii_lowercase();
+    if kind != WEBSITE || !(lower.ends_with(".html") || lower.ends_with(".htm")) {
+        return None;
+    }
+    let bytes = website::read_file(state, item).ok().flatten()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 /// The docs to show for item `item`: the item, then its replies (a post's comments),
 /// in the contract's order. Empty when the contract no longer holds it.
 pub fn select<'a>(docs: &'a [Doc], item: &str) -> Vec<&'a Doc> {
