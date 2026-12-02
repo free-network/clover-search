@@ -107,15 +107,23 @@ fn image(src: String, alt: String) -> Element {
             let file = Some(file).filter(|f| !f.is_empty());
             rsx! { MediaPreview { preview: preview(id, file), title: alt } }
         }
-        Ok(Target::External(url)) => {
-            rsx! { MediaPreview { preview: preview("", None), title: alt, url } }
-        }
+        // The node's CSP blocks web images inside Freenet pages; a new tab escapes it.
+        Ok(Target::External(url)) => rsx! {
+            a {
+                class: "md-image",
+                href: "{url}",
+                target: "_blank",
+                rel: "noopener noreferrer",
+                title: "Opens outside Freenet",
+                "Open image from the web: {alt} ↗"
+            }
+        },
         Err(_) => rsx! { span { class: "md-image", "[image: {alt}]" } },
     }
 }
 
 /// Website page `path` of `contract` in an iframe sandboxed without scripts, cleaned and
-/// highlighted by [`rich::page`]; web images load only when asked.
+/// highlighted by [`rich::page`].
 #[component]
 pub fn PageView(
     contract: String,
@@ -124,22 +132,21 @@ pub fn PageView(
     terms: Vec<String>,
     title: String,
 ) -> Element {
-    let mut web = use_signal(|| false);
+    // The UI's sandbox gives it an opaque origin, so take the node's from the URL.
     let origin = web_sys::window()
-        .and_then(|w| w.location().origin().ok())
+        .and_then(|w| w.location().href().ok())
+        .and_then(|h| web_sys::Url::new(&h).ok())
+        .map(|u| u.origin())
         .unwrap_or_default();
     let dir = path
         .rsplit_once('/')
         .map_or(String::new(), |(d, _)| format!("{d}/"));
     let base = format!("{origin}/v1/contract/web/{contract}/{dir}");
-    let page = rich::page(&html, &origin, &base, &terms, web());
+    let page = rich::page(&html, &origin, &base, &terms);
     rsx! {
-        if page.web > 0 && !web() {
-            button {
-                class: "link-button",
-                r#type: "button",
-                onclick: move |_| web.set(true),
-                "Load {page.web} images from the web (outside Freenet)"
+        if page.web > 0 {
+            p { class: "reader-status",
+                "{page.web} images on the normal web are not shown: Freenet pages load files only from your node."
             }
         }
         iframe {

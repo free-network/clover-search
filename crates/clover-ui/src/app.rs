@@ -1083,8 +1083,8 @@ fn object_url(bytes: &[u8], mime: &str) -> Result<String, String> {
 /// fetch the image from their node (nothing is fetched before; NSFW ones too).
 // ponytail: blob URLs are never revoked; a page holds few, add revoking on drop if not.
 ///
-/// `url`, when set, is shown instead of fetching `preview.contract` (a `data:` image, or one
-/// on the web, which the button says). An empty `preview.mime` is sniffed from the state.
+/// `url`, when set, is shown instead of fetching `preview.contract` (a `data:` image). An
+/// empty `preview.mime` is sniffed from the state.
 #[component]
 pub(crate) fn MediaPreview(
     preview: Preview,
@@ -1098,7 +1098,6 @@ pub(crate) fn MediaPreview(
     let cells = preview::cells(&preview.blurhash);
     let (contract, mime) = (preview.contract.clone(), preview.mime.clone());
     let file = preview.file.clone();
-    let web = url.as_deref().is_some_and(|u| !u.starts_with("data:"));
     let fetch = move |_| {
         if matches!(*load.peek(), Load::Loading | Load::Shown(_)) {
             return;
@@ -1170,12 +1169,11 @@ pub(crate) fn MediaPreview(
                     button {
                         class: "preview-load",
                         r#type: "button",
-                        title: if web { "Load this image from the web, outside Freenet" } else { "Fetch this image from your Freenet node" },
+                        title: "Fetch this image from your Freenet node",
                         onclick: fetch,
                         match state {
                             Load::Loading => "Loading…".to_owned(),
                             Load::Failed(e) => format!("Failed ({e}). Retry"),
-                            _ if web => "Load from the web".to_owned(),
                             _ => "Load image".to_owned(),
                         }
                     }

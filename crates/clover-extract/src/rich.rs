@@ -158,7 +158,8 @@ pub fn markdown(src: &str) -> Vec<Md> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Page {
     pub srcdoc: String,
-    /// Images on the normal web, blocked (with web stylesheets) unless `web` was set.
+    /// Images on the normal web, which are not loaded (the node's own CSP blocks them
+    /// for every Freenet page anyway).
     pub web: usize,
 }
 
@@ -217,10 +218,10 @@ fn mark_terms(html: &str, terms: &[String]) -> String {
 
 /// Clean website page `html` for the reader: ammonia drops scripts, event handlers,
 /// forms, frames and anything not on its allow-list; the site's stylesheets stay. The
-/// page loads files only from the node (`origin`, relative URLs resolve against `base`),
-/// and from the web only when `web` is set; query `terms` are highlighted. The iframe
+/// page loads files only from the node (`origin`, relative URLs resolve against `base`);
+/// query `terms` are highlighted. The iframe
 /// must still be sandboxed without scripts (DESIGN §6 "Reader").
-pub fn page(html: &str, origin: &str, base: &str, terms: &[String], web: bool) -> Page {
+pub fn page(html: &str, origin: &str, base: &str, terms: &[String]) -> Page {
     let html = html.replace([OPEN, CLOSE], "");
     let marked = if terms.is_empty() {
         html
@@ -278,16 +279,8 @@ pub fn page(html: &str, origin: &str, base: &str, terms: &[String], web: bool) -
         .replace(OPEN, "<mark>")
         .replace(CLOSE, "</mark>");
     let o = attr_escape(origin);
-    let (img, style) = if web {
-        (
-            format!("{o} data: blob: http: https:"),
-            format!("{o} http: https:"),
-        )
-    } else {
-        (format!("{o} data: blob:"), o.clone())
-    };
     let csp = format!(
-        "default-src 'none'; img-src {img}; style-src {style} 'unsafe-inline'; \
+        "default-src 'none'; img-src {o} data: blob:; style-src {o} 'unsafe-inline'; \
          font-src {o} data:; media-src {o}; form-action 'none'"
     );
     Page {
@@ -363,7 +356,6 @@ mod tests {
             "http://n:7509",
             "http://n:7509/v1/contract/web/abc/",
             &clover_index::tokenize_query("run"),
-            false,
         );
         let s = &p.srcdoc;
         for bad in [
@@ -393,10 +385,5 @@ mod tests {
             assert!(s.contains(good), "{good} missing: {s}");
         }
         assert_eq!(p.web, 1, "the web image is counted");
-        assert!(
-            page(html, "http://n", "b", &[], true)
-                .srcdoc
-                .contains("http: https:")
-        );
     }
 }

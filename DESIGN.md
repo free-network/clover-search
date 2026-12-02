@@ -999,7 +999,9 @@ Rendering (`clover_extract::rich`, drawn by `clover-ui/src/rich.rs`):
   shown as text. Links resolve like result links (§5 "Links"); others are plain text.
   Images load on click like result previews: Freenet ones from the node (a bare
   contract is the image, sniffed; a path is a file in a web container), `data:` ones
-  inline, web ones behind a "Load from the web" button. A doc's `preview` is shown too.
+  inline. Web ones are a link that opens them in a new tab: the node serves every
+  Freenet page (this UI too) with a CSP whose `default-src` is the node, so they can't
+  load inside it. A doc's `preview` is shown too.
 * **Website pages** (`.html`/`.htm` in the archive) show as themselves in an iframe
   sandboxed with only `allow-popups` (no scripts, no same origin), from a `srcdoc`:
   ammonia cleans the page (no scripts, handlers, forms, frames, `<link>` other than
@@ -1007,9 +1009,10 @@ Rendering (`clover_extract::rich`, drawn by `clover-ui/src/rich.rs`):
   `style` attributes stay), query words are wrapped in `<mark>`, `freenet:` links point
   at the node, and a `<base>` at the site's directory on the node plus a CSP meta
   (`default-src 'none'`, images/styles/fonts only from the node and `data:`) keep every
-  fetch on the node. Our small stylesheet comes before the site's, so the site's wins.
-  Images on the web are counted; "Load N images from the web" re-renders with web
-  images and stylesheets allowed.
+  fetch on the node (the node's CSP, which `srcdoc` inherits, would block the web
+  anyway). Our small stylesheet comes before the site's, so the site's wins. Images on
+  the web are counted and the reader says they are not shown. The node URL comes from
+  `location.href`: the UI's sandbox makes `location.origin` `"null"`.
 
 ### Top sites
 
@@ -1551,7 +1554,9 @@ Contracts without an extractor get the generic pull (§6 "Reader").
 **Reader rendering (2026-12-02, user decisions).** App text renders as Markdown with
 click-to-load pictures like result previews; website pages render in a sandboxed
 iframe, cleaned with ammonia, with an injected stylesheet; web images and resources
-are blocked until the user clicks to load them (§6 "Reader").
+are blocked until the user clicks to load them. The node's CSP forbids loading them
+inside Freenet pages, so the click opens a web image in a new tab, and a page's web
+images are only counted (§6 "Reader").
 
 ## 12. Index v6 (as implemented, user decision 2026-11-30)
 

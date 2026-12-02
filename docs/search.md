@@ -76,7 +76,8 @@ allows. The reader's address keeps your search, so Back returns to the results.
 
 Posts are shown with their formatting (Markdown) and pictures, which load when you
 click them. Web pages are shown as they look, with their scripts switched off. Nothing
-is fetched from the normal web until you click **Load from the web**.
+is fetched from the normal web: a picture hosted there is a link that opens it in a new
+tab.
 
 ### NSFW
 
