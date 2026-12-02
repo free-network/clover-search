@@ -79,6 +79,18 @@ click them. Web pages are shown as they look, with their scripts switched off. N
 is fetched from the normal web: a picture hosted there is a link that opens it in a new
 tab.
 
+Big sites take a moment to unpack; a progress bar shows how far it is. On a wide
+window, **Reader side by side with the results** (in the settings, ⚙) keeps the
+results on the left while you read.
+
+### Settings and the node
+
+Your settings (the indexes searched, NSFW, side by side) are saved on your own
+Freenet node. **Export** in the settings saves them to a file; **Import** loads such
+a file, for example on another node. A link that names indexes or NSFW applies to
+that visit without changing your saved settings. The dot next to the search box is
+green while the page is connected to your node and red while it reconnects.
+
 ### NSFW
 
 Posts their authors mark not safe for work (Radica's NSFW flag), and everything on

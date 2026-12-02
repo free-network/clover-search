@@ -916,6 +916,7 @@ dependencies = [
  "bs58",
  "clover-extract",
  "clover-index",
+ "clover-settings",
  "dioxus",
  "ed25519-dalek 2.2.0",
  "freenet-stdlib 0.12.2",

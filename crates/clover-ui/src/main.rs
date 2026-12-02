@@ -12,6 +12,7 @@ mod multi;
 mod pager;
 mod preview;
 mod progress;
+mod settings;
 mod shard;
 mod suggest;
 mod trust;

@@ -8,11 +8,17 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use std::sync::LazyLock;
+
+use clover_settings::{Request as SettingRequest, Response as SettingResponse};
 use freenet_stdlib::client_api::{
-    ClientError, ClientRequest, ContractError, ContractRequest, ContractResponse, ErrorKind,
-    HostResponse, RequestError, WebApi,
+    ClientError, ClientRequest, ContractError, ContractRequest, ContractResponse, DelegateRequest,
+    ErrorKind, HostResponse, RequestError, WebApi,
 };
-use freenet_stdlib::prelude::ContractInstanceId;
+use freenet_stdlib::prelude::{
+    ApplicationMessage, ContractInstanceId, DelegateContainer, DelegateKey, DelegateWasmAPIVersion,
+    InboundDelegateMsg, OutboundDelegateMsg, Parameters,
+};
 use futures::channel::oneshot;
 use futures::future::{Either, select};
 use futures::lock::Mutex;
@@ -24,6 +30,11 @@ use crate::engine::Fetch;
 const CONNECT_TIMEOUT_MS: i32 = 5_000;
 /// How long to wait for a GET. Above the node's 60 s operation TTL, as in River.
 const GET_TIMEOUT_MS: i32 = 90_000;
+/// The background reconnect's first and longest wait.
+const RECONNECT_MIN_MS: i32 = 1_000;
+const RECONNECT_MAX_MS: i32 = 30_000;
+/// How long to wait for the settings delegate's registration and answers.
+const DELEGATE_TIMEOUT_MS: i32 = 15_000;
 /// What the node answers once its in-memory token map was cleared by a restart.
 const AUTH_TOKEN_INVALID: &str = "AUTH_TOKEN_INVALID";
 
@@ -36,14 +47,38 @@ pub struct Got {
 }
 
 type Reply = oneshot::Sender<Result<Got, String>>;
+type StatusFn = Box<dyn Fn(bool)>;
+type SettingReply = oneshot::Sender<Result<SettingResponse, String>>;
+
+static SETTINGS_KEY: LazyLock<DelegateKey> = LazyLock::new(crate::settings::delegate_key);
 
 #[derive(Default)]
 struct Shared {
     pending: RefCell<HashMap<ContractInstanceId, Vec<Reply>>>,
     /// The connection the callbacks may act for; bumped on every connect.
     current: Cell<u64>,
-    /// The current connection failed or closed: reconnect on the next GET.
+    /// The current connection failed or closed: reconnect (in the background, and
+    /// on the next request).
     lost: Cell<bool>,
+    /// Settings requests waiting, by setting key (answers come in order).
+    settings: RefCell<HashMap<String, Vec<SettingReply>>>,
+    /// Waiting for the node to confirm the settings delegate's registration.
+    register_ack: RefCell<Option<oneshot::Sender<()>>>,
+    /// Connected right now (for the indicator), and who is told when it changes.
+    up: Cell<bool>,
+    on_status: RefCell<Option<StatusFn>>,
+    /// Starts the background reconnect loop (set by [`Node::keep_connected`]).
+    reconnect: RefCell<Option<Rc<dyn Fn()>>>,
+}
+
+impl Shared {
+    fn set_up(&self, up: bool) {
+        if self.up.replace(up) != up
+            && let Some(f) = &*self.on_status.borrow()
+        {
+            f(up);
+        }
+    }
 }
 
 impl Shared {
@@ -60,6 +95,25 @@ impl Shared {
                 let _ = reply.send(Err(reason.to_owned()));
             }
         }
+        for (_, replies) in self.settings.borrow_mut().drain() {
+            for reply in replies {
+                let _ = reply.send(Err(reason.to_owned()));
+            }
+        }
+        // Dropped: the registration failed.
+        self.register_ack.borrow_mut().take();
+    }
+
+    fn answer_setting(&self, r: SettingResponse) {
+        let mut waiting = self.settings.borrow_mut();
+        let Some(replies) = waiting.get_mut(r.key()) else {
+            return;
+        };
+        let reply = replies.remove(0);
+        if replies.is_empty() {
+            waiting.remove(r.key());
+        }
+        let _ = reply.send(Ok(r));
     }
 
     fn on_result(&self, result: Result<HostResponse, ClientError>) {
@@ -78,6 +132,22 @@ impl Shared {
             ),
             Ok(HostResponse::ContractResponse(ContractResponse::NotFound { instance_id })) => {
                 self.answer(&instance_id, Err("not found on the network".into()))
+            }
+            Ok(HostResponse::DelegateResponse { key, values }) if key == *SETTINGS_KEY => {
+                // The registration's answer carries no values (as in River).
+                if values.is_empty()
+                    && let Some(ack) = self.register_ack.borrow_mut().take()
+                {
+                    let _ = ack.send(());
+                }
+                for v in values {
+                    if let OutboundDelegateMsg::ApplicationMessage(m) = v {
+                        match SettingResponse::from_bytes(&m.payload) {
+                            Ok(r) => self.answer_setting(r),
+                            Err(e) => web_sys::console::warn_1(&e.into()),
+                        }
+                    }
+                }
             }
             Ok(_) => {}
             Err(e) => match e.kind() {
@@ -105,6 +175,8 @@ fn client_error(e: &str) -> String {
 pub struct Node {
     api: Mutex<Option<WebApi>>,
     shared: Rc<Shared>,
+    /// The connection the settings delegate was registered on.
+    registered: Cell<u64>,
 }
 
 impl Fetch for Rc<Node> {
@@ -114,6 +186,37 @@ impl Fetch for Rc<Node> {
 }
 
 impl Node {
+    /// Connect now and, whenever the connection is lost, again in the background
+    /// (1 s, then doubling up to 30 s between tries); `on_status` hears every change.
+    pub fn keep_connected(self: &Rc<Self>, on_status: impl Fn(bool) + 'static) {
+        *self.shared.on_status.borrow_mut() = Some(Box::new(on_status));
+        let weak = Rc::downgrade(self);
+        let running = Rc::new(Cell::new(false));
+        let start: Rc<dyn Fn()> = Rc::new(move || {
+            if running.replace(true) {
+                return;
+            }
+            let (weak, running) = (weak.clone(), running.clone());
+            wasm_bindgen_futures::spawn_local(async move {
+                let mut delay = 0;
+                loop {
+                    if delay > 0 {
+                        sleep(delay).await;
+                    }
+                    let Some(node) = weak.upgrade() else { break };
+                    let mut api = node.api.lock().await;
+                    if node.ensure_connected(&mut api).await.is_ok() {
+                        break;
+                    }
+                    delay = (delay * 2).clamp(RECONNECT_MIN_MS, RECONNECT_MAX_MS);
+                }
+                running.set(false);
+            });
+        });
+        *self.shared.reconnect.borrow_mut() = Some(start.clone());
+        start();
+    }
+
     /// GET `id` with its contract (code hash and parameters), for the reader.
     pub async fn get_contract(&self, id: ContractInstanceId) -> Result<Got, String> {
         let got = self.request(id, true).await?;
@@ -123,15 +226,91 @@ impl Node {
         }
     }
 
+    /// Ask the settings delegate (DESIGN §6 "Settings"), registering it with the node
+    /// first on each connection. A `Failed` answer is an error.
+    pub async fn setting(&self, req: SettingRequest) -> Result<SettingResponse, String> {
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut api = self.api.lock().await;
+            self.ensure_connected(&mut api).await?;
+            let conn = self.shared.current.get();
+            if self.registered.get() != conn {
+                let (ack_tx, ack_rx) = oneshot::channel();
+                *self.shared.register_ack.borrow_mut() = Some(ack_tx);
+                let register = ClientRequest::DelegateOp(DelegateRequest::RegisterDelegate {
+                    delegate: DelegateContainer::Wasm(DelegateWasmAPIVersion::V1(
+                        crate::settings::delegate(),
+                    )),
+                    // Ignored by the node, which derives the storage key itself.
+                    cipher: [0; 32],
+                    nonce: [0; 24],
+                });
+                self.send(&mut api, register).await?;
+                // Requests sent before the node confirms may run before the
+                // registration (freenet/river#709).
+                match select(ack_rx, Box::pin(sleep(DELEGATE_TIMEOUT_MS))).await {
+                    Either::Left((Ok(()), _)) => self.registered.set(conn),
+                    Either::Left((Err(_), _)) => {
+                        return Err("the node refused the settings delegate".into());
+                    }
+                    Either::Right(_) => {
+                        return Err("the node did not confirm the settings delegate".into());
+                    }
+                }
+            }
+            let key = req.key().to_owned();
+            self.shared
+                .settings
+                .borrow_mut()
+                .entry(key)
+                .or_default()
+                .push(tx);
+            let msg = ClientRequest::DelegateOp(DelegateRequest::ApplicationMessages {
+                key: SETTINGS_KEY.clone(),
+                params: Parameters::from(Vec::<u8>::new()),
+                inbound: vec![InboundDelegateMsg::ApplicationMessage(
+                    ApplicationMessage::new(req.to_bytes()),
+                )],
+            });
+            if let Err(e) = self.send(&mut api, msg).await {
+                self.shared.settings.borrow_mut().remove(req.key());
+                return Err(e);
+            }
+        }
+        match select(rx, Box::pin(sleep(DELEGATE_TIMEOUT_MS))).await {
+            Either::Left((Ok(Ok(SettingResponse::Failed { error, .. })), _)) => Err(error),
+            Either::Left((Ok(result), _)) => result,
+            Either::Left((Err(_), _)) => Err("the settings request was dropped".into()),
+            Either::Right(_) => Err("the settings delegate did not answer".into()),
+        }
+    }
+
+    async fn ensure_connected(&self, api: &mut Option<WebApi>) -> Result<(), String> {
+        if api.is_none() || self.shared.lost.get() {
+            // Dropping the old WebApi closes its socket.
+            *api = None;
+            *api = Some(self.connect().await?);
+        }
+        Ok(())
+    }
+
+    async fn send(
+        &self,
+        api: &mut Option<WebApi>,
+        req: ClientRequest<'static>,
+    ) -> Result<(), String> {
+        let api = api.as_mut().ok_or("not connected to the node")?;
+        api.send(req).await.map_err(|e| {
+            self.shared.lost.set(true);
+            format!("sending to the node failed: {e}")
+        })
+    }
+
     async fn request(&self, id: ContractInstanceId, with_code: bool) -> Result<Got, String> {
         let (tx, rx) = oneshot::channel();
         {
             let mut api = self.api.lock().await;
-            if api.is_none() || self.shared.lost.get() {
-                // Dropping the old WebApi closes its socket.
-                *api = None;
-                *api = Some(self.connect().await?);
-            }
+            self.ensure_connected(&mut api).await?;
             self.shared
                 .pending
                 .borrow_mut()
@@ -186,7 +365,12 @@ impl Node {
                 // A replaced socket's close must not touch the current one.
                 if shared.current.get() == conn {
                     shared.lost.set(true);
+                    shared.set_up(false);
                     shared.fail_all(&format!("lost the connection to the node ({e})"));
+                    let reconnect = shared.reconnect.borrow().clone();
+                    if let Some(r) = reconnect {
+                        r();
+                    }
                 }
             }
         };
@@ -200,11 +384,15 @@ impl Node {
         socket.set_onerror(None);
 
         let failed = match select(open_rx, Box::pin(sleep(CONNECT_TIMEOUT_MS))).await {
-            Either::Left((Ok(true), _)) => return Ok(api),
+            Either::Left((Ok(true), _)) => {
+                self.shared.set_up(true);
+                return Ok(api);
+            }
             Either::Left(_) => "closed the connection before it opened".to_owned(),
             Either::Right(_) => format!("did not answer within {} s", CONNECT_TIMEOUT_MS / 1000),
         };
         self.shared.lost.set(true);
+        self.shared.set_up(false);
         Err(format!(
             "could not connect to the Freenet node at {host}: it {failed}. Is the node running?"
         ))

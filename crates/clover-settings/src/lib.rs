@@ -6,8 +6,16 @@
 //! hash of its code, so a rebuild would be a new delegate with empty storage. Rebuild
 //! only on purpose, with `scripts/build-settings-delegate.sh`.
 
+// `#[delegate]` checks a `trace` feature this crate does not have (as River).
+#![allow(unexpected_cfgs)]
+
+use std::collections::{BTreeMap, BTreeSet};
+
 use freenet_stdlib::prelude::*;
 use serde::{Deserialize, Serialize};
+
+/// Every setting of one web app, for export and import.
+pub type Entries = BTreeMap<String, String>;
 
 /// What the UI asks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -20,6 +28,12 @@ pub enum Request {
         key: String,
         value: Option<String>,
     },
+    /// Every key and value, e.g. to move them to another node or delegate version.
+    Export,
+    /// Store all of `entries` (other keys stay).
+    Import {
+        entries: Entries,
+    },
 }
 
 /// What the delegate answers.
@@ -27,13 +41,23 @@ pub enum Request {
 pub enum Response {
     Value { key: String, value: Option<String> },
     Stored { key: String },
+    Exported { entries: Entries },
+    Imported { count: usize },
     Failed { key: String, error: String },
 }
 
+/// The correlation key of [`Request::Export`] and [`Request::Import`] (setting keys
+/// can't hold a NUL from the UI).
+pub const EXPORT_KEY: &str = "\0export";
+pub const IMPORT_KEY: &str = "\0import";
+
 impl Request {
+    /// What the answer is matched by.
     pub fn key(&self) -> &str {
         match self {
             Self::Get { key } | Self::Set { key, .. } => key,
+            Self::Export => EXPORT_KEY,
+            Self::Import { .. } => IMPORT_KEY,
         }
     }
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -45,6 +69,8 @@ impl Response {
     pub fn key(&self) -> &str {
         match self {
             Self::Value { key, .. } | Self::Stored { key } | Self::Failed { key, .. } => key,
+            Self::Exported { .. } => EXPORT_KEY,
+            Self::Imported { .. } => IMPORT_KEY,
         }
     }
     pub fn from_bytes(b: &[u8]) -> Result<Self, String> {
@@ -71,9 +97,25 @@ impl Store for DelegateCtx {
     }
 }
 
-/// Answer `req` from web app `origin` (its contract id, base58).
+/// Answer `req` from web app `origin` (its contract id, base58). Values live under
+/// `<origin>:<key>`, the list of keys under `<origin>\0keys` (the store can't list).
 pub fn handle(store: &mut impl Store, origin: &str, req: Request) -> Response {
     let stored = |key: &str| format!("{origin}:{key}").into_bytes();
+    let index_key = format!("{origin}\0keys").into_bytes();
+    let mut index: BTreeSet<String> = store
+        .get(&index_key)
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let failed = |key: &str| Response::Failed {
+        key: key.to_owned(),
+        error: "the node did not store the value".into(),
+    };
+    let save_index = |store: &mut dyn Store, index: &BTreeSet<String>| {
+        store.set(
+            &index_key,
+            &serde_json::to_vec(index).expect("keys serialize"),
+        )
+    };
     match req {
         Request::Get { key } => {
             let value = store
@@ -83,19 +125,43 @@ pub fn handle(store: &mut impl Store, origin: &str, req: Request) -> Response {
         }
         Request::Set { key, value: None } => {
             store.remove(&stored(&key));
+            if index.remove(&key) && !save_index(store, &index) {
+                return failed(&key);
+            }
             Response::Stored { key }
         }
         Request::Set {
             key,
             value: Some(v),
         } => {
-            if store.set(&stored(&key), v.as_bytes()) {
-                Response::Stored { key }
-            } else {
-                Response::Failed {
-                    key,
-                    error: "the node did not store the value".into(),
+            if !store.set(&stored(&key), v.as_bytes())
+                || (index.insert(key.clone()) && !save_index(store, &index))
+            {
+                return failed(&key);
+            }
+            Response::Stored { key }
+        }
+        Request::Export => Response::Exported {
+            entries: index
+                .iter()
+                .filter_map(|k| {
+                    let v = store.get(&stored(k))?;
+                    Some((k.clone(), String::from_utf8_lossy(&v).into_owned()))
+                })
+                .collect(),
+        },
+        Request::Import { entries } => {
+            for (k, v) in &entries {
+                if !store.set(&stored(k), v.as_bytes()) {
+                    return failed(k);
                 }
+                index.insert(k.clone());
+            }
+            if !save_index(store, &index) {
+                return failed(IMPORT_KEY);
+            }
+            Response::Imported {
+                count: entries.len(),
             }
         }
     }
@@ -176,5 +242,54 @@ mod tests {
         assert_eq!(get(&mut s, "A", "nsfw"), None);
         let r = Request::Get { key: "k".into() };
         assert_eq!(serde_json::from_slice::<Request>(&r.to_bytes()).unwrap(), r);
+    }
+
+    #[test]
+    fn export_then_import_elsewhere() {
+        let mut old = Mem::default();
+        for (k, v) in [("idx", "abc"), ("side", "1"), ("gone", "x")] {
+            handle(
+                &mut old,
+                "A",
+                Request::Set {
+                    key: k.into(),
+                    value: Some(v.into()),
+                },
+            );
+        }
+        handle(
+            &mut old,
+            "A",
+            Request::Set {
+                key: "gone".into(),
+                value: None,
+            },
+        );
+        handle(
+            &mut old,
+            "B",
+            Request::Set {
+                key: "other".into(),
+                value: Some("app".into()),
+            },
+        );
+        let Response::Exported { entries } = handle(&mut old, "A", Request::Export) else {
+            panic!()
+        };
+        let want: Entries = [("idx", "abc"), ("side", "1")]
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .into();
+        assert_eq!(entries, want, "only this app's live keys");
+
+        let mut new = Mem::default();
+        assert_eq!(
+            handle(&mut new, "A", Request::Import { entries }),
+            Response::Imported { count: 2 }
+        );
+        assert_eq!(get(&mut new, "A", "side").as_deref(), Some("1"));
+        assert_eq!(
+            handle(&mut new, "A", Request::Export),
+            Response::Exported { entries: want }
+        );
     }
 }

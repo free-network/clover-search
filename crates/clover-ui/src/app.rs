@@ -31,6 +31,7 @@ use crate::pager::page_items;
 use crate::preview;
 use crate::progress::Bar;
 use crate::rich;
+use crate::settings;
 use crate::suggest::{
     DEBOUNCE_MS, KeyOutcome, LISTBOX_ID, Nav, Suggestions, apply_choice, option_id,
     split_completion, type_suggestions,
@@ -95,6 +96,14 @@ pub fn App() -> Element {
     });
     // Media previews fetch their file from the same node.
     use_context_provider(|| engines.node.clone());
+    // The node connection, for the indicator: None until the first try settles.
+    let connected = use_signal(|| None::<bool>);
+    use_hook(|| {
+        engines.node.keep_connected(move |up| {
+            let mut c = connected;
+            c.set(Some(up))
+        })
+    });
 
     let initial_hash = use_hook(|| current_hash().unwrap_or_default());
     let initial = use_hook(|| link::hash_query(&initial_hash).unwrap_or_default());
@@ -135,6 +144,57 @@ pub fn App() -> Element {
                 .and_then(|h| link::hash_read(h)),
         )
     });
+    // Settings kept on the node by the settings delegate (DESIGN §6 "Settings"): the
+    // reader beside the results, and a line about saving / loading them.
+    let mut side = use_signal(|| false);
+    let mut settings_note = use_signal(|| None::<String>);
+    let settings_node = engines.node.clone();
+    // Apply stored settings: the URL's `idx=` / `nsfw=1` win unless `replace`.
+    let mut apply_settings = move |entries: &clover_settings::Entries, replace: bool| {
+        side.set(entries.get(settings::SIDE).map(String::as_str) == Some("1"));
+        let h = current_hash().unwrap_or_default();
+        let new = settings::apply_to_hash(&h, entries, replace);
+        if new != h {
+            let (t, problems) = TrustList::from_hash(PUBLISHER_VK, &new);
+            trust.set(t);
+            trust_problems.set(problems);
+            show_nsfw.set(link::hash_nsfw(&new));
+            set_hash(&new, false);
+        }
+    };
+    use_hook(|| {
+        let node = settings_node.clone();
+        spawn(async move {
+            match node.setting(clover_settings::Request::Export).await {
+                Ok(clover_settings::Response::Exported { entries }) => {
+                    apply_settings(&entries, false)
+                }
+                Ok(_) => {}
+                Err(e) => settings_note.set(Some(format!(
+                    "Your saved settings could not be loaded from your node: {e}"
+                ))),
+            }
+        });
+    });
+    // Saved on the user's own changes only (a link's settings apply to its visit).
+    let save_setting = {
+        let node = settings_node.clone();
+        move |key: &'static str, value: String| {
+            let node = node.clone();
+            spawn(async move {
+                let req = clover_settings::Request::Set {
+                    key: key.into(),
+                    value: Some(value),
+                };
+                if let Err(e) = node.setting(req).await {
+                    settings_note.set(Some(format!(
+                        "The setting could not be saved on your node: {e}"
+                    )));
+                }
+            });
+        }
+    };
+
     // Bumped on every keystroke and search: a completion fetch started for an
     // older value is dropped.
     let mut typed = use_signal(|| 0u64);
@@ -306,8 +366,10 @@ pub fn App() -> Element {
     });
 
     // The page shown (tips, top sites or the search) stays.
+    let save_trust = save_setting.clone();
     let change_trust = move |t: TrustList| {
         let idx = t.hash_value();
+        save_trust(settings::IDX, idx.clone().unwrap_or_default());
         set_hash(
             &if *help.peek() {
                 link::help_hash(idx.as_deref())
@@ -529,14 +591,78 @@ pub fn App() -> Element {
     } else {
         format!("{q} — clover-search")
     };
+    let (save_nsfw, save_side) = (save_setting.clone(), save_setting.clone());
+    let (export_node, import_node) = (settings_node.clone(), settings_node.clone());
+    // The results (or the search's progress), also beside the reader.
+    let results_view = rsx! {
+                // While a search runs, `results` still holds the previous one: show the
+                // progress (and this search's partial rows), never the old results.
+                match shown {
+                    None => match partial() {
+                        Some((pq, pp, s)) if pq == q && pp == page() => rsx! {
+                            Progress { bar: progress(), names: names.clone() }
+                            Results {
+                                search: s,
+                                query: q.clone(),
+                                names: names.clone(),
+                                idx: trust.read().hash_value(),
+                                on_page: go_page,
+                                all: all_words(),
+                                on_all_words: move |_| {
+                                    set_hash(&link::state_hash(
+                                        &query.peek(),
+                                        1,
+                                        true,
+                                        trust.peek().hash_value().as_deref(),
+                                    ),*show_nsfw.peek());
+                                    page.set(1);
+                                    all_words.set(true);
+                                },
+                            }
+                        },
+                        _ => rsx! { Progress { bar: progress(), names: names.clone() } },
+                    },
+                    Some(None) => rsx! {},
+                    Some(Some(s)) => match s.all_failed() {
+                        Some(errors) => {
+                            let errors: Vec<(String, SearchError)> =
+                                errors.into_iter().map(|(p, e)| (p.name(), e.clone())).collect();
+                            rsx! { Failure { errors, retry: move |_| results.restart() } }
+                        }
+                        None => rsx! {
+                            Results {
+                                search: s.clone(),
+                                query: q.clone(),
+                                names: names.clone(),
+                                idx: trust.read().hash_value(),
+                                on_page: go_page,
+                                all: all_words(),
+                                on_all_words: move |_| {
+                                    set_hash(&link::state_hash(
+                                        &query.peek(),
+                                        1,
+                                        true,
+                                        trust.peek().hash_value().as_deref(),
+                                    ),*show_nsfw.peek());
+                                    page.set(1);
+                                    all_words.set(true);
+                                },
+                            }
+                        },
+                    },
+                }
+    };
     rsx! {
         // Title takes a single text node, not an `if`.
         document::Title { "{page_title}" }
         document::Link { rel: "icon", href: FAVICON }
         style { {CSS} }
-        div { class: if home { "page home" } else { "page" },
+        div { class: if home { "page home" } else if side() && reading.read().is_some() { "page split-on" } else { "page" },
             header { class: "top",
                 a {
+                    // Ours, not a page change: else the node shell's link interceptor
+                    // turns it into a navigation that closes our WebSocket.
+                    "data-freenet-no-intercept": "true",
                     class: "brand",
                     href: "#",
                     aria_label: "clover home",
@@ -600,10 +726,21 @@ pub fn App() -> Element {
                         span { class: "count", "{n_indexes}" }
                     }
                 }
+                {
+                    let (class, label) = match connected() {
+                        Some(true) => ("node-dot up", "Connected to your Freenet node"),
+                        Some(false) => ("node-dot down", "Not connected to your Freenet node; reconnecting…"),
+                        None => ("node-dot down", "Connecting to your Freenet node…"),
+                    };
+                    rsx! { span { class, role: "status", title: label, aria_label: label } }
+                }
             }
             div { class: "search-extras",
                 TypeChips { query: q.clone(), on_change: run_query }
                 a {
+                    // Ours, not a page change: else the node shell's link interceptor
+                    // turns it into a navigation that closes our WebSocket.
+                    "data-freenet-no-intercept": "true",
                     class: "tips-link",
                     href: link::help_hash(idx_value.as_deref()),
                     onclick: open_help,
@@ -611,6 +748,9 @@ pub fn App() -> Element {
                     "Search tips"
                 }
                 a {
+                    // Ours, not a page change: else the node shell's link interceptor
+                    // turns it into a navigation that closes our WebSocket.
+                    "data-freenet-no-intercept": "true",
                     class: "tips-link",
                     href: link::top_hash(idx_value.as_deref()),
                     onclick: open_top,
@@ -622,6 +762,7 @@ pub fn App() -> Element {
                 Settings {
                     nsfw: show_nsfw(),
                     on_nsfw: move |on: bool| {
+                        save_nsfw(settings::NSFW, if on { "1" } else { "0" }.into());
                         show_nsfw.set(on);
                         set_hash(
                             &if *help.peek() {
@@ -646,6 +787,48 @@ pub fn App() -> Element {
                     problems: trust_problems(),
                     on_change: change_trust,
                     on_close: move |_| settings_open.set(false),
+                    side: side(),
+                    on_side: move |on: bool| {
+                        side.set(on);
+                        save_side(settings::SIDE, if on { "1" } else { "0" }.into());
+                    },
+                    note: settings_note(),
+                    on_export: move |_| {
+                        let node = export_node.clone();
+                        spawn(async move {
+                            let r = node.setting(clover_settings::Request::Export).await;
+                            settings_note.set(Some(match r {
+                                Ok(clover_settings::Response::Exported { entries }) => {
+                                    match download("clover-search-settings.json", &settings::export_file(&entries)) {
+                                        Ok(()) => format!("Exported {} settings.", entries.len()),
+                                        Err(e) => format!("Export failed: {e}"),
+                                    }
+                                }
+                                Ok(_) => "Export failed: unexpected answer".into(),
+                                Err(e) => format!("Export failed: {e}"),
+                            }));
+                        });
+                    },
+                    on_import: move |text: String| {
+                        let node = import_node.clone();
+                        spawn(async move {
+                            let entries = match settings::import_file(&text) {
+                                Ok(e) => e,
+                                Err(e) => {
+                                    settings_note.set(Some(format!("Import failed: {e}")));
+                                    return;
+                                }
+                            };
+                            let req = clover_settings::Request::Import { entries: entries.clone() };
+                            settings_note.set(Some(match node.setting(req).await {
+                                Ok(_) => {
+                                    apply_settings(&entries, true);
+                                    format!("Imported {} settings.", entries.len())
+                                }
+                                Err(e) => format!("Import failed: {e}"),
+                            }));
+                        });
+                    },
                 }
             } else if !trust_problems.read().is_empty() {
                 Problems { problems: trust_problems() }
@@ -666,85 +849,50 @@ pub fn App() -> Element {
                         retry: move |_| top_lists.restart(),
                     }
                 } else if let Some(r) = reading() {
-                    Reader {
-                        key: "{r.contract}~{r.item}",
-                        r,
-                        query: q.clone(),
-                        back: link::with_nsfw(
-                            &link::state_hash(&q, page(), all_words(), idx_value.as_deref()),
-                            show_nsfw(),
-                        ),
-                        on_back: move |e: MouseEvent| {
-                            e.prevent_default();
-                            set_hash(
-                                &link::state_hash(
-                                    &query.peek(),
-                                    *page.peek(),
-                                    *all_words.peek(),
-                                    trust.peek().hash_value().as_deref(),
+                    {
+                        // In a (one-item) list so the key counts: a new item remounts the
+                        // reader and fetches again. A lone keyed component is reused with
+                        // new props and kept the first item's fetch.
+                        let reader_view = rsx! {
+                            for r in std::iter::once(r) {
+                            Reader {
+                                key: "{r.contract}~{r.item}",
+                                r,
+                                query: q.clone(),
+                                back: link::with_nsfw(
+                                    &link::state_hash(&q, page(), all_words(), idx_value.as_deref()),
+                                    show_nsfw(),
                                 ),
-                                *show_nsfw.peek(),
-                            );
-                            reading.set(None);
-                        },
+                                on_back: move |e: MouseEvent| {
+                                    e.prevent_default();
+                                    set_hash(
+                                        &link::state_hash(
+                                            &query.peek(),
+                                            *page.peek(),
+                                            *all_words.peek(),
+                                            trust.peek().hash_value().as_deref(),
+                                        ),
+                                        *show_nsfw.peek(),
+                                    );
+                                    reading.set(None);
+                                },
+                            }
+                            }
+                        };
+                        if side() && !home {
+                            // Results left, reader right; narrow windows show only the reader.
+                            rsx! {
+                                div { class: "split",
+                                    div { class: "split-results", {results_view} }
+                                    div { class: "split-reader", {reader_view} }
+                                }
+                            }
+                        } else {
+                            reader_view
+                        }
                     }
                 } else if !home {
-                    // While a search runs, `results` still holds the previous one: show the
-                    // progress (and this search's partial rows), never the old results.
-                    match shown {
-                        None => match partial() {
-                            Some((pq, pp, s)) if pq == q && pp == page() => rsx! {
-                                Progress { bar: progress(), names: names.clone() }
-                                Results {
-                                    search: s,
-                                    query: q.clone(),
-                                    names: names.clone(),
-                                    idx: trust.read().hash_value(),
-                                    on_page: go_page,
-                                    all: all_words(),
-                                    on_all_words: move |_| {
-                                        set_hash(&link::state_hash(
-                                            &query.peek(),
-                                            1,
-                                            true,
-                                            trust.peek().hash_value().as_deref(),
-                                        ),*show_nsfw.peek());
-                                        page.set(1);
-                                        all_words.set(true);
-                                    },
-                                }
-                            },
-                            _ => rsx! { Progress { bar: progress(), names: names.clone() } },
-                        },
-                        Some(None) => rsx! {},
-                        Some(Some(s)) => match s.all_failed() {
-                            Some(errors) => {
-                                let errors: Vec<(String, SearchError)> =
-                                    errors.into_iter().map(|(p, e)| (p.name(), e.clone())).collect();
-                                rsx! { Failure { errors, retry: move |_| results.restart() } }
-                            }
-                            None => rsx! {
-                                Results {
-                                    search: s.clone(),
-                                    query: q.clone(),
-                                    names: names.clone(),
-                                    idx: trust.read().hash_value(),
-                                    on_page: go_page,
-                                    all: all_words(),
-                                    on_all_words: move |_| {
-                                        set_hash(&link::state_hash(
-                                            &query.peek(),
-                                            1,
-                                            true,
-                                            trust.peek().hash_value().as_deref(),
-                                        ),*show_nsfw.peek());
-                                        page.set(1);
-                                        all_words.set(true);
-                                    },
-                                }
-                            },
-                        },
-                    }
+                    {results_view}
                 }
             }
             Footer {
@@ -1015,6 +1163,9 @@ fn Pager(
         if enabled {
             rsx! {
                 a {
+                    // Ours, not a page change: else the node shell's link interceptor
+                    // turns it into a navigation that closes our WebSocket.
+                    "data-freenet-no-intercept": "true",
                     href: href(p),
                     rel,
                     onclick: move |e: MouseEvent| {
@@ -1040,6 +1191,9 @@ fn Pager(
                             },
                             Some(p) => rsx! {
                                 a {
+                                    // Ours, not a page change: else the node shell's link interceptor
+                                    // turns it into a navigation that closes our WebSocket.
+                                    "data-freenet-no-intercept": "true",
                                     href: href(p),
                                     aria_label: "Page {p}",
                                     onclick: move |e: MouseEvent| {
@@ -1296,6 +1450,9 @@ fn ResultItem(
                     }
                     if let Some((r, href)) = read {
                         a {
+                            // Ours, not a page change: else the node shell's link interceptor
+                            // turns it into a navigation that closes our WebSocket.
+                            "data-freenet-no-intercept": "true",
                             class: "read-link",
                             href: "{href}",
                             title: "Fetch this from your node and read it here",
@@ -1435,7 +1592,7 @@ fn Reader(r: ReadRef, query: String, back: String, on_back: EventHandler<MouseEv
     };
     rsx! {
         article { class: "reader",
-            a { class: "reader-back", href: "{back}", onclick: move |e| on_back.call(e), "← Back to results" }
+            a { "data-freenet-no-intercept": "true", class: "reader-back", href: "{back}", onclick: move |e| on_back.call(e), "← Back to results" }
             {body}
         }
     }
@@ -1669,6 +1826,11 @@ fn Settings(
     problems: Vec<String>,
     on_change: EventHandler<TrustList>,
     on_close: EventHandler<MouseEvent>,
+    side: bool,
+    on_side: EventHandler<bool>,
+    note: Option<String>,
+    on_export: EventHandler<MouseEvent>,
+    on_import: EventHandler<String>,
 ) -> Element {
     let mut new_vk = use_signal(String::new);
     let mut new_label = use_signal(String::new);
@@ -1702,9 +1864,41 @@ fn Settings(
                 }
                 " Show NSFW results (posts their authors marked not safe for work)"
             }
+            // Only offered where the window is wide enough for both (CSS).
+            label { class: "side-setting",
+                input {
+                    r#type: "checkbox",
+                    checked: side,
+                    onchange: move |e: FormEvent| on_side.call(e.checked()),
+                }
+                " Reader side by side with the results"
+            }
+            div { class: "settings-io",
+                span { class: "hint", "Settings are saved on your Freenet node. " }
+                button { class: "link-button", r#type: "button", onclick: move |e| on_export.call(e), "Export" }
+                " · "
+                label { class: "link-button", r#for: "settings-import", "Import" }
+                input {
+                    id: "settings-import",
+                    class: "visually-hidden",
+                    r#type: "file",
+                    accept: ".json,application/json",
+                    onchange: move |e: FormEvent| async move {
+                        if let Some(f) = e.files().into_iter().next() {
+                            match f.read_string().await {
+                                Ok(text) => on_import.call(text),
+                                Err(err) => on_import.call(format!("unreadable file: {err}")),
+                            }
+                        }
+                    },
+                }
+            }
+            if let Some(n) = note {
+                p { class: "hint", role: "status", "{n}" }
+            }
             p { class: "hint",
                 "Anyone can run a clover-search crawler and publish an index under their own key. "
-                "Results from every index here are merged. The list is kept in the page address: bookmark the page to keep it."
+                "Results from every index here are merged. The list is saved on your node and kept in the page address."
             }
             Problems { problems }
             ul { class: "index-list",
@@ -1857,9 +2051,9 @@ fn Footer(
             }
             p { "Shards signed by " code { "{vk}" } }
             p {
-                a { href: "{help_href}", onclick: move |e| on_help.call(e), "Search tips" }
+                a { "data-freenet-no-intercept": "true", href: "{help_href}", onclick: move |e| on_help.call(e), "Search tips" }
                 " · "
-                a { href: "{top_href}", onclick: move |e| on_top.call(e), "Top sites" }
+                a { "data-freenet-no-intercept": "true", href: "{top_href}", onclick: move |e| on_top.call(e), "Top sites" }
                 " · "
                 a {
                     href: "https://github.com/free-network/clover-search",
@@ -1930,6 +2124,9 @@ fn Example(q: &'static str, idx: Option<String>, run_query: EventHandler<String>
     let href = link::state_hash(q, 1, false, idx.as_deref());
     rsx! {
         a {
+            // Ours, not a page change: else the node shell's link interceptor
+            // turns it into a navigation that closes our WebSocket.
+            "data-freenet-no-intercept": "true",
             class: "example",
             href,
             onclick: move |e: MouseEvent| {
@@ -2036,6 +2233,9 @@ fn Help(
                         let href = link::state_hash(&q, 1, false, idx.as_deref());
                         rsx! {
                             a {
+                                // Ours, not a page change: else the node shell's link interceptor
+                                // turns it into a navigation that closes our WebSocket.
+                                "data-freenet-no-intercept": "true",
                                 key: "{a}",
                                 class: "example",
                                 href,
@@ -2078,6 +2278,9 @@ fn Help(
             ul {
                 li {
                     a {
+                        // Ours, not a page change: else the node shell's link interceptor
+                        // turns it into a navigation that closes our WebSocket.
+                        "data-freenet-no-intercept": "true",
                         href: link::top_hash(idx.as_deref()),
                         onclick: move |e| on_top.call(e),
                         "Top sites"
@@ -2138,6 +2341,23 @@ async fn sleep(ms: i32) {
             .expect("setTimeout failed");
     });
     let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+}
+
+/// Save `text` as file `name` (the shell's sandbox allows downloads).
+fn download(name: &str, text: &str) -> Result<(), String> {
+    let url = object_url(text.as_bytes(), "application/json")?;
+    let doc = web_sys::window()
+        .and_then(|w| w.document())
+        .ok_or("no document")?;
+    let a: web_sys::HtmlElement = doc
+        .create_element("a")
+        .map_err(|e| format!("{e:?}"))?
+        .unchecked_into();
+    let _ = a.set_attribute("href", &url);
+    let _ = a.set_attribute("download", name);
+    a.click();
+    let _ = web_sys::Url::revoke_object_url(&url);
+    Ok(())
 }
 
 fn current_hash() -> Option<String> {

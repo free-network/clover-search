@@ -1014,6 +1014,46 @@ Rendering (`clover_extract::rich`, drawn by `clover-ui/src/rich.rs`):
   the web are counted and the reader says they are not shown. The node URL comes from
   `location.href`: the UI's sandbox makes `location.origin` `"null"`.
 
+Decoding runs in a module Web Worker (`clover-ui/src/worker.rs`) running the UI's own
+wasm, whose `main` serves reader jobs there instead of launching the UI; the page
+shows a progress bar from the archive's compressed bytes read. The worker starts from
+a `data:` URL (the UI's sandbox, an opaque origin, refuses `blob:` worker scripts),
+imports the wasm-bindgen module by absolute URL (the node sends ACAO `*`) and passes
+the wasm's absolute URL (from the page's resource timing), because the module's own
+start-up fetch uses a node-relative path. If no worker can start, it decodes on the
+page (logged). `read_item` returns the docs and only the item's page HTML: looking
+up every page re-decoded the archive per page (157 s for a 3668-page site). A whole
+contract is drawn 50 docs at a time.
+
+With the "Reader side by side" setting, windows at least 1100 px wide show the
+results left and the reader right (narrower ones show the reader alone).
+
+### Settings
+
+Settings are kept on the user's node by the settings delegate (`clover-settings`), a
+generic key/value store like River's chat delegate: values under
+`<web app contract id>:<key>` in the delegate's secret storage, so another web app
+can't read them; other delegates are refused. `Export` returns every key (the
+delegate keeps their list), `Import` stores a set. The UI embeds the committed
+`delegate.wasm` and registers it on every connection, waiting for the node's
+confirmation before its first request (freenet/river#709). Its key is the hash of the
+wasm, so rebuilding is a new, empty delegate: `scripts/build-settings-delegate.sh`
+only on purpose, and a test pins the key. Settings move between nodes and delegate
+versions by Export / Import (a JSON file) in the settings panel.
+
+Stored: `idx` (the trust list), `nsfw`, `side`. On load they are added to the URL hash
+where it has no `idx=` / `nsfw=1` of its own (a link's settings apply to its visit);
+they are saved only when the user changes a setting, never from a link.
+
+### Node connection
+
+The UI connects on load and, whenever the connection is lost, reconnects in the
+background (1 s, doubling to 30 s); requests in between still connect at once. A dot
+by the search box is green while connected, red otherwise. The node's shell injects a
+link interceptor that turns every same-origin link click into a shell navigation,
+which closes all the app's sockets; the UI's own `#…` links carry
+`data-freenet-no-intercept` so they stay in-page.
+
 ### Top sites
 
 The build ranks every website with at least 30 words of indexed text by link-graph
@@ -1557,6 +1597,15 @@ iframe, cleaned with ammonia, with an injected stylesheet; web images and resour
 are blocked until the user clicks to load them. The node's CSP forbids loading them
 inside Freenet pages, so the click opens a web image in a new tab, and a page's web
 images are only counted (§6 "Reader").
+
+**Reader worker, settings delegate, side by side (2026-12-02, user decisions).** The
+reader decodes off the main thread with a progress bar. Settings (trust list, NSFW,
+side by side) are saved by a key/value delegate on the user's node, like River's; all
+three are stored, its wasm is committed so its key stays stable, and Export / Import
+moves them to another node or delegate version. The reader shows beside the results
+(results left) when the setting is on and the window is at least 1100 px wide. The UI
+reconnects to the node by itself and shows a red/green connection dot (§6 "Settings",
+"Node connection").
 
 ## 12. Index v6 (as implemented, user decision 2026-11-30)
 
