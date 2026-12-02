@@ -662,10 +662,8 @@ footer a { color: var(--green); }
 @media (max-width: 1099.98px) { .split-results { display: none; } }
 .settings-io { margin-top: 0.6rem; }
 
-/* The node connection: green when connected, red otherwise. */
-.node-dot {
-  align-self: center; flex: none; width: 0.6rem; height: 0.6rem; border-radius: 50%;
-  margin-left: 0.4rem; box-shadow: 0 0 0 2px var(--card);
-}
-.node-dot.up { background: #2e9e4f; }
-.node-dot.down { background: #d23b3b; }
+/* The node connection, right of "Top sites": a green / red dot and its word. */
+.node-status { display: inline-flex; align-items: center; gap: 0.35rem; color: var(--muted); font-size: 0.88rem; }
+.node-dot { flex: none; width: 0.6rem; height: 0.6rem; border-radius: 50%; }
+.node-status.up .node-dot { background: #2e9e4f; }
+.node-status.down .node-dot, .node-status.connecting .node-dot { background: #d23b3b; }

@@ -726,14 +726,6 @@ pub fn App() -> Element {
                         span { class: "count", "{n_indexes}" }
                     }
                 }
-                {
-                    let (class, label) = match connected() {
-                        Some(true) => ("node-dot up", "Connected to your Freenet node"),
-                        Some(false) => ("node-dot down", "Not connected to your Freenet node; reconnecting…"),
-                        None => ("node-dot down", "Connecting to your Freenet node…"),
-                    };
-                    rsx! { span { class, role: "status", title: label, aria_label: label } }
-                }
             }
             div { class: "search-extras",
                 TypeChips { query: q.clone(), on_change: run_query }
@@ -756,6 +748,19 @@ pub fn App() -> Element {
                     onclick: open_top,
                     Clover { class: "tips-clover", stem: false }
                     "Top sites"
+                }
+                {
+                    let (class, text) = match connected() {
+                        Some(true) => ("node-status up", "Connected"),
+                        Some(false) => ("node-status down", "Disconnected"),
+                        None => ("node-status connecting", "Connecting..."),
+                    };
+                    rsx! {
+                        span { class, role: "status", title: "Connection to your Freenet node",
+                            span { class: "node-dot", "aria-hidden": "true" }
+                            "{text}"
+                        }
+                    }
                 }
             }
             if settings_open() {
