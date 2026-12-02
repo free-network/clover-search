@@ -104,6 +104,8 @@ pub fn App() -> Element {
             c.set(Some(up))
         })
     });
+    // The shell's tab shows its own icon unless told ours.
+    use_hook(|| to_shell("favicon", "href", FAVICON));
 
     let initial_hash = use_hook(|| current_hash().unwrap_or_default());
     let initial = use_hook(|| link::hash_query(&initial_hash).unwrap_or_default());
@@ -2377,13 +2379,21 @@ fn set_hash(hash: &str, nsfw: bool) {
         return;
     };
     let _ = window.location().set_hash(hash);
+    to_shell("hash", "hash", hash);
+}
+
+/// Tell the node's shell (our parent frame, if any) `{__freenet_shell__, type, field}`.
+fn to_shell(kind: &str, field: &str, value: &str) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
     if let Some(parent) = window.parent().ok().flatten()
         && !js_sys::Object::is(&parent, &window)
     {
         let msg = js_sys::Object::new();
         let _ = js_sys::Reflect::set(&msg, &"__freenet_shell__".into(), &JsValue::TRUE);
-        let _ = js_sys::Reflect::set(&msg, &"type".into(), &"hash".into());
-        let _ = js_sys::Reflect::set(&msg, &"hash".into(), &hash.into());
+        let _ = js_sys::Reflect::set(&msg, &"type".into(), &kind.into());
+        let _ = js_sys::Reflect::set(&msg, &field.into(), &value.into());
         // A sandboxed frame cannot know its parent's origin; the shell
         // checks the sender instead (as River does).
         let _ = parent.post_message(&msg, "*");
