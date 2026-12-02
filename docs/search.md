@@ -62,7 +62,7 @@ footer (`#help` in the address).
 
 Contracts that are images, videos, audio or PDFs have the type `image`, `video`,
 `audio` or `pdf` (by their content, whatever app made them), and so do posts that
-show an image (Calliope and Radica posts): `type:image cat`. Images show as a blurred preview; click it to fetch
+show an image (Calliope and Radica posts), and FreenetTube videos: `type:image cat`. Images show as a blurred preview; click it to fetch
 the image from your node (nothing is fetched before you click). Click a loaded image to
 see it full screen.
 

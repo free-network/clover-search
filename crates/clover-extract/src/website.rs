@@ -182,6 +182,9 @@ pub fn extract_with_progress(
             if path == "index.html" {
                 index_refs = refs;
             }
+        } else if ext == "json" {
+            // A Craftworks video reference (FreenetTube); other JSON is not text.
+            docs.extend(crate::craftworks::video_doc(contract_id, &path, &bytes));
         } else if ext == "md" || ext == "txt" {
             let text = normalize(&String::from_utf8_lossy(&bytes));
             docs.push(doc(contract_id, &path, path.clone(), text, false));
@@ -463,6 +466,7 @@ fn doc(contract_id: &str, path: &str, title: String, text: String, noindex: bool
         noindex,
         nsfw: false,
         preview: None,
+        media: None,
     }
 }
 

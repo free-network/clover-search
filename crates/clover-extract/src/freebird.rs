@@ -525,6 +525,7 @@ pub fn extract_feed(
             noindex,
             nsfw: false,
             preview: None,
+            media: None,
         });
     }
 
@@ -551,6 +552,7 @@ pub fn extract_feed(
             noindex,
             nsfw: false,
             preview: None,
+            media: None,
         });
     }
     if bad > 0 {

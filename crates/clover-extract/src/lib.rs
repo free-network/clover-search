@@ -5,6 +5,7 @@
 pub mod asocial;
 pub mod atlas;
 pub mod calliope;
+pub mod craftworks;
 pub mod delta;
 pub mod freebird;
 pub mod freenames;
@@ -43,9 +44,13 @@ pub struct Doc {
     pub nsfw: bool,
     /// The contract holding a media file to preview with this doc (DESIGN §6 "Media").
     pub preview: Option<String>,
+    /// What the doc itself is when no previewed file says it (`type:video` for a
+    /// FreenetTube video, whose file is spread over Craftworks piece contracts).
+    #[serde(default)]
+    pub media: Option<Media>,
 }
 
-pub use clover_index::DocKind;
+pub use clover_index::{DocKind, Media};
 
 /// A contract instance id (base58) found while extracting.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

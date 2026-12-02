@@ -153,6 +153,8 @@ struct StoreData {
     nsfw: HashSet<u64>,
     /// Doc → the contract holding the media file it previews.
     previews: HashMap<u64, String>,
+    /// Doc → what it is, when no previewed file says it (`Doc::media`).
+    doc_media: HashMap<u64, Media>,
     /// Contract → the media file its state is.
     media: HashMap<String, Preview>,
     blocked_contracts: HashSet<String>,
@@ -238,6 +240,19 @@ fn load_store(crawl_db: &Path, processed_db: &Path) -> Result<StoreData> {
     let previews = conn
         .prepare("SELECT doc_id, preview FROM docs WHERE preview IS NOT NULL")?
         .query_map([], |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let doc_media = conn
+        .prepare("SELECT doc_id, media FROM docs WHERE media IS NOT NULL")?
+        .query_map([], |r| {
+            Ok((r.get::<_, i64>(0)? as u64, r.get::<_, String>(1)?))
+        })?
+        .filter_map(|r| match r {
+            Ok((id, name)) => Media::ALL
+                .into_iter()
+                .find(|m| m.name() == name)
+                .map(|m| Ok((id, m))),
+            Err(e) => Some(Err(e)),
+        })
         .collect::<rusqlite::Result<_>>()?;
     let media = conn
         .prepare("SELECT contract_id, mime, width, height, blurhash, file FROM media")?
@@ -325,6 +340,7 @@ fn load_store(crawl_db: &Path, processed_db: &Path) -> Result<StoreData> {
         kinds,
         nsfw,
         previews,
+        doc_media,
         media,
         blocked_contracts,
         blocked_authors,
@@ -623,7 +639,10 @@ fn read_corpus(searcher: &Searcher, schema: &Schema, store: &StoreData) -> Resul
                 .get(&doc_id)
                 .and_then(|c| store.media.get(c))
                 .cloned();
-            let media = preview.as_ref().and_then(|p| Media::of_mime(&p.mime));
+            let media = preview
+                .as_ref()
+                .and_then(|p| Media::of_mime(&p.mime))
+                .or_else(|| store.doc_media.get(&doc_id).copied());
             let meta = DocMeta {
                 link: text(f_link).with_context(|| format!("doc {doc_id} without link"))?,
                 title: text(f_title).unwrap_or_default(),

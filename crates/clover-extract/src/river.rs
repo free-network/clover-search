@@ -181,6 +181,7 @@ pub fn extract_room(owner_vk: &[u8; 32], room_id: &str, state: &[u8]) -> Result<
         noindex: false,
         nsfw: false,
         preview: None,
+        media: None,
     });
     Ok(ex)
 }

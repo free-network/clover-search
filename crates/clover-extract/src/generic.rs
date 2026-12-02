@@ -339,6 +339,7 @@ impl Collector {
             noindex: false,
             nsfw: false,
             preview: None,
+            media: None,
         })
     }
 }

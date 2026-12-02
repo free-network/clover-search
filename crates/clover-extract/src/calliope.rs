@@ -310,6 +310,7 @@ pub fn extract_board(id: &str, slug: &str, state: &[u8]) -> anyhow::Result<Extra
                 noindex: false,
                 nsfw: b.nsfw,
                 preview: None,
+                media: None,
             });
         }
         boards.iter().map(|b| board_id(&b.slug)).collect()
@@ -331,6 +332,7 @@ pub fn extract_board(id: &str, slug: &str, state: &[u8]) -> anyhow::Result<Extra
                     noindex: false,
                     nsfw: false,
                     preview: None,
+                    media: None,
                 });
             }
         }
@@ -385,6 +387,7 @@ pub fn extract_thread(id: &str, slug: &str, state: &[u8]) -> anyhow::Result<Extr
             noindex: false,
             nsfw: false,
             preview: p.image.as_ref().map(|im| blob_id(&im.thumb)),
+            media: None,
         });
     }
     let mut out = Extracted {

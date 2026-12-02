@@ -1459,6 +1459,7 @@ impl<'a> Crawler<'a> {
                 hash,
                 nsfw: doc.nsfw,
                 preview: doc.preview.clone(),
+                media: doc.media.map(|m| m.name().to_owned()),
             });
         }
         for (item_key, (doc_id, _)) in &previous {
@@ -1800,6 +1801,7 @@ mod tests {
             noindex,
             nsfw: false,
             preview: None,
+            media: None,
         }
     }
 

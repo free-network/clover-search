@@ -109,6 +109,7 @@ pub fn doc(id: &str, info: &MediaInfo, link: String) -> Doc {
         noindex: false,
         nsfw: false,
         preview: Some(id.to_owned()),
+        media: None,
     }
 }
 

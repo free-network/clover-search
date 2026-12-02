@@ -78,6 +78,11 @@ what = "Radica web app"
 found_in = "Radica README.md"
 
 [[contract]]
+id = "DkG6JqkcpVV2qDe7rdK5zU3WiyPzUny7PeYJEgGDra2r"
+what = "FreenetTube (Craftworks demo/tube): a video reference beside its player"
+found_in = "Craftworks .claude/feature-progress.md (DkG6Jqkc…) + crawl"
+
+[[contract]]
 id = "B9yiawF7J2p7tPoRDickzgRFxFafeZHtkaGCgJBJQYZ7"
 what = "Radica directory log (every persona's hello -> feeds)"
 found_in = "derived: Radica log code hash + radica/directory|<app path> (extract::radica::directory_id)"
@@ -171,3 +176,8 @@ what = "Radica web app (repo given by the user)"
 contract = "4NMu7hGUwBswEwQQKK4H7PVbucXq6d8ERKzRRWX5RDFD"
 repo = "https://github.com/holdmylatte/pixie"
 what = "Pixie web app (repo given by the user)"
+
+[[source]]
+contract = "DkG6JqkcpVV2qDe7rdK5zU3WiyPzUny7PeYJEgGDra2r"
+repo = "https://github.com/craft-ec/craftworks"
+what = "FreenetTube, Craftworks demo/tube (repo given by the user)"

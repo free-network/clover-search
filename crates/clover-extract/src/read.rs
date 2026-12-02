@@ -149,6 +149,7 @@ mod tests {
             noindex: false,
             nsfw: false,
             preview: None,
+            media: None,
         }
     }
 

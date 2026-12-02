@@ -305,7 +305,7 @@ How it is implemented:
 
 | Kind | Indexed | Links followed |
 |---|---|---|
-| **website** | One doc per HTML page: `<title>`, headings, visible text, `meta description`. Text files (`.md`, `.txt`) too | HTML `href`/`src`/`action`. In every file, including JS, CSS and wasm data sections: `freenet:<id>`, `freenet://<id>`, `/v1/contract/web/<id>`, `freenet.org/open#<id>`, plus bare base58 strings that decode to exactly 32 bytes (*candidates*, see below). Same-site links become page relations, not new contracts |
+| **website** | One doc per HTML page: `<title>`, headings, visible text, `meta description`. Text files (`.md`, `.txt`) too. A Craftworks video reference (`.json` of type `application/vnd.craftworks.video+json`, FreenetTube's `video.json`): one doc (title, about, duration, size; author `by`), `type:video`, linking to the player page beside it | HTML `href`/`src`/`action`. In every file, including JS, CSS and wasm data sections: `freenet:<id>`, `freenet://<id>`, `/v1/contract/web/<id>`, `freenet.org/open#<id>`, plus bare base58 strings that decode to exactly 32 bytes (*candidates*, see below). Same-site links become page relations, not new contracts |
 | **river room** | **Room name and description only**, and only for public rooms. Messages are never read or indexed. Private rooms are encrypted and skipped | Links in the description. Room keys come from the owner verifying key, found in River invite links/codes in other indexed content, using `river-core`'s derivation and the current room code hash from the `river.room-contract` pointer |
 | **freebird feed** | One doc per peep (`PostV1.content`, time, author), one per profile (`ProfileV1`) | Follows (`FollowsV1`) turn into the followed authors' feed and inbox keys. A reply's `in_reply_to.author` turns into that author's feed. Links in peep text |
 | **freebird inbox** | Nothing | Each reply's `PostRef.author` becomes a feed key |
@@ -1609,6 +1609,13 @@ moves them to another node or delegate version. The reader shows beside the resu
 (results left) when the setting is on and the window is at least 1100 px wide. The UI
 reconnects to the node by itself and shows a red/green connection dot (§6 "Settings",
 "Node connection").
+
+**FreenetTube (2026-12-02, user decision).** Craftworks video references in websites
+(FreenetTube, `demo/tube` of github.com/craft-ec/craftworks) are indexed from their
+`video.json` as `type:video` docs linking to the page that plays them. The film's
+encrypted, coded `piece` contracts are not read: no poster frame, no playback in the
+reader. A doc can now carry its media type itself (`Doc::media`, `docs.media`) when no
+previewed file gives it.
 
 ## 12. Index v6 (as implemented, user decision 2026-11-30)
 

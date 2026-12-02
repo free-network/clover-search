@@ -243,6 +243,7 @@ pub fn extract_site(id: &str, code_hash: &str, state: &[u8]) -> Result<Extracted
             noindex: false,
             nsfw: false,
             preview: None,
+            media: None,
         });
     }
     let mut ex = Extracted {

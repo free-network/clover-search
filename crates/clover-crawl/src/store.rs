@@ -219,6 +219,8 @@ static PROCESSED_MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
              ) WITHOUT ROWID;
              ALTER TABLE docs ADD COLUMN preview TEXT;",
         ),
+        // What a doc is when no previewed file says it (`Doc::media`, a `Media` name).
+        M::up("ALTER TABLE docs ADD COLUMN media TEXT;"),
     ])
 });
 
@@ -361,6 +363,8 @@ pub struct DocRow {
     pub hash: String,
     pub nsfw: bool,
     pub preview: Option<String>,
+    /// `Doc::media`, by name.
+    pub media: Option<String>,
 }
 
 /// Everything derived from one contract's state, written to the processed database in one
@@ -829,7 +833,7 @@ impl Store {
 
     pub fn docs_of(&self, contract_id: &str) -> Result<Vec<DocRow>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT doc_id, item_key, kind, hash, nsfw, preview FROM docs
+            "SELECT doc_id, item_key, kind, hash, nsfw, preview, media FROM docs
              WHERE contract_id = ?1 ORDER BY doc_id",
         )?;
         let rows = stmt.query_map([contract_id], |r| {
@@ -840,6 +844,7 @@ impl Store {
                 hash: r.get(3)?,
                 nsfw: r.get(4)?,
                 preview: r.get(5)?,
+                media: r.get(6)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -912,11 +917,11 @@ impl Store {
         {
             let mut keep = tx.prepare_cached("INSERT INTO current_docs VALUES (?1)")?;
             let mut upsert = tx.prepare_cached(
-                "INSERT INTO docs (doc_id, contract_id, item_key, kind, hash, nsfw, preview)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                "INSERT INTO docs (doc_id, contract_id, item_key, kind, hash, nsfw, preview, media)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                  ON CONFLICT (doc_id) DO UPDATE
                  SET kind = excluded.kind, hash = excluded.hash, nsfw = excluded.nsfw,
-                     preview = excluded.preview",
+                     preview = excluded.preview, media = excluded.media",
             )?;
             for d in f.docs {
                 keep.execute([d.doc_id as i64])?;
@@ -927,7 +932,8 @@ impl Store {
                     d.kind,
                     d.hash,
                     d.nsfw,
-                    d.preview
+                    d.preview,
+                    d.media
                 ])?;
             }
         }
@@ -1821,6 +1827,7 @@ mod tests {
             hash: "h1".into(),
             nsfw: false,
             preview: None,
+            media: None,
         }];
         s.record_processed(&processed("A", "S", &docs)).unwrap();
         assert_eq!(s.docs_of("A").unwrap(), docs);

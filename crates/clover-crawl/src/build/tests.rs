@@ -40,6 +40,7 @@ fn doc(key: &str, title: &str, text: &str, author: Option<&str>) -> Doc {
         noindex: false,
         nsfw: false,
         preview: None,
+        media: None,
     }
 }
 
@@ -120,6 +121,7 @@ pub(crate) fn crawl() -> Crawl {
                 hash: "h".into(),
                 nsfw: false,
                 preview: None,
+                media: None,
             })
             .collect();
         let discovered: Vec<Discovered> = links
@@ -313,6 +315,7 @@ fn add_contract(c: &Crawl, id: &str, kind: &str, docs: &[Doc]) -> Vec<u32> {
             hash: "h".into(),
             nsfw: d.nsfw,
             preview: d.preview.clone(),
+            media: d.media.map(|m| m.name().to_owned()),
         })
         .collect();
     store
