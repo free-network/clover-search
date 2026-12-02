@@ -831,6 +831,7 @@ pub fn App() -> Element {
                     class: "tips-link",
                     href: link::graph_hash("", idx_value.as_deref()),
                     onclick: open_graph,
+                    GraphIcon {}
                     "Link graph"
                 }
                 {
@@ -1012,6 +1013,26 @@ pub fn App() -> Element {
                 on_help: open_help,
                 top_href: link::top_hash(idx_value.as_deref()),
                 on_top: open_top,
+            }
+        }
+    }
+}
+
+/// A node linked to three others, each a circle.
+#[component]
+fn GraphIcon() -> Element {
+    rsx! {
+        svg { class: "tips-graph", view_box: "0 0 24 24", "aria-hidden": "true", "focusable": "false",
+            g { stroke: "currentColor", stroke_width: "1.8", stroke_linecap: "round",
+                line { x1: "12", y1: "13", x2: "5", y2: "5" }
+                line { x1: "12", y1: "13", x2: "19", y2: "6" }
+                line { x1: "12", y1: "13", x2: "12", y2: "21" }
+            }
+            g { fill: "currentColor",
+                circle { cx: "12", cy: "13", r: "3.6" }
+                circle { cx: "5", cy: "5", r: "2.6" }
+                circle { cx: "19", cy: "6", r: "2.6" }
+                circle { cx: "12", cy: "21", r: "2.4" }
             }
         }
     }

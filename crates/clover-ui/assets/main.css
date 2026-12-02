@@ -510,7 +510,7 @@ a.source:hover { text-decoration: underline; }
 .tips-link { margin-left: auto; color: var(--green); display: inline-flex; align-items: center; gap: 0.3rem; }
 .tips-link + .tips-link { margin-left: 0; }
 .home .tips-link { margin-left: 0; }
-.tips-clover { width: 1.15rem; height: 1.15rem; }
+.tips-clover, .tips-graph { width: 1.15rem; height: 1.15rem; }
 .tips-mark {
   display: inline-grid;
   place-items: center;
