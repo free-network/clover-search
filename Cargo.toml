@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/clover-index", "crates/clover-crawl", "crates/clover-render", "crates/clover-extract", "crates/clover", "crates/clover-ui"]
+members = ["crates/clover-index", "crates/clover-settings", "crates/clover-crawl", "crates/clover-render", "crates/clover-extract", "crates/clover", "crates/clover-ui"]
 
 [workspace.package]
 edition = "2024"
