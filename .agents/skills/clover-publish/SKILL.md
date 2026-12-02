@@ -89,7 +89,9 @@ address moves: update this table, `seeds`/docs, and republish everything.
    (The "Delta pointer not found" warning during that crawl is expected.)
    Then check the UI title:
    `curl -s -H "Sec-Fetch-Dest: iframe" "http://127.0.0.1:7509/v1/contract/web/933fpshxJ83kA3CAPRqLqqPJge1bbdbZtqLwDAfZsEvN/?__sandbox=1" | grep -o "<title>[^<]*"`
-   and ask the user to try a search in the browser (no Chrome on this machine).
+   and try it in a browser: `google-chrome --headless=new --remote-debugging-port=…`
+   is installed here, driven over CDP from a small `node` script (the app runs in
+   the shell's iframe target; evaluate there).
 
 ## Gotchas
 
