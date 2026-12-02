@@ -24,6 +24,7 @@ use wasm_bindgen::prelude::Closure;
 
 use crate::config::{CHUNK_CODE_HASH, PUBLISHER_VK, SHARD_CODE_HASH};
 use crate::engine::{Engine, Fetch, Mode, SearchError, Stage};
+use crate::graph_view::GraphPage;
 use crate::link::{self, Target};
 use crate::multi::{self, MergedHit, Search, TopList};
 use crate::node::Node;
@@ -122,6 +123,17 @@ pub fn App() -> Element {
     // The top sites page (`#top`); never at the same time as the tips page.
     let mut top_page = use_signal(|| link::is_top(&initial_hash) && !link::is_help(&initial_hash));
     let mut top_progress = use_signal(Bar::default);
+    // The link graph page (`#graph=<id>`, DESIGN §6 "Link graph"), centred on a contract
+    // (`""`: its start). Results open it through the context.
+    let mut graph_page = use_context_provider(|| {
+        Signal::new(
+            Some(&initial_hash)
+                .filter(|h| !link::is_help(h) && !link::is_top(h))
+                .and_then(|h| link::hash_graph(h))
+                .map(GraphAt),
+        )
+    });
+    let mut graph_progress = use_signal(Bar::default);
     // Per index, in trust-list order.
     // The GETs of the search under way, for the progress bar.
     let mut progress = use_signal(Bar::default);
@@ -142,7 +154,7 @@ pub fn App() -> Element {
     let mut reading = use_context_provider(|| {
         Signal::new(
             Some(&initial_hash)
-                .filter(|h| !link::is_help(h) && !link::is_top(h))
+                .filter(|h| !link::is_help(h) && !link::is_top(h) && link::hash_graph(h).is_none())
                 .and_then(|h| link::hash_read(h)),
         )
     });
@@ -225,7 +237,16 @@ pub fn App() -> Element {
             if *top_page.peek() != wants_top {
                 top_page.set(wants_top);
             }
-            let r = if wants_help || wants_top {
+            let g = if wants_help || wants_top {
+                None
+            } else {
+                link::hash_graph(&hash).map(GraphAt)
+            };
+            let wants_graph = g.is_some();
+            if *graph_page.peek() != g {
+                graph_page.set(g);
+            }
+            let r = if wants_help || wants_top || wants_graph {
                 None
             } else {
                 link::hash_read(&hash)
@@ -233,7 +254,7 @@ pub fn App() -> Element {
             if *reading.peek() != r {
                 reading.set(r);
             }
-            if wants_help || wants_top {
+            if wants_help || wants_top || wants_graph {
                 // The search behind the tips and top sites pages stays as it was.
                 return;
             }
@@ -257,6 +278,7 @@ pub fn App() -> Element {
     // Suggestions come from the built-in index only (DESIGN §11).
     let complete_engine = engines.get(&PUBLISHER_VK);
     let top_engines = engines.clone();
+    let graph_engines = engines.clone();
 
     let mut results = use_resource(move || {
         let engines = engines.clone();
@@ -367,6 +389,29 @@ pub fn App() -> Element {
         }
     });
 
+    // Every index's link graph, merged, while the graph page is shown (from the session
+    // cache after the first time).
+    // Only opening and closing the page reloads; moving within it does not.
+    let graph_open = use_memo(move || graph_page.read().is_some());
+    let mut graph_data = use_resource(move || {
+        let engines = graph_engines.clone();
+        let wanted = graph_open();
+        let publishers = trust.read().all();
+        async move {
+            if !wanted {
+                return None;
+            }
+            let indexes: Vec<(Publisher, SharedEngine)> = publishers
+                .into_iter()
+                .map(|p| (p.clone(), engines.get(&p.vk)))
+                .collect();
+            graph_progress.set(Bar::new(indexes.len()));
+            let refs: Vec<_> = indexes.iter().map(|(p, e)| (p.clone(), &**e)).collect();
+            let g = multi::graph_all(&refs, move |i, s| graph_progress.write().event(i, s)).await;
+            Some(g.map(|g| g.map(Rc::new)))
+        }
+    });
+
     // The page shown (tips, top sites or the search) stays.
     let save_trust = save_setting.clone();
     let change_trust = move |t: TrustList| {
@@ -377,6 +422,8 @@ pub fn App() -> Element {
                 link::help_hash(idx.as_deref())
             } else if *top_page.peek() {
                 link::top_hash(idx.as_deref())
+            } else if let Some(GraphAt(c)) = &*graph_page.peek() {
+                link::graph_hash(c, idx.as_deref())
             } else if let Some(r) = &*reading.peek() {
                 link::read_hash(&query.peek(), r, idx.as_deref())
             } else {
@@ -402,6 +449,7 @@ pub fn App() -> Element {
         suggestions.write().close();
         help.set(false);
         top_page.set(false);
+        graph_page.set(None);
         reading.set(None);
         set_hash(
             &link::state_hash(&q, 1, false, trust.peek().hash_value().as_deref()),
@@ -452,6 +500,7 @@ pub fn App() -> Element {
         suggestions.write().close();
         settings_open.set(false);
         top_page.set(false);
+        graph_page.set(None);
         reading.set(None);
         set_hash(
             &link::help_hash(trust.peek().hash_value().as_deref()),
@@ -465,12 +514,27 @@ pub fn App() -> Element {
         suggestions.write().close();
         settings_open.set(false);
         help.set(false);
+        graph_page.set(None);
         reading.set(None);
         set_hash(
             &link::top_hash(trust.peek().hash_value().as_deref()),
             *show_nsfw.peek(),
         );
         top_page.set(true);
+    };
+    let open_graph = move |e: MouseEvent| {
+        e.prevent_default();
+        typed += 1;
+        suggestions.write().close();
+        settings_open.set(false);
+        help.set(false);
+        top_page.set(false);
+        reading.set(None);
+        set_hash(
+            &link::graph_hash("", trust.peek().hash_value().as_deref()),
+            *show_nsfw.peek(),
+        );
+        graph_page.set(Some(GraphAt(String::new())));
     };
 
     let on_input = move |e: FormEvent| {
@@ -560,7 +624,7 @@ pub fn App() -> Element {
         }
     };
 
-    let home = query().trim().is_empty() && !help() && !top_page();
+    let home = query().trim().is_empty() && !help() && !top_page() && graph_page().is_none();
     // While a search runs, `results` still holds the previous one: show this
     // search's progress (and partial rows) instead, on every search, not only the
     // first. Reading the state subscribes to it.
@@ -578,6 +642,11 @@ pub fn App() -> Element {
     } else {
         top_lists.read().clone().flatten()
     };
+    let graph_shown = if matches!(*graph_data.state().read(), UseResourceState::Pending) {
+        None
+    } else {
+        graph_data.read().clone().flatten()
+    };
     let idx_value = trust.read().hash_value();
     let builtin_manifest = status
         .read()
@@ -588,6 +657,8 @@ pub fn App() -> Element {
         "Search tips — clover-search".to_owned()
     } else if top_page() {
         "Top sites — clover-search".to_owned()
+    } else if graph_page().is_some() {
+        "Link graph — clover-search".to_owned()
     } else if home {
         "clover-search — search Freenet".to_owned()
     } else {
@@ -672,6 +743,8 @@ pub fn App() -> Element {
                         e.prevent_default();
                         help.set(false);
                         top_page.set(false);
+                        graph_page.set(None);
+                        reading.set(None);
                         set_hash(&link::state_hash("", 1, false, trust.peek().hash_value().as_deref()), *show_nsfw.peek());
                         typed += 1;
                         suggestions.write().close();
@@ -751,6 +824,15 @@ pub fn App() -> Element {
                     Clover { class: "tips-clover", stem: false }
                     "Top sites"
                 }
+                a {
+                    // Ours, not a page change: else the node shell's link interceptor
+                    // turns it into a navigation that closes our WebSocket.
+                    "data-freenet-no-intercept": "true",
+                    class: "tips-link",
+                    href: link::graph_hash("", idx_value.as_deref()),
+                    onclick: open_graph,
+                    "Link graph"
+                }
                 {
                     let (class, text) = match connected() {
                         Some(true) => ("node-status up", "Connected"),
@@ -776,6 +858,8 @@ pub fn App() -> Element {
                                 link::help_hash(trust.peek().hash_value().as_deref())
                             } else if *top_page.peek() {
                                 link::top_hash(trust.peek().hash_value().as_deref())
+                            } else if let Some(GraphAt(c)) = &*graph_page.peek() {
+                                link::graph_hash(c, trust.peek().hash_value().as_deref())
                             } else if let Some(r) = &*reading.peek() {
                                 link::read_hash(&query.peek(), r, trust.peek().hash_value().as_deref())
                             } else {
@@ -855,6 +939,25 @@ pub fn App() -> Element {
                         names: names.clone(),
                         retry: move |_| top_lists.restart(),
                     }
+                } else if let Some(GraphAt(centre)) = graph_page() {
+                    GraphPage {
+                        graph: graph_shown,
+                        centre,
+                        idx: idx_value.clone(),
+                        bar: graph_progress(),
+                        names: names.clone(),
+                        on_centre: move |id: String| {
+                            set_hash(
+                                &link::graph_hash(&id, trust.peek().hash_value().as_deref()),
+                                *show_nsfw.peek(),
+                            );
+                            graph_page.set(Some(GraphAt(id)));
+                            if let Some(w) = web_sys::window() {
+                                w.scroll_to_with_x_and_y(0.0, 0.0);
+                            }
+                        },
+                        retry: move |_| graph_data.restart(),
+                    }
                 } else if let Some(r) = reading() {
                     {
                         // In a (one-item) list so the key counts: a new item remounts the
@@ -914,6 +1017,10 @@ pub fn App() -> Element {
     }
 }
 
+/// The contract the link graph page is centred on (`""`: its start).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct GraphAt(pub String);
+
 #[component]
 fn Clover(class: &'static str, stem: bool) -> Element {
     rsx! {
@@ -959,7 +1066,7 @@ fn Clover(class: &'static str, stem: bool) -> Element {
 ///
 /// `loading`: what is fetched, for the bar's accessible name (a search's if `None`).
 #[component]
-fn Progress(bar: Bar, names: Vec<String>, loading: Option<&'static str>) -> Element {
+pub(crate) fn Progress(bar: Bar, names: Vec<String>, loading: Option<&'static str>) -> Element {
     if !bar.visible() {
         return rsx! {};
     }
@@ -1355,6 +1462,7 @@ fn ResultItem(
     idx: Option<String>,
 ) -> Element {
     let mut reading = use_context::<Signal<Option<ReadRef>>>();
+    let mut graph_page = use_context::<Signal<Option<GraphAt>>>();
     let h = &hit.hit;
     let inputs = h.ranked.inputs;
     let kind = inputs.kind.name();
@@ -1402,6 +1510,17 @@ fn ResultItem(
         .as_ref()
         .map(|m| m.aliases.clone())
         .unwrap_or_default();
+    // The contract the result is in: its reader's, else its link's.
+    let contract = h
+        .meta
+        .as_ref()
+        .and_then(|m| m.read.as_ref().map(|r| r.contract.clone()))
+        .or_else(|| {
+            let l = h.link()?.strip_prefix("freenet:")?;
+            let id = l.split(['/', '?', '#']).next()?;
+            (!id.is_empty()).then(|| id.to_owned())
+        });
+    let graph = contract.map(|c| (link::graph_hash(&c, idx.as_deref()), c));
     let read = h.meta.as_ref().and_then(|m| m.read.clone()).map(|r| {
         let href = link::read_hash(&query, &r, idx.as_deref());
         (r, href)
@@ -1473,6 +1592,27 @@ fn ResultItem(
                                 }
                             },
                             "Read"
+                        }
+                    }
+                    if let Some((href, c)) = graph {
+                        a {
+                            // Ours, not a page change: else the node shell's link interceptor
+                            // turns it into a navigation that closes our WebSocket.
+                            "data-freenet-no-intercept": "true",
+                            class: "read-link",
+                            href: "{href}",
+                            title: "What this contract links to and what links to it",
+                            onclick: move |e| {
+                                e.prevent_default();
+                                let nsfw = current_hash().is_some_and(|h| link::hash_nsfw(&h));
+                                set_hash(&href, nsfw);
+                                reading.set(None);
+                                graph_page.set(Some(GraphAt(c.clone())));
+                                if let Some(w) = web_sys::window() {
+                                    w.scroll_to_with_x_and_y(0.0, 0.0);
+                                }
+                            },
+                            "Graph"
                         }
                     }
                 }

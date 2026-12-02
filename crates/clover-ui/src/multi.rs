@@ -35,7 +35,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use clover_index::{TopSites, known_types, page_count, page_range};
+use clover_index::{GraphNode, LinkGraph, TopSites, known_types, page_count, page_range};
 use futures::future::join_all;
 
 use crate::engine::{Engine, Fetch, Hit, Mode, Outcome, Ranked, SearchError, Stage};
@@ -148,6 +148,72 @@ pub async fn top_sites_all<F: Fetch>(
             }),
     )
     .await
+}
+
+/// The link graphs of every index, fetched in parallel and merged (DESIGN §6 "Link
+/// graph"): one node per contract (the first index's title and kind, the highest rank),
+/// every link any index has. `Ok(None)` when no index has a graph; an index that fails
+/// is left out unless all fail.
+pub async fn graph_all<F: Fetch>(
+    indexes: &[(Publisher, &Engine<F>)],
+    progress: impl FnMut(usize, Stage),
+) -> Result<Option<LinkGraph>, SearchError> {
+    let progress = RefCell::new(progress);
+    let progress = &progress;
+    let results = join_all(
+        indexes
+            .iter()
+            .enumerate()
+            .map(|(i, (_, engine))| engine.graph(move |s| (progress.borrow_mut())(i, s))),
+    )
+    .await;
+    let mut graphs = Vec::new();
+    let mut error = None;
+    for r in results {
+        match r {
+            Ok(Some(g)) => graphs.push(g),
+            Ok(None) => {}
+            Err(e) => error = Some(e),
+        }
+    }
+    match (graphs.len(), error) {
+        (0, Some(e)) => Err(e),
+        (0, None) => Ok(None),
+        (1, _) => Ok(Some((*graphs[0]).clone())),
+        _ => Ok(Some(merge_graphs(graphs.iter().map(|g| &**g)))),
+    }
+}
+
+fn merge_graphs<'a>(graphs: impl Iterator<Item = &'a LinkGraph>) -> LinkGraph {
+    let mut nodes: std::collections::BTreeMap<String, GraphNode> = Default::default();
+    let mut links = std::collections::BTreeSet::new();
+    for g in graphs {
+        for n in &g.nodes {
+            nodes
+                .entry(n.id.clone())
+                .and_modify(|m| m.rank = m.rank.max(n.rank))
+                .or_insert_with(|| n.clone());
+        }
+        for &(a, b) in &g.edges {
+            links.insert((
+                g.nodes[a as usize].id.clone(),
+                g.nodes[b as usize].id.clone(),
+            ));
+        }
+    }
+    let index: HashMap<&str, u32> = nodes
+        .keys()
+        .enumerate()
+        .map(|(i, id)| (id.as_str(), i as u32))
+        .collect();
+    let edges = links
+        .iter()
+        .map(|(a, b)| (index[a.as_str()], index[b.as_str()]))
+        .collect();
+    LinkGraph {
+        nodes: nodes.into_values().collect(),
+        edges,
+    }
 }
 
 /// Search every index in parallel and show page `page` (1-based, clamped to
@@ -784,5 +850,28 @@ mod tests {
         assert_eq!(unknown, ["nope"], "index a knows freefold");
         assert!(known.contains(&"freefold".to_string()) && known.contains(&"peep".to_string()));
         assert_eq!(known.iter().filter(|t| *t == "website").count(), 1);
+    }
+
+    #[test]
+    fn graphs_merge_by_contract() {
+        let node = |id: &str, rank: f32| GraphNode {
+            id: id.into(),
+            title: id.to_lowercase(),
+            kind: "website".into(),
+            rank,
+        };
+        let a = LinkGraph {
+            nodes: vec![node("A", 0.1), node("B", 0.2)],
+            edges: vec![(0, 1)],
+        };
+        let b = LinkGraph {
+            nodes: vec![node("B", 0.5), node("C", 0.3)],
+            edges: vec![(0, 1), (1, 0)],
+        };
+        let m = merge_graphs([&a, &b].into_iter());
+        let ids: Vec<&str> = m.nodes.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(ids, ["A", "B", "C"]);
+        assert_eq!(m.nodes[1].rank, 0.5);
+        assert_eq!(m.edges, [(0, 1), (1, 2), (2, 1)]);
     }
 }

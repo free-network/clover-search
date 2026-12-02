@@ -667,3 +667,35 @@ footer a { color: var(--green); }
 .node-dot { flex: none; width: 0.6rem; height: 0.6rem; border-radius: 50%; }
 .node-status.up .node-dot { background: #2e9e4f; }
 .node-status.down .node-dot, .node-status.connecting .node-dot { background: #d23b3b; }
+
+/* Link graph page (DESIGN §6 "Link graph"). */
+:root { --graph-edge: var(--muted); }
+.graph-page h1 { margin: 0.6rem 0 0.25rem; font-size: 1.5rem; color: var(--red-strong); }
+.graph-page .hint { color: var(--muted); font-size: 0.9rem; margin: 0 0 0.6rem; }
+.graph-centre h2 { margin: 0.4rem 0 0.2rem; font-size: 1.25rem; overflow-wrap: anywhere; }
+.graph-centre .meta { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; }
+.graph-id { font-size: 0.8rem; color: var(--muted); overflow-wrap: anywhere; }
+.graph-drawing {
+  display: block;
+  width: 100%;
+  height: auto;
+  margin: 0.6rem 0;
+  background: var(--card);
+  border: 1px solid var(--card-border);
+  border-radius: 12px;
+}
+.graph-edge { stroke: var(--graph-edge); stroke-width: 1.2; opacity: 0.55; }
+.graph-edge.mutual { stroke: var(--green); opacity: 0.8; }
+.graph-node circle { fill: var(--leaf); stroke: var(--bg-white); stroke-width: 2; }
+.graph-node.kind-website circle { fill: var(--stem); }
+.graph-node text { fill: var(--text); font-size: 13px; }
+.graph-node:not(.centre) { cursor: pointer; }
+.graph-node:not(.centre):hover circle { stroke: var(--text); }
+.graph-node:not(.centre):hover text { text-decoration: underline; }
+.graph-node.centre circle { fill: var(--red); }
+.graph-node.centre text { font-weight: 700; font-size: 15px; }
+.graph-lists { display: grid; grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr)); gap: 1rem; }
+.graph-lists h3 { margin: 0.4rem 0; font-size: 1rem; }
+.graph-list { margin: 0; padding-left: 1.4rem; }
+.graph-list li { margin: 0.2rem 0; overflow-wrap: anywhere; }
+.graph-node-link { margin-right: 0.4rem; }

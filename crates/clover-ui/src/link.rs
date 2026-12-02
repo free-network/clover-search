@@ -174,6 +174,31 @@ pub fn is_top(hash: &str) -> bool {
     hash.split('&').any(|kv| kv == "top")
 }
 
+/// The URL hash of the link graph page centred on contract `id` (`#graph=<id>`, or
+/// `#graph` for its start), with the trust list's `idx=` kept.
+pub fn graph_hash(id: &str, idx: Option<&str>) -> String {
+    let mut hash = if id.is_empty() {
+        "#graph".to_owned()
+    } else {
+        format!("#graph={}", encode(id))
+    };
+    if let Some(idx) = idx {
+        hash += "&idx=";
+        hash += idx;
+    }
+    hash
+}
+
+/// The contract the hash centres the link graph page on: `Some("")` for its start,
+/// `None` if it does not ask for the page.
+pub fn hash_graph(hash: &str) -> Option<String> {
+    let bare = hash.strip_prefix('#').unwrap_or(hash);
+    if bare.split('&').any(|kv| kv == "graph") {
+        return Some(String::new());
+    }
+    hash_param(hash, "graph").map(decode)
+}
+
 /// The query in a URL hash written by [`query_hash`] (or by hand: `+` is a
 /// space). `None` if there is no `q=`.
 pub fn hash_query(hash: &str) -> Option<String> {
@@ -507,5 +532,14 @@ mod tests {
         assert_eq!(relative_time(now - 2 * 86_400_000, now), "2 d ago");
         assert_eq!(relative_time(now - 70 * 86_400_000, now), "2 mo ago");
         assert_eq!(relative_time(now - 800 * 86_400_000, now), "2 y ago");
+    }
+
+    #[test]
+    fn graph_hashes() {
+        assert_eq!(graph_hash("", None), "#graph");
+        assert_eq!(graph_hash("AbC", Some("x")), "#graph=AbC&idx=x");
+        assert_eq!(hash_graph("#graph=AbC&idx=x").as_deref(), Some("AbC"));
+        assert_eq!(hash_graph("#graph&idx=x").as_deref(), Some(""));
+        assert_eq!(hash_graph("#q=graph"), None);
     }
 }

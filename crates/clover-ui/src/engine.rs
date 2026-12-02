@@ -19,11 +19,11 @@ use std::future::Future;
 use std::rc::Rc;
 
 use clover_index::{
-    ChunkHash, ChunkKind, DocMeta, EXPAND_TOP, FORMAT_VERSION, HeadChunk, MANIFEST_SHARD,
-    MAX_COMPLETIONS, Manifest, ManifestError, PAGE_SIZE, PassageBlock, Query, RangeChunk,
-    RankedHit, TOKENIZER_VERSION, TierChunk, TopSites, completions, decode, decode_manifest,
-    decode_with_dict, expand, expansion_prefix, known_types, parse_query, query_prefix,
-    range_chunks, rank, tokenize_query, verify_chunk,
+    ChunkHash, ChunkKind, DocMeta, EXPAND_TOP, FORMAT_VERSION, HeadChunk, LinkGraph,
+    MANIFEST_SHARD, MAX_COMPLETIONS, Manifest, ManifestError, PAGE_SIZE, PassageBlock, Query,
+    RangeChunk, RankedHit, TOKENIZER_VERSION, TierChunk, TopSites, completions, decode,
+    decode_manifest, decode_with_dict, expand, expansion_prefix, known_types, parse_query,
+    query_prefix, range_chunks, rank, tokenize_query, verify_chunk,
 };
 use ed25519_dalek::VerifyingKey;
 use freenet_stdlib::prelude::ContractInstanceId;
@@ -64,6 +64,8 @@ pub enum Stage {
     Passages(usize),
     /// The top sites list (one chunk).
     TopSites,
+    /// The link graph (one chunk).
+    Graph,
     /// One GET of the round trip last announced has completed (for progress bars).
     Fetched,
 }
@@ -231,6 +233,7 @@ struct Cache {
     dictionary: HashMap<ChunkHash, Rc<Vec<u8>>>,
     passages: Lru,
     top_sites: HashMap<ChunkHash, TopSites>,
+    graph: HashMap<ChunkHash, Rc<LinkGraph>>,
 }
 
 pub struct Engine<F> {
@@ -266,6 +269,7 @@ impl<F: Fetch> Engine<F> {
                 dictionary: HashMap::new(),
                 passages: Lru::new(passage_budget),
                 top_sites: HashMap::new(),
+                graph: HashMap::new(),
             }),
         }
     }
@@ -524,6 +528,27 @@ impl<F: Fetch> Engine<F> {
         let t = loaded?;
         self.cache.borrow_mut().top_sites.insert(h, t.clone());
         Ok(Some(t))
+    }
+
+    /// The index's link graph (DESIGN §6 "Link graph"); `None` if the index was built
+    /// before it existed.
+    pub async fn graph(
+        &self,
+        mut progress: impl FnMut(Stage),
+    ) -> Result<Option<Rc<LinkGraph>>, SearchError> {
+        let manifest = self.manifest_or_load(&mut progress).await?;
+        let Some(h) = manifest.graph else {
+            return Ok(None);
+        };
+        if let Some(g) = self.cache.borrow().graph.get(&h) {
+            return Ok(Some(g.clone()));
+        }
+        progress(Stage::Graph);
+        let loaded = self.load::<LinkGraph>(h, ChunkKind::Graph).await;
+        progress(Stage::Fetched);
+        let g = Rc::new(loaded?);
+        self.cache.borrow_mut().graph.insert(h, g.clone());
+        Ok(Some(g))
     }
 
     /// Every type the index knows (kinds, then its apps), for `type:` autocomplete.

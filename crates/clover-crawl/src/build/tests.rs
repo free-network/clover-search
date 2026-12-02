@@ -364,7 +364,7 @@ fn build_then_query_locally() {
     );
     assert_eq!(report.n_buckets, 1);
     assert!(report.dictionary_trained);
-    for kind in ["head", "range", "passages", "dictionary", "top-sites"] {
+    for kind in ["head", "range", "passages", "dictionary", "top-sites", "graph"] {
         assert_eq!(report.chunks[kind].count, 1, "{kind}");
     }
     // Top sites: websites with enough indexed text, by PageRank. A ranks highest (B links
@@ -377,6 +377,17 @@ fn build_then_query_locally() {
         .map(|s| (s.id.as_str(), s.link.as_str(), s.pages))
         .collect();
     assert_eq!(sites, [("B", "freenet:B/", 1)]);
+    // The link graph: every processed contract but the blocked C, and their links.
+    let g: clover_index::LinkGraph = chunk(&c, &manifest(&c).graph.unwrap());
+    let ids: Vec<&str> = g.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(ids, ["A", "B", "D"]);
+    let named: Vec<(&str, &str)> = g
+        .edges
+        .iter()
+        .map(|&(s, d)| (ids[s as usize], ids[d as usize]))
+        .collect();
+    assert_eq!(named, [("B", "A"), ("D", "A")]);
+    assert!(g.nodes[0].rank > g.nodes[1].rank, "A is linked to");
     assert_eq!(report.chunks["tier"].count, 0);
     // Every chunk file is named by its content's hash.
     let m = manifest(&c);

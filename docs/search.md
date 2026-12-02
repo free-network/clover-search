@@ -175,6 +175,16 @@ The UI lists the exact app types of the index you search.
 * With several indexes, each index's list is shown under the index's name.
   An index built before the list existed says so.
 
+## Link graph
+
+* **Link graph**, next to **Top sites** (`#graph` in the address), shows which
+  crawled contracts link to which, starting from the most linked-to.
+* **Graph** on a result opens it centred on that result's contract: what it
+  links to on the right, what links to it on the left (green lines link both
+  ways), and below, the full lists. Click any of them to move there.
+* Only contracts the crawler fetched are in it; links to contracts it never
+  fetched are not shown.
+
 ## What is indexed
 
 * Websites and web apps on Freenet (visible text and meta description),

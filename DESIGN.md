@@ -1069,6 +1069,21 @@ list is shown on its own under the index's name, in trust-list order (not merged
 ranks by its own link graph); an index whose manifest has no `top_sites` says it was
 built before top sites existed.
 
+### Link graph
+
+The build publishes the crawl's link graph as one `LinkGraph` chunk (kind 7), referenced
+by the manifest's optional `graph` field: every processed contract that is not blocked
+(id, its main doc's title, its kind, its PageRank) and the links between them
+(`edges`, deduplicated, no self-links). Contracts only seen as links, never fetched, are
+left out (user decision 2026-12-02); the current crawl gives ~1.5k nodes and ~5.4k links,
+~80 KB compressed. The UI loads it at `#graph=<id>` ("Link graph" next to "Top sites",
+and a "Graph" link on every result, centred on the result's contract); with several
+indexes their graphs are merged by contract id. The page draws the contract in the
+middle, the contracts it links to on the right and those linking to it on the left (the
+14 best ranked per side; both ways drawn once, on the right, with a green line), and lists
+all of them below; any of them recentres. `#graph` alone starts from the 25 most
+linked-to contracts.
+
 ## 7. Seeds
 
 Every contract id found in the source trees, in `seeds.toml`:
@@ -1616,6 +1631,11 @@ reconnects to the node by itself and shows a red/green connection dot (§6 "Sett
 encrypted, coded `piece` contracts are not read: no poster frame, no playback in the
 reader. A doc can now carry its media type itself (`Doc::media`, `docs.media`) when no
 previewed file gives it.
+
+**Link graph (2026-12-02, user decisions).** The crawl's link graph is published with
+the index and browsable on its own page, centred on one contract with its neighbours
+drawn around it and listed (not the whole graph at once); results get a "Graph" link.
+Only crawled contracts are in it (§6 "Link graph").
 
 ## 12. Index v6 (as implemented, user decision 2026-11-30)
 

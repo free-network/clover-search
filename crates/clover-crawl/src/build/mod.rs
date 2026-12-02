@@ -35,10 +35,11 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail, ensure};
 use clover_index::{
     BUILTIN_APPS, BlockDoc, BlockRef, BucketRef, ChunkHash, ChunkKind, Display, DocInputs, DocKind,
-    DocMeta, FORMAT_VERSION, MANIFEST_SHARD, Manifest, Media, NSFW, PassageBlock, Posting, Preview,
-    RangeRef, ReadRef, TOKENIZER_VERSION, TYPE_TERM_PREFIX, TopSite, TopSites, Weights, app_slug,
-    bucket_of, cut_ranges, cut_words, encode, encode_with_dict, layout_bucket, quantize_pagerank,
-    split_passages, teaser, to_cbor, tokenize, train_dictionary, type_term,
+    DocMeta, FORMAT_VERSION, GraphNode, LinkGraph, MANIFEST_SHARD, Manifest, Media, NSFW,
+    PassageBlock, Posting, Preview, RangeRef, ReadRef, TOKENIZER_VERSION, TYPE_TERM_PREFIX,
+    TopSite, TopSites, Weights, app_slug, bucket_of, cut_ranges, cut_words, encode,
+    encode_with_dict, layout_bucket, quantize_pagerank, split_passages, teaser, to_cbor, tokenize,
+    train_dictionary, type_term,
 };
 use rayon::prelude::*;
 use rusqlite::{Connection, OptionalExtension};
@@ -149,6 +150,8 @@ struct StoreData {
     items: HashMap<u64, String>,
     /// contract id → its kind (`processed.kind`).
     kinds: HashMap<String, String>,
+    /// contract id → its main doc's title (`processed.title`), where it has one.
+    titles: HashMap<String, String>,
     /// Docs flagged not safe for work.
     nsfw: HashSet<u64>,
     /// Doc → the contract holding the media file it previews.
@@ -231,6 +234,10 @@ fn load_store(crawl_db: &Path, processed_db: &Path) -> Result<StoreData> {
     }
     let kinds = conn
         .prepare("SELECT contract_id, kind FROM processed")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let titles = conn
+        .prepare("SELECT contract_id, title FROM processed WHERE title <> ''")?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
     let nsfw = conn
@@ -338,6 +345,7 @@ fn load_store(crawl_db: &Path, processed_db: &Path) -> Result<StoreData> {
         docs,
         items,
         kinds,
+        titles,
         nsfw,
         previews,
         doc_media,
@@ -502,6 +510,42 @@ struct Corpus {
     avgdl: f32,
     excluded: Excluded,
     top_sites: Vec<TopSite>,
+    graph: LinkGraph,
+}
+
+/// Every processed contract that is not blocked, and the links between them.
+fn link_graph(store: &StoreData, pagerank: &HashMap<String, f32>) -> LinkGraph {
+    let mut ids: Vec<&String> = store
+        .kinds
+        .keys()
+        .filter(|c| !store.blocked_contracts.contains(*c))
+        .collect();
+    ids.sort();
+    let index: HashMap<&str, u32> = ids
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (&c[..], i as u32))
+        .collect();
+    let mut edges: Vec<(u32, u32)> = store
+        .edges
+        .iter()
+        .filter_map(|(s, d)| Some((*index.get(s.as_str())?, *index.get(d.as_str())?)))
+        .filter(|(s, d)| s != d)
+        .collect();
+    edges.sort_unstable();
+    edges.dedup();
+    LinkGraph {
+        nodes: ids
+            .into_iter()
+            .map(|c| GraphNode {
+                id: c.clone(),
+                title: store.titles.get(c).cloned().unwrap_or_default(),
+                kind: store.kinds[c].clone(),
+                rank: pagerank.get(c).copied().unwrap_or(0.0),
+            })
+            .collect(),
+        edges,
+    }
 }
 
 /// How many sites the top sites list holds.
@@ -855,6 +899,7 @@ fn read_corpus(searcher: &Searcher, schema: &Schema, store: &StoreData) -> Resul
         (total_dl as f64 / docs.len() as f64) as f32
     };
     let top_sites = top_sites(&docs, store, &pagerank);
+    let graph = link_graph(store, &pagerank);
     Ok(Corpus {
         docs,
         apps,
@@ -865,6 +910,7 @@ fn read_corpus(searcher: &Searcher, schema: &Schema, store: &StoreData) -> Resul
         avgdl,
         excluded,
         top_sites,
+        graph,
     })
 }
 
@@ -1148,6 +1194,16 @@ pub fn build(state: &BuildState, opts: &Options) -> Result<Report> {
         )
     });
 
+    let graph = (!corpus.graph.nodes.is_empty())
+        .then(|| Chunk::new(ChunkKind::Graph, encode(&corpus.graph)));
+    if let Some(g) = &graph {
+        ensure!(
+            g.state.len() <= MAX_CHUNK_BYTES,
+            "the link graph is {} bytes, more than {MAX_CHUNK_BYTES}",
+            g.state.len()
+        );
+    }
+
     let mut dfs: Vec<(String, u32)> = corpus
         .postings
         .iter()
@@ -1206,6 +1262,7 @@ pub fn build(state: &BuildState, opts: &Options) -> Result<Report> {
             .collect(),
         dictionary: dictionary.hash,
         top_sites: top_sites.as_ref().map(|c| c.hash),
+        graph: graph.as_ref().map(|c| c.hash),
     };
     manifest
         .check()
@@ -1219,6 +1276,7 @@ pub fn build(state: &BuildState, opts: &Options) -> Result<Report> {
 
     let mut all: Vec<&Chunk> = vec![&dictionary];
     all.extend(&top_sites);
+    all.extend(&graph);
     for (head, tiers) in &buckets {
         all.push(head);
         all.extend(tiers);

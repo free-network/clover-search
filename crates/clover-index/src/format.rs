@@ -115,16 +115,19 @@ pub enum ChunkKind {
     Dictionary = 5,
     /// The [`TopSites`] list.
     TopSites = 6,
+    /// The [`LinkGraph`].
+    Graph = 7,
 }
 
 impl ChunkKind {
-    pub const ALL: [ChunkKind; 6] = [
+    pub const ALL: [ChunkKind; 7] = [
         ChunkKind::Head,
         ChunkKind::Tier,
         ChunkKind::Passages,
         ChunkKind::Range,
         ChunkKind::Dictionary,
         ChunkKind::TopSites,
+        ChunkKind::Graph,
     ];
 
     pub fn byte(self) -> u8 {
@@ -143,6 +146,7 @@ impl ChunkKind {
             ChunkKind::Range => "range",
             ChunkKind::Dictionary => "dictionary",
             ChunkKind::TopSites => "top-sites",
+            ChunkKind::Graph => "graph",
         }
     }
 }
@@ -184,6 +188,58 @@ pub struct Manifest {
     /// the field).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top_sites: Option<ChunkHash>,
+    /// The [`LinkGraph`] chunk; absent in older builds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph: Option<ChunkHash>,
+}
+
+/// Which crawled contract links to which (DESIGN.md §6 "Link graph"): every processed
+/// contract, and the links between them.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LinkGraph {
+    /// Sorted by id.
+    pub nodes: Vec<GraphNode>,
+    /// `(from, to)` indexes into `nodes`, sorted.
+    pub edges: Vec<(u32, u32)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GraphNode {
+    /// Contract id (base58).
+    pub id: String,
+    /// Its main doc's title; empty when it has none.
+    pub title: String,
+    /// The crawler's kind (`website`, `river-room`, …).
+    pub kind: String,
+    /// Link-graph PageRank.
+    pub rank: f32,
+}
+
+impl LinkGraph {
+    /// The node with contract id `id`.
+    pub fn find(&self, id: &str) -> Option<u32> {
+        self.nodes
+            .binary_search_by(|n| n.id.as_str().cmp(id))
+            .ok()
+            .map(|i| i as u32)
+    }
+
+    /// The nodes `n` links to, and those linking to it.
+    pub fn neighbours(&self, n: u32) -> (Vec<u32>, Vec<u32>) {
+        let out = self
+            .edges
+            .iter()
+            .filter(|e| e.0 == n)
+            .map(|e| e.1)
+            .collect();
+        let into = self
+            .edges
+            .iter()
+            .filter(|e| e.1 == n)
+            .map(|e| e.0)
+            .collect();
+        (out, into)
+    }
 }
 
 /// The most linked-to websites (DESIGN.md §6 "Top sites"), best first.
@@ -277,6 +333,7 @@ impl Manifest {
         let mut out: Vec<(ChunkHash, ChunkKind)> = Vec::new();
         out.push((self.dictionary, ChunkKind::Dictionary));
         out.extend(self.top_sites.map(|h| (h, ChunkKind::TopSites)));
+        out.extend(self.graph.map(|h| (h, ChunkKind::Graph)));
         for b in &self.buckets {
             out.push((b.head, ChunkKind::Head));
             out.extend(b.tiers.iter().map(|&t| (t, ChunkKind::Tier)));
@@ -1173,6 +1230,7 @@ pub(crate) mod tests {
             ],
             dictionary: h(9),
             top_sites: None,
+            graph: None,
         }
     }
 
@@ -1196,6 +1254,9 @@ pub(crate) mod tests {
         let bytes = encode(&with);
         assert_eq!(decode_manifest(&bytes).unwrap(), with);
         assert_eq!(with.chunks()[1], (h(10), ChunkKind::TopSites));
+        with.graph = Some(h(11));
+        assert_eq!(decode_manifest(&encode(&with)).unwrap(), with);
+        assert_eq!(with.chunks()[2], (h(11), ChunkKind::Graph));
         #[derive(Deserialize)]
         struct Older {
             generation: u64,
@@ -1498,5 +1559,23 @@ pub(crate) mod tests {
         assert!(bm25_tf(2.0, 100.0, 100.0) > bm25_tf(1.0, 100.0, 100.0));
         assert!(bm25_tf(1000.0, 100.0, 100.0) < BM25_K1 + 1.0);
         assert!(proxy(1, 10) > proxy(1, 1000));
+    }
+
+    #[test]
+    fn graph_neighbours() {
+        let node = |id: &str| GraphNode {
+            id: id.into(),
+            title: String::new(),
+            kind: "website".into(),
+            rank: 0.0,
+        };
+        let g = LinkGraph {
+            nodes: vec![node("A"), node("B"), node("C")],
+            edges: vec![(0, 1), (0, 2), (2, 0)],
+        };
+        assert_eq!(g.find("C"), Some(2));
+        assert_eq!(g.find("D"), None);
+        assert_eq!(g.neighbours(0), (vec![1, 2], vec![2]));
+        assert_eq!(g.neighbours(1), (vec![], vec![0]));
     }
 }

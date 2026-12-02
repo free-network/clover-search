@@ -46,7 +46,7 @@ impl Bar {
                 }
                 return;
             }
-            Stage::Manifest | Stage::TopSites => 1,
+            Stage::Manifest | Stage::TopSites | Stage::Graph => 1,
             Stage::Ranges(n) | Stage::Heads(n) | Stage::Tiers(n) | Stage::Passages(n) => n,
         };
         ix.planned += planned;
@@ -95,6 +95,7 @@ impl Bar {
             ),
             Stage::Passages(_) => format!("Loading snippets {}/{planned}…", done + 1),
             Stage::TopSites => "Loading the top sites…".to_owned(),
+            Stage::Graph => "Loading the link graph…".to_owned(),
             Stage::Fetched => unreachable!("never the current step"),
         };
         match names.get(i) {
