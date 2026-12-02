@@ -1050,7 +1050,9 @@ they are saved only when the user changes a setting, never from a link.
 The UI connects on load and, whenever the connection is lost, reconnects in the
 background (1 s, doubling to 30 s); requests in between still connect at once. Right
 of "Top sites" a dot and a word show it: green "Connected", red "Connecting..." or
-"Disconnected". The node's shell injects a
+"Disconnected". A GET that the dropped connection or the network fails
+(including "not found") is tried again, up to 4 times 1 s, 2 s, 4 s apart; a 90 s
+timeout or a refused auth token is final. The node's shell injects a
 link interceptor that turns every same-origin link click into a shell navigation,
 which closes all the app's sockets; the UI's own `#…` links carry
 `data-freenet-no-intercept` so they stay in-page.

@@ -35,6 +35,8 @@ const RECONNECT_MIN_MS: i32 = 1_000;
 const RECONNECT_MAX_MS: i32 = 30_000;
 /// How long to wait for the settings delegate's registration and answers.
 const DELEGATE_TIMEOUT_MS: i32 = 15_000;
+/// Tries per GET when the connection drops or the network fails it (1 s, 2 s, … apart).
+const GET_TRIES: u32 = 4;
 /// What the node answers once its in-memory token map was cleared by a restart.
 const AUTH_TOKEN_INVALID: &str = "AUTH_TOKEN_INVALID";
 
@@ -46,7 +48,23 @@ pub struct Got {
     pub code: Option<(String, Vec<u8>)>,
 }
 
-type Reply = oneshot::Sender<Result<Got, String>>;
+/// Why a GET failed, and whether trying again may help.
+#[derive(Clone)]
+struct Failure {
+    msg: String,
+    retry: bool,
+}
+
+impl Failure {
+    fn transient(msg: impl Into<String>) -> Self {
+        Self {
+            msg: msg.into(),
+            retry: true,
+        }
+    }
+}
+
+type Reply = oneshot::Sender<Result<Got, Failure>>;
 type StatusFn = Box<dyn Fn(bool)>;
 type SettingReply = oneshot::Sender<Result<SettingResponse, String>>;
 
@@ -82,17 +100,20 @@ impl Shared {
 }
 
 impl Shared {
-    fn answer(&self, id: &ContractInstanceId, result: Result<Got, String>) {
+    fn answer(&self, id: &ContractInstanceId, result: Result<Got, Failure>) {
         for reply in self.pending.borrow_mut().remove(id).unwrap_or_default() {
             // The asker may have timed out and gone; nothing to tell then.
             let _ = reply.send(result.clone());
         }
     }
 
-    fn fail_all(&self, reason: &str) {
+    fn fail_all(&self, reason: &str, retry: bool) {
         for (_, replies) in self.pending.borrow_mut().drain() {
             for reply in replies {
-                let _ = reply.send(Err(reason.to_owned()));
+                let _ = reply.send(Err(Failure {
+                    msg: reason.to_owned(),
+                    retry,
+                }));
             }
         }
         for (_, replies) in self.settings.borrow_mut().drain() {
@@ -130,9 +151,11 @@ impl Shared {
                         .map(|c| (c.key().encoded_code_hash(), c.params().as_ref().to_vec())),
                 }),
             ),
-            Ok(HostResponse::ContractResponse(ContractResponse::NotFound { instance_id })) => {
-                self.answer(&instance_id, Err("not found on the network".into()))
-            }
+            Ok(HostResponse::ContractResponse(ContractResponse::NotFound { instance_id })) => self
+                .answer(
+                    &instance_id,
+                    Err(Failure::transient("not found on the network")),
+                ),
             Ok(HostResponse::DelegateResponse { key, values }) if key == *SETTINGS_KEY => {
                 // The registration's answer carries no values (as in River).
                 if values.is_empty()
@@ -154,9 +177,13 @@ impl Shared {
                 ErrorKind::RequestError(RequestError::ContractError(ContractError::Get {
                     key,
                     cause,
-                })) => self.answer(key.id(), Err(cause.to_string())),
+                })) => self.answer(key.id(), Err(Failure::transient(cause.to_string()))),
                 // Not tied to one contract: every waiting GET is affected.
-                _ => self.fail_all(&client_error(&e.to_string())),
+                _ => {
+                    let e = e.to_string();
+                    // A refused token stays refused; anything else may pass on a retry.
+                    self.fail_all(&client_error(&e), !e.contains(AUTH_TOKEN_INVALID))
+                }
             },
         }
     }
@@ -306,11 +333,33 @@ impl Node {
         })
     }
 
+    /// GET `id`, trying again (after reconnecting) when the connection drops or the
+    /// network fails it; a timeout or a refused token is final.
     async fn request(&self, id: ContractInstanceId, with_code: bool) -> Result<Got, String> {
+        let mut delay = RECONNECT_MIN_MS;
+        for attempt in 1.. {
+            match self.request_once(id, with_code).await {
+                Ok(got) => return Ok(got),
+                Err(f) if f.retry && attempt < GET_TRIES => {
+                    web_sys::console::warn_1(
+                        &format!("GET {id} failed ({}); trying again", f.msg).into(),
+                    );
+                    sleep(delay).await;
+                    delay = (delay * 2).min(RECONNECT_MAX_MS);
+                }
+                Err(f) => return Err(f.msg),
+            }
+        }
+        unreachable!()
+    }
+
+    async fn request_once(&self, id: ContractInstanceId, with_code: bool) -> Result<Got, Failure> {
         let (tx, rx) = oneshot::channel();
         {
             let mut api = self.api.lock().await;
-            self.ensure_connected(&mut api).await?;
+            self.ensure_connected(&mut api)
+                .await
+                .map_err(Failure::transient)?;
             self.shared
                 .pending
                 .borrow_mut()
@@ -326,16 +375,18 @@ impl Node {
             if let Err(e) = api.as_mut().unwrap().send(request).await {
                 self.shared.pending.borrow_mut().remove(&id);
                 self.shared.lost.set(true);
-                return Err(format!("sending the GET to the node failed: {e}"));
+                return Err(Failure::transient(format!(
+                    "sending the GET to the node failed: {e}"
+                )));
             }
         }
         match select(rx, Box::pin(sleep(GET_TIMEOUT_MS))).await {
             Either::Left((Ok(result), _)) => result,
-            Either::Left((Err(_), _)) => Err("the request was dropped".into()),
-            Either::Right(_) => Err(format!(
-                "no answer from the node within {} s",
-                GET_TIMEOUT_MS / 1000
-            )),
+            Either::Left((Err(_), _)) => Err(Failure::transient("the request was dropped")),
+            Either::Right(_) => Err(Failure {
+                msg: format!("no answer from the node within {} s", GET_TIMEOUT_MS / 1000),
+                retry: false,
+            }),
         }
     }
     async fn connect(&self) -> Result<WebApi, String> {
@@ -366,7 +417,7 @@ impl Node {
                 if shared.current.get() == conn {
                     shared.lost.set(true);
                     shared.set_up(false);
-                    shared.fail_all(&format!("lost the connection to the node ({e})"));
+                    shared.fail_all(&format!("lost the connection to the node ({e})"), true);
                     let reconnect = shared.reconnect.borrow().clone();
                     if let Some(r) = reconnect {
                         r();
