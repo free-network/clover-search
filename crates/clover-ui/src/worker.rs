@@ -115,21 +115,18 @@ fn start_worker() -> Result<web_sys::Worker, String> {
         quote(&glue),
         quote(&wasm)
     );
-    let parts = js_sys::Array::of1(&JsValue::from_str(&script));
-    let opts = web_sys::BlobPropertyBag::new();
-    opts.set_type("text/javascript");
-    let blob = web_sys::Blob::new_with_str_sequence_and_options(&parts, &opts)
-        .map_err(|e| format!("{e:?}"))?;
-    let url = web_sys::Url::create_object_url_with_blob(&blob).map_err(|e| format!("{e:?}"))?;
+    // A `data:` URL: the UI's sandbox (an opaque origin) refuses `blob:` worker scripts.
+    let url = format!(
+        "data:text/javascript;charset=utf-8,{}",
+        js_sys::encode_uri_component(&script)
+    );
     let wo = web_sys::WorkerOptions::new();
     wo.set_type(web_sys::WorkerType::Module);
-    let worker = web_sys::Worker::new_with_options(&url, &wo).map_err(|e| format!("{e:?}"));
-    let _ = web_sys::Url::revoke_object_url(&url);
-    worker
+    web_sys::Worker::new_with_options(&url, &wo).map_err(|e| format!("{e:?}"))
 }
 
 /// Read `job` from `state` in a worker, telling `progress` the share done. Where no
-/// worker can be started, it runs here (logged): a frozen page beats no reader.
+/// worker can be started or load, it runs here (logged): a frozen page beats no reader.
 pub async fn read(
     job: Job,
     state: Vec<u8>,
@@ -164,11 +161,12 @@ pub async fn read(
             }
         })
     };
+    // A worker that cannot load reports a plain `Event` (no message).
     let on_error = {
         let tx = tx.clone();
-        Closure::<dyn FnMut(web_sys::ErrorEvent)>::new(move |e: web_sys::ErrorEvent| {
+        Closure::<dyn FnMut(web_sys::Event)>::new(move |_: web_sys::Event| {
             if let Some(tx) = tx.borrow_mut().take() {
-                let _ = tx.send(Err(format!("the reader worker failed: {}", e.message())));
+                let _ = tx.send(Err(WORKER_FAILED.into()));
             }
         })
     };
@@ -176,7 +174,6 @@ pub async fn read(
     worker.set_onerror(Some(on_error.as_ref().unchecked_ref()));
 
     let bytes = js_sys::Uint8Array::from(&state[..]);
-    drop(state);
     let msg = js_sys::Array::of2(
         &JsValue::from_str(&serde_json::to_string(&job).expect("a job serializes")),
         &bytes,
@@ -192,5 +189,13 @@ pub async fn read(
     };
     worker.terminate();
     drop((on_message, on_error));
-    result
+    match result {
+        Err(e) if e == WORKER_FAILED => {
+            web_sys::console::warn_1(&format!("{e}; decoding here").into());
+            run(&job, &state, &mut |_| {})
+        }
+        r => r,
+    }
 }
+
+const WORKER_FAILED: &str = "the reader worker could not start";

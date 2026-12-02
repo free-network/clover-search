@@ -520,18 +520,18 @@ pub fn App() -> Element {
         .get(&PUBLISHER_VK)
         .and_then(|s| s.manifest.clone());
 
+    let page_title = if help() {
+        "Search tips — clover-search".to_owned()
+    } else if top_page() {
+        "Top sites — clover-search".to_owned()
+    } else if home {
+        "clover-search — search Freenet".to_owned()
+    } else {
+        format!("{q} — clover-search")
+    };
     rsx! {
-        document::Title {
-            if help() {
-                "Search tips — clover-search"
-            } else if top_page() {
-                "Top sites — clover-search"
-            } else if home {
-                "clover-search — search Freenet"
-            } else {
-                "{q} — clover-search"
-            }
-        }
+        // Title takes a single text node, not an `if`.
+        document::Title { "{page_title}" }
         document::Link { rel: "icon", href: FAVICON }
         style { {CSS} }
         div { class: if home { "page home" } else { "page" },
