@@ -900,6 +900,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "clover-settings"
+version = "0.1.0"
+dependencies = [
+ "freenet-stdlib 0.12.2",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "clover-ui"
 version = "0.1.0"
 dependencies = [
@@ -913,6 +922,7 @@ dependencies = [
  "futures",
  "js-sys",
  "serde",
+ "serde_json",
  "signed-shard-contract",
  "wasm-bindgen",
  "wasm-bindgen-futures",

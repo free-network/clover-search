@@ -97,7 +97,23 @@ pub fn extract(
     state: &[u8],
     render: Option<&Render>,
 ) -> anyhow::Result<Extracted> {
+    extract_with_progress(contract_id, state, render, &mut |_| {})
+}
+
+/// [`extract`], telling `progress` the share of the archive decoded so far (0..=1).
+pub fn extract_with_progress(
+    contract_id: &str,
+    state: &[u8],
+    render: Option<&Render>,
+    progress: &mut dyn FnMut(f32),
+) -> anyhow::Result<Extracted> {
     let web = web_bytes(state).context("state is not a web container")?;
+    let web = Progress {
+        data: web,
+        at: 0,
+        told: 0,
+        progress,
+    };
     let mut links = LinkSet::new(contract_id);
     let mut docs = Vec::new();
     let mut disallow_all = false;
@@ -461,6 +477,26 @@ fn disallows_all(robots: &[u8]) -> bool {
         line.split_once(':')
             .is_some_and(|(k, v)| k.trim().eq_ignore_ascii_case("disallow") && v.trim() == "/")
     })
+}
+
+/// Reads `data`, telling `progress` how much of it was read, every 64 KiB.
+struct Progress<'a> {
+    data: &'a [u8],
+    at: usize,
+    told: usize,
+    progress: &'a mut dyn FnMut(f32),
+}
+
+impl Read for Progress<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = (&self.data[self.at..]).read(buf)?;
+        self.at += n;
+        if self.at - self.told >= 1 << 16 || self.at == self.data.len() {
+            self.told = self.at;
+            (self.progress)(self.at as f32 / self.data.len().max(1) as f32);
+        }
+        Ok(n)
+    }
 }
 
 /// Fails the read once more than `left` bytes have come out of `inner`.

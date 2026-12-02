@@ -22,6 +22,8 @@ mod app;
 mod node;
 #[cfg(target_arch = "wasm32")]
 mod rich;
+#[cfg(target_arch = "wasm32")]
+mod worker;
 
 /// `PUBLISHER_VK`, `SHARD_CODE_HASH` and `CHUNK_CODE_HASH`, from the build environment.
 #[cfg(clover_config)]
@@ -32,6 +34,11 @@ mod config {
 
 #[cfg(target_arch = "wasm32")]
 fn main() {
+    // The same wasm decodes contracts for the reader in a worker (see `worker`).
+    if worker::is_worker() {
+        worker::serve();
+        return;
+    }
     dioxus::launch(app::App);
 }
 

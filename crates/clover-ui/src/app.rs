@@ -36,6 +36,7 @@ use crate::suggest::{
     split_completion, type_suggestions,
 };
 use crate::trust::{Publisher, TrustList};
+use crate::worker;
 
 const CSS: &str = include_str!("../assets/main.css");
 
@@ -1319,53 +1320,74 @@ fn ResultItem(
 /// The reader (DESIGN §6 "Reader"): the doc's contract fetched from the node and read
 /// with the crawler's extractors, the item and its replies shown in full with the
 /// query's words highlighted.
+/// Docs drawn per step of a whole contract in the reader.
+const SHOWN_STEP: usize = 50;
+
 #[component]
 fn Reader(r: ReadRef, query: String, back: String, on_back: EventHandler<MouseEvent>) -> Element {
     let node = use_context::<Rc<Node>>();
     let mut whole = use_signal(|| false);
+    // "Show everything" draws this many docs at first (a site can hold thousands).
+    let mut limit = use_signal(|| SHOWN_STEP);
+    // None while fetching, then the share of the decoding done.
+    let mut decoded = use_signal(|| None::<f32>);
     let docs = {
         let r = r.clone();
         use_resource(move || {
             let (node, r) = (node.clone(), r.clone());
             async move {
+                decoded.set(None);
                 let id = ContractInstanceId::from_str(&r.contract).map_err(|e| e.to_string())?;
                 let got = node.get_contract(id).await?;
                 let (code_hash, params) = got.code.unwrap_or_default();
-                let docs = clover_extract::read::read(
-                    &r.kind,
-                    &r.contract,
-                    &code_hash,
-                    &got.state,
-                    &params,
-                )
-                .map_err(|e| format!("{e:#}"))?;
-                // Website pages are shown as themselves, from the archive's HTML.
-                let pages: HashMap<String, String> = docs
-                    .iter()
-                    .filter_map(|d| {
-                        clover_extract::read::page_html(&r.kind, &got.state, &d.item_key)
-                            .map(|h| (d.item_key.clone(), h))
-                    })
-                    .collect();
-                Ok::<_, String>((docs, pages))
+                decoded.set(Some(0.0));
+                let job = worker::Job {
+                    kind: r.kind.clone(),
+                    contract: r.contract.clone(),
+                    code_hash,
+                    params,
+                    item: r.item.clone(),
+                };
+                worker::read(job, got.state, move |p| decoded.set(Some(p))).await
             }
         })
     };
     let terms = tokenize_query(&clover_index::parse_query(&query).text);
     let body = match &*docs.read() {
-        None => {
-            rsx! { p { class: "reader-status", role: "status", "Fetching the contract from your node…" } }
-        }
+        None => match decoded() {
+            None => {
+                rsx! { p { class: "reader-status", role: "status", "Fetching the contract from your node…" } }
+            }
+            Some(p) => rsx! {
+                div { class: "status progress", role: "status", aria_live: "polite",
+                    div { class: "progress-body",
+                        progress {
+                            max: "1000",
+                            value: "{(p * 1000.0) as u32}",
+                            aria_label: "Decoding the contract",
+                        }
+                        span { class: "progress-label", "Decoding the contract… {(p * 100.0) as u32} %" }
+                    }
+                }
+            },
+        },
         Some(Err(e)) => rsx! {
             p { class: "reader-status error", role: "alert", "Could not read it: {e}" }
             button { class: "link-button", r#type: "button", onclick: move |_| docs.clone().restart(), "Retry" }
         },
-        Some(Ok((all, pages))) => {
+        Some(Ok(reading)) => {
+            let all = &reading.docs;
             let item = clover_extract::read::select(all, &r.item);
-            let shown: Vec<_> = if whole() || item.is_empty() {
-                all.iter().collect()
+            let everything = whole() || item.is_empty();
+            let shown: Vec<_> = if everything {
+                all.iter().take(limit()).collect()
             } else {
                 item.clone()
+            };
+            let hidden = if everything {
+                all.len().saturating_sub(limit())
+            } else {
+                0
             };
             let more = all.len() > item.len();
             let toggle = if whole() {
@@ -1385,7 +1407,19 @@ fn Reader(r: ReadRef, query: String, back: String, on_back: EventHandler<MouseEv
                         doc: d.clone(),
                         terms: terms.clone(),
                         reply: i > 0 && !whole(),
-                        page: pages.get(&d.item_key).map(|h| (r.contract.clone(), h.clone())),
+                        page: reading
+                            .page
+                            .clone()
+                            .filter(|_| d.item_key == r.item)
+                            .map(|h| (r.contract.clone(), h)),
+                    }
+                }
+                if hidden > 0 {
+                    button {
+                        class: "link-button",
+                        r#type: "button",
+                        onclick: move |_| limit += SHOWN_STEP,
+                        "Show {hidden.min(SHOWN_STEP)} more of {hidden}"
                     }
                 }
                 if more && !item.is_empty() {

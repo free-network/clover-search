@@ -2,6 +2,7 @@
 //! contract with the crawler's own extractors.
 
 use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
 
 use crate::calliope::{self, CalliopeKind};
 use crate::kinds::*;
@@ -17,13 +18,60 @@ pub fn read(
     state: &[u8],
     params: &[u8],
 ) -> Result<Vec<Doc>> {
+    read_with_progress(kind, id, code_hash, state, params, &mut |_| {})
+}
+
+/// What the reader shows for one item.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Reading {
+    /// Every doc in the contract.
+    pub docs: Vec<Doc>,
+    /// The item's page HTML, for a website page.
+    pub page: Option<String>,
+}
+
+/// [`read`] for item `item`, with its page's HTML ([`page_html`], for that page only:
+/// every lookup decodes the archive again). `progress` hears the share done (0..=1).
+pub fn read_item(
+    kind: &str,
+    id: &str,
+    code_hash: &str,
+    state: &[u8],
+    params: &[u8],
+    item: &str,
+    progress: &mut dyn FnMut(f32),
+) -> Result<Reading> {
+    let is_page = is_page(kind, item);
+    // A page's HTML is a second pass over the archive: the first gets 80 %.
+    let share = if is_page { 0.8 } else { 1.0 };
+    let docs = read_with_progress(kind, id, code_hash, state, params, &mut |p| {
+        progress(p * share)
+    })?;
+    let page = if is_page && docs.iter().any(|d| d.item_key == item) {
+        page_html(kind, state, item)
+    } else {
+        None
+    };
+    progress(1.0);
+    Ok(Reading { docs, page })
+}
+
+/// [`read`], telling `progress` the share done (only web archives report on the way).
+pub fn read_with_progress(
+    kind: &str,
+    id: &str,
+    code_hash: &str,
+    state: &[u8],
+    params: &[u8],
+    progress: &mut dyn FnMut(f32),
+) -> Result<Vec<Doc>> {
     let need = || {
         Some(params)
             .filter(|p| !p.is_empty())
             .context("the node returned no contract parameters")
     };
     let ex = match kind {
-        WEBSITE => website::extract(id, state, None)?,
+        WEBSITE => website::extract_with_progress(id, state, None, progress)?,
         FREENAMES_REGISTRY => freenames::extract_registry(state)?.0,
         FREEBIRD_DIRECTORY => freebird::extract_directory(state)?.0,
         FREEBIRD_INBOX => freebird::extract_inbox(state)?.0,
@@ -55,11 +103,15 @@ pub fn read(
     Ok(ex.docs)
 }
 
+fn is_page(kind: &str, item: &str) -> bool {
+    let l = item.to_ascii_lowercase();
+    kind == WEBSITE && (l.ends_with(".html") || l.ends_with(".htm"))
+}
+
 /// The HTML of website page `item`, for the reader's page view; `None` for other kinds
 /// and files.
 pub fn page_html(kind: &str, state: &[u8], item: &str) -> Option<String> {
-    let lower = item.to_ascii_lowercase();
-    if kind != WEBSITE || !(lower.ends_with(".html") || lower.ends_with(".htm")) {
+    if !is_page(kind, item) {
         return None;
     }
     let bytes = website::read_file(state, item).ok().flatten()?;
