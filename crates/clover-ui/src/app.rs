@@ -176,17 +176,33 @@ pub fn App() -> Element {
             set_hash(&new, false);
         }
     };
+    // The search history (DESIGN §6 "Search history"), newest first, kept by the
+    // settings delegate; shown when the empty search field is clicked.
+    let mut history = use_signal(Vec::<String>::new);
+    let mut history_open = use_signal(|| false);
     use_hook(|| {
         let node = settings_node.clone();
         spawn(async move {
-            match node.setting(clover_settings::Request::Export).await {
-                Ok(clover_settings::Response::Exported { entries }) => {
-                    apply_settings(&entries, false)
+            match load_settings(&node).await {
+                Ok((entries, h)) => {
+                    apply_settings(&entries, false);
+                    history.set(h);
                 }
-                Ok(_) => {}
                 Err(e) => settings_note.set(Some(format!(
                     "Your saved settings could not be loaded from your node: {e}"
                 ))),
+            }
+        });
+    });
+    // Ask the delegate's history and show its answer.
+    let history_node = settings_node.clone();
+    let ask_history = use_callback(move |req: clover_settings::Request| {
+        let node = history_node.clone();
+        spawn(async move {
+            match node.setting(req).await {
+                Ok(clover_settings::Response::History { items }) => history.set(items),
+                Ok(r) => web_sys::console::warn_1(&format!("history: {r:?}").into()),
+                Err(e) => web_sys::console::warn_1(&format!("history: {e}").into()),
             }
         });
     });
@@ -445,6 +461,12 @@ pub fn App() -> Element {
     let mut run = move |q: String| {
         all_words.set(false);
         let q = q.trim_start().to_owned();
+        history_open.set(false);
+        if !q.trim().is_empty() {
+            ask_history.call(clover_settings::Request::HistoryAdd {
+                query: q.trim().to_owned(),
+            });
+        }
         typed += 1;
         suggestions.write().close();
         help.set(false);
@@ -537,7 +559,7 @@ pub fn App() -> Element {
         graph_page.set(Some(GraphAt(String::new())));
     };
 
-    let on_input = move |e: FormEvent| {
+    let mut on_input = move |e: FormEvent| {
         let value = e.value();
         draft.set(value.clone());
         typed += 1;
@@ -605,7 +627,7 @@ pub fn App() -> Element {
             }
         });
     };
-    let on_key = move |e: KeyboardEvent| {
+    let mut on_key = move |e: KeyboardEvent| {
         let nav = match e.key() {
             Key::ArrowDown => Nav::Down,
             Key::ArrowUp => Nav::Up,
@@ -774,14 +796,44 @@ pub fn App() -> Element {
                             spellcheck: false,
                             placeholder: "Search Freenet",
                             value: "{draft}",
-                            oninput: on_input,
-                            onkeydown: on_key,
-                            onblur: move |_| suggestions.write().close(),
+                            oninput: move |e: FormEvent| {
+                                history_open.set(false);
+                                on_input(e)
+                            },
+                            onkeydown: move |e: KeyboardEvent| {
+                                if e.key() == Key::Escape {
+                                    history_open.set(false);
+                                }
+                                on_key(e)
+                            },
+                            onclick: move |_| history_open.set(true),
+                            onblur: move |_| {
+                                suggestions.write().close();
+                                history_open.set(false);
+                            },
                             onmounted: move |e| async move {
                                 let _ = e.set_focus(true).await;
                             },
                         }
                         SuggestionList { suggestions: suggestions(), choose }
+                        if history_open() && draft.read().is_empty() && !history.read().is_empty()
+                            && !suggestions.read().is_open()
+                        {
+                            HistoryList {
+                                items: history(),
+                                choose: move |q: String| {
+                                    draft.set(q.clone());
+                                    run(q);
+                                },
+                                remove: move |q: String| {
+                                    ask_history.call(clover_settings::Request::HistoryRemove { query: q })
+                                },
+                                clear: move |_| {
+                                    history_open.set(false);
+                                    ask_history.call(clover_settings::Request::HistoryClear)
+                                },
+                            }
+                        }
                         if let Some(err) = suggest_error() {
                             div { class: "suggest-error", role: "status", "Suggestions unavailable. {err}" }
                         }
@@ -890,9 +942,13 @@ pub fn App() -> Element {
                         spawn(async move {
                             let r = node.setting(clover_settings::Request::Export).await;
                             settings_note.set(Some(match r {
-                                Ok(clover_settings::Response::Exported { entries }) => {
-                                    match download("clover-search-settings.json", &settings::export_file(&entries)) {
-                                        Ok(()) => format!("Exported {} settings.", entries.len()),
+                                Ok(clover_settings::Response::Exported { entries, history }) => {
+                                    match download("clover-search-settings.json", &settings::export_file(&entries, &history)) {
+                                        Ok(()) => format!(
+                                            "Exported {} settings and {} searches.",
+                                            entries.len(),
+                                            history.len()
+                                        ),
                                         Err(e) => format!("Export failed: {e}"),
                                     }
                                 }
@@ -904,18 +960,27 @@ pub fn App() -> Element {
                     on_import: move |text: String| {
                         let node = import_node.clone();
                         spawn(async move {
-                            let entries = match settings::import_file(&text) {
+                            let (entries, imported) = match settings::import_file(&text) {
                                 Ok(e) => e,
                                 Err(e) => {
                                     settings_note.set(Some(format!("Import failed: {e}")));
                                     return;
                                 }
                             };
-                            let req = clover_settings::Request::Import { entries: entries.clone() };
+                            let n = imported.len();
+                            let req = clover_settings::Request::Import {
+                                entries: entries.clone(),
+                                history: imported,
+                            };
                             settings_note.set(Some(match node.setting(req).await {
                                 Ok(_) => {
                                     apply_settings(&entries, true);
-                                    format!("Imported {} settings.", entries.len())
+                                    if let Ok(clover_settings::Response::History { items }) =
+                                        node.setting(clover_settings::Request::HistoryGet).await
+                                    {
+                                        history.set(items);
+                                    }
+                                    format!("Imported {} settings and {n} searches.", entries.len())
                                 }
                                 Err(e) => format!("Import failed: {e}"),
                             }));
@@ -1125,6 +1190,99 @@ pub(crate) fn Progress(bar: Bar, names: Vec<String>, loading: Option<&'static st
 /// The autocomplete listbox. Always rendered (the input's `aria-controls`
 /// names it), hidden while closed. Options are chosen by click; mousedown is
 /// cancelled so the input keeps focus and the list isn't closed by its blur.
+#[component]
+fn HistoryList(
+    items: Vec<String>,
+    choose: EventHandler<String>,
+    remove: EventHandler<String>,
+    clear: EventHandler<MouseEvent>,
+) -> Element {
+    // Mousedown is cancelled throughout so the field keeps focus and the list stays.
+    rsx! {
+        div { class: "suggestions history", onmousedown: move |e| e.prevent_default(),
+            h2 { class: "history-title", "Recent searches" }
+            ul {
+                for q in items.into_iter() {
+                    li { key: "{q}",
+                        button {
+                            class: "history-query",
+                            r#type: "button",
+                            onclick: {
+                                let q = q.clone();
+                                move |_| choose.call(q.clone())
+                            },
+                            "{q}"
+                        }
+                        button {
+                            class: "history-remove",
+                            r#type: "button",
+                            title: "Remove from history",
+                            aria_label: "Remove “{q}” from history",
+                            onclick: {
+                                let q = q.clone();
+                                move |_| remove.call(q.clone())
+                            },
+                            "×"
+                        }
+                    }
+                }
+            }
+            div { class: "history-foot",
+                small { "Search history is local to your node" }
+                button { class: "link-button", r#type: "button", onclick: move |e| clear.call(e), "Clear history" }
+            }
+        }
+    }
+}
+
+/// The saved settings and search history. When the current delegate holds nothing,
+/// the newest earlier generation that holds something is copied into it, once
+/// (as River does, `settings::LEGACY_DELEGATES`).
+async fn load_settings(node: &Node) -> Result<(clover_settings::Entries, Vec<String>), String> {
+    use clover_settings::{Request, Response};
+    let (entries, history) = match node.setting(Request::Export).await? {
+        Response::Exported { entries, history } => (entries, history),
+        r => return Err(format!("unexpected answer {r:?}")),
+    };
+    if !entries.is_empty() || !history.is_empty() {
+        return Ok((entries, history));
+    }
+    let mut found = (entries, history);
+    for key in settings::legacy_keys() {
+        match node.legacy_setting(&key, Request::Export).await {
+            Ok(Response::Exported { entries, history })
+                if !entries.is_empty() || !history.is_empty() =>
+            {
+                node.setting(Request::Import {
+                    entries: entries.clone(),
+                    history: history.clone(),
+                })
+                .await?;
+                web_sys::console::info_1(
+                    &format!(
+                        "settings: copied {} settings and {} searches from delegate {key}",
+                        entries.len(),
+                        history.len()
+                    )
+                    .into(),
+                );
+                found = (entries, history);
+                break;
+            }
+            Ok(_) => {}
+            // Not on this node (never used, or removed): nothing to copy.
+            Err(e) => web_sys::console::info_1(&format!("settings: delegate {key}: {e}").into()),
+        }
+    }
+    // Not empty any more: the search is not repeated.
+    node.setting(Request::Set {
+        key: settings::MIGRATED.into(),
+        value: Some("1".into()),
+    })
+    .await?;
+    Ok(found)
+}
+
 #[component]
 fn SuggestionList(suggestions: Suggestions, choose: EventHandler<String>) -> Element {
     let open = suggestions.is_open();

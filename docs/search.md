@@ -92,6 +92,10 @@ that visit without changing your saved settings. Right of **Top sites**, a dot s
 the connection to your node: green **Connected**, red **Connecting...** or
 **Disconnected** (it reconnects by itself).
 
+Your searches are remembered on your node too (the last 20). Click the empty
+search field to see them: click one to search again, **×** removes it, **Clear
+history** removes them all. Export and Import include them.
+
 ### NSFW
 
 Posts their authors mark not safe for work (Radica's NSFW flag), and everything on

@@ -69,6 +69,7 @@ type StatusFn = Box<dyn Fn(bool)>;
 type SettingReply = oneshot::Sender<Result<SettingResponse, String>>;
 
 static SETTINGS_KEY: LazyLock<DelegateKey> = LazyLock::new(crate::settings::delegate_key);
+static LEGACY_KEYS: LazyLock<Vec<DelegateKey>> = LazyLock::new(crate::settings::legacy_keys);
 
 #[derive(Default)]
 struct Shared {
@@ -116,6 +117,11 @@ impl Shared {
                 }));
             }
         }
+        self.fail_settings(reason);
+    }
+
+    /// Fail every settings request waiting (and the delegate's registration).
+    fn fail_settings(&self, reason: &str) {
         for (_, replies) in self.settings.borrow_mut().drain() {
             for reply in replies {
                 let _ = reply.send(Err(reason.to_owned()));
@@ -156,7 +162,9 @@ impl Shared {
                     &instance_id,
                     Err(Failure::transient("not found on the network")),
                 ),
-            Ok(HostResponse::DelegateResponse { key, values }) if key == *SETTINGS_KEY => {
+            Ok(HostResponse::DelegateResponse { key, values })
+                if key == *SETTINGS_KEY || LEGACY_KEYS.contains(&key) =>
+            {
                 // The registration's answer carries no values (as in River).
                 if values.is_empty()
                     && let Some(ack) = self.register_ack.borrow_mut().take()
@@ -178,6 +186,10 @@ impl Shared {
                     key,
                     cause,
                 })) => self.answer(key.id(), Err(Failure::transient(cause.to_string()))),
+                // Only settings talk to delegates (a legacy one may be gone).
+                ErrorKind::RequestError(RequestError::DelegateError(d)) => {
+                    self.fail_settings(&format!("the node reported: {d}"))
+                }
                 // Not tied to one contract: every waiting GET is affected.
                 _ => {
                     let e = e.to_string();
@@ -285,6 +297,36 @@ impl Node {
                     }
                 }
             }
+            self.send_setting(&mut api, SETTINGS_KEY.clone(), &req, tx)
+                .await?;
+        }
+        Self::setting_answer(rx).await
+    }
+
+    /// Ask an earlier generation of the settings delegate (`settings::LEGACY_DELEGATES`),
+    /// as the node still holds it from when it was current; an error if it does not.
+    pub async fn legacy_setting(
+        &self,
+        key: &DelegateKey,
+        req: SettingRequest,
+    ) -> Result<SettingResponse, String> {
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut api = self.api.lock().await;
+            self.ensure_connected(&mut api).await?;
+            self.send_setting(&mut api, key.clone(), &req, tx).await?;
+        }
+        Self::setting_answer(rx).await
+    }
+
+    async fn send_setting(
+        &self,
+        api: &mut Option<WebApi>,
+        delegate: DelegateKey,
+        req: &SettingRequest,
+        tx: SettingReply,
+    ) -> Result<(), String> {
+        {
             let key = req.key().to_owned();
             self.shared
                 .settings
@@ -293,17 +335,23 @@ impl Node {
                 .or_default()
                 .push(tx);
             let msg = ClientRequest::DelegateOp(DelegateRequest::ApplicationMessages {
-                key: SETTINGS_KEY.clone(),
+                key: delegate,
                 params: Parameters::from(Vec::<u8>::new()),
                 inbound: vec![InboundDelegateMsg::ApplicationMessage(
                     ApplicationMessage::new(req.to_bytes()),
                 )],
             });
-            if let Err(e) = self.send(&mut api, msg).await {
+            if let Err(e) = self.send(api, msg).await {
                 self.shared.settings.borrow_mut().remove(req.key());
                 return Err(e);
             }
         }
+        Ok(())
+    }
+
+    async fn setting_answer(
+        rx: oneshot::Receiver<Result<SettingResponse, String>>,
+    ) -> Result<SettingResponse, String> {
         match select(rx, Box::pin(sleep(DELEGATE_TIMEOUT_MS))).await {
             Either::Left((Ok(Ok(SettingResponse::Failed { error, .. })), _)) => Err(error),
             Either::Left((Ok(result), _)) => result,

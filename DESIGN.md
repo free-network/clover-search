@@ -1045,6 +1045,25 @@ Stored: `idx` (the trust list), `nsfw`, `side`. On load they are added to the UR
 where it has no `idx=` / `nsfw=1` of its own (a link's settings apply to its visit);
 they are saved only when the user changes a setting, never from a link.
 
+**Delegate generations.** Earlier delegates are listed in `settings::LEGACY_DELEGATES`
+(code hash and key, newest first; append the outgoing one before rebuilding, never
+remove one), like River's `legacy_delegates.toml`. When the current delegate's `Export`
+comes back empty, the UI asks each legacy delegate (the node still holds it from when it
+was current; one it does not hold answers an error and is skipped) and `Import`s the
+newest non-empty answer into the current one, then sets `migrated` so the search runs
+once.
+
+### Search history
+
+The settings delegate also keeps the search history, per web app, under
+`<origin>\0history`: `HistoryAdd` (a query goes first, moved there if already in,
+at most 20, blank ones ignored), `HistoryRemove` (one query), `HistoryClear` and
+`HistoryGet`, each answered with the whole list. `Export` carries it and `Import`
+adds it after the current history, so the export file has `history` next to
+`settings`. Every search records its query; clicking the empty search field shows the
+list ("Recent searches") with a × per query, "Clear history", and the note "Search
+history is local to your node".
+
 ### Node connection
 
 The UI connects on load and, whenever the connection is lost, reconnects in the
@@ -1636,6 +1655,12 @@ previewed file gives it.
 the index and browsable on its own page, centred on one contract with its neighbours
 drawn around it and listed (not the whole graph at once); results get a "Graph" link.
 Only crawled contracts are in it (§6 "Link graph").
+
+**Search history and delegate generations (2026-12-02, user request).** The settings
+delegate keeps up to 20 searches (newest first, a repeat moves to the front), exported
+and imported with the settings, shown under the empty search field with a note that it
+stays on the user's node. Delegate rebuilds carry data over from earlier generations as
+River does (§6 "Settings", "Search history").
 
 ## 12. Index v6 (as implemented, user decision 2026-11-30)
 

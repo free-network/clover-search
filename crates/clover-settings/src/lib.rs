@@ -2,6 +2,9 @@
 //! in the node's delegate secret storage, like River's chat delegate. Keys are
 //! partitioned by the calling web app, so only the clover-search UI reads its own.
 //!
+//! It also keeps the search history: up to [`MAX_HISTORY`] queries, newest first, local
+//! to the node (DESIGN §6 "Search history").
+//!
 //! The UI embeds the built wasm (`delegate.wasm`, committed): a delegate's key is the
 //! hash of its code, so a rebuild would be a new delegate with empty storage. Rebuild
 //! only on purpose, with `scripts/build-settings-delegate.sh`.
@@ -30,26 +33,64 @@ pub enum Request {
     },
     /// Every key and value, e.g. to move them to another node or delegate version.
     Export,
-    /// Store all of `entries` (other keys stay).
+    /// Store all of `entries` (other keys stay), and add `history` after the current
+    /// history.
     Import {
         entries: Entries,
+        #[serde(default)]
+        history: Vec<String>,
     },
+    /// The search history, newest first.
+    HistoryGet,
+    /// Put `query` first (moved there if it is already in), keeping [`MAX_HISTORY`].
+    HistoryAdd {
+        query: String,
+    },
+    /// Remove `query` from the history.
+    HistoryRemove {
+        query: String,
+    },
+    HistoryClear,
 }
+
+/// Queries the history keeps.
+pub const MAX_HISTORY: usize = 20;
 
 /// What the delegate answers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Response {
-    Value { key: String, value: Option<String> },
-    Stored { key: String },
-    Exported { entries: Entries },
-    Imported { count: usize },
-    Failed { key: String, error: String },
+    Value {
+        key: String,
+        value: Option<String>,
+    },
+    Stored {
+        key: String,
+    },
+    Exported {
+        entries: Entries,
+        /// Absent from a delegate that predates the history.
+        #[serde(default)]
+        history: Vec<String>,
+    },
+    /// The history after the request, newest first.
+    History {
+        items: Vec<String>,
+    },
+    Imported {
+        count: usize,
+    },
+    Failed {
+        key: String,
+        error: String,
+    },
 }
 
 /// The correlation key of [`Request::Export`] and [`Request::Import`] (setting keys
 /// can't hold a NUL from the UI).
 pub const EXPORT_KEY: &str = "\0export";
 pub const IMPORT_KEY: &str = "\0import";
+/// The correlation key of every history request.
+pub const HISTORY_KEY: &str = "\0history";
 
 impl Request {
     /// What the answer is matched by.
@@ -58,6 +99,10 @@ impl Request {
             Self::Get { key } | Self::Set { key, .. } => key,
             Self::Export => EXPORT_KEY,
             Self::Import { .. } => IMPORT_KEY,
+            Self::HistoryGet
+            | Self::HistoryAdd { .. }
+            | Self::HistoryRemove { .. }
+            | Self::HistoryClear => HISTORY_KEY,
         }
     }
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -71,6 +116,7 @@ impl Response {
             Self::Value { key, .. } | Self::Stored { key } | Self::Failed { key, .. } => key,
             Self::Exported { .. } => EXPORT_KEY,
             Self::Imported { .. } => IMPORT_KEY,
+            Self::History { .. } => HISTORY_KEY,
         }
     }
     pub fn from_bytes(b: &[u8]) -> Result<Self, String> {
@@ -116,6 +162,32 @@ pub fn handle(store: &mut impl Store, origin: &str, req: Request) -> Response {
             &serde_json::to_vec(index).expect("keys serialize"),
         )
     };
+    let history_key = format!("{origin}\0history").into_bytes();
+    let history: Vec<String> = store
+        .get(&history_key)
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    // `items`, newest first, each once, at most MAX_HISTORY, stored; the answer.
+    let save_history = |store: &mut dyn Store, items: Vec<String>| {
+        let mut seen = BTreeSet::new();
+        let items: Vec<String> = items
+            .into_iter()
+            .map(|q| q.trim().to_owned())
+            .filter(|q| !q.is_empty() && seen.insert(q.clone()))
+            .take(MAX_HISTORY)
+            .collect();
+        let ok = if items.is_empty() {
+            store.remove(&history_key);
+            true
+        } else {
+            store.set(&history_key, &serde_json::to_vec(&items).expect("strings"))
+        };
+        if ok {
+            Response::History { items }
+        } else {
+            failed(HISTORY_KEY)
+        }
+    };
     match req {
         Request::Get { key } => {
             let value = store
@@ -142,6 +214,7 @@ pub fn handle(store: &mut impl Store, origin: &str, req: Request) -> Response {
             Response::Stored { key }
         }
         Request::Export => Response::Exported {
+            history,
             entries: index
                 .iter()
                 .filter_map(|k| {
@@ -150,7 +223,10 @@ pub fn handle(store: &mut impl Store, origin: &str, req: Request) -> Response {
                 })
                 .collect(),
         },
-        Request::Import { entries } => {
+        Request::Import {
+            entries,
+            history: imported,
+        } => {
             for (k, v) in &entries {
                 if !store.set(&stored(k), v.as_bytes()) {
                     return failed(k);
@@ -160,10 +236,25 @@ pub fn handle(store: &mut impl Store, origin: &str, req: Request) -> Response {
             if !save_index(store, &index) {
                 return failed(IMPORT_KEY);
             }
+            if !imported.is_empty() {
+                let merged = history.into_iter().chain(imported).collect();
+                if let Response::Failed { .. } = save_history(store, merged) {
+                    return failed(IMPORT_KEY);
+                }
+            }
             Response::Imported {
                 count: entries.len(),
             }
         }
+        Request::HistoryGet => Response::History { items: history },
+        Request::HistoryAdd { query } => {
+            save_history(store, std::iter::once(query).chain(history).collect())
+        }
+        Request::HistoryRemove { query } => save_history(
+            store,
+            history.into_iter().filter(|q| *q != query.trim()).collect(),
+        ),
+        Request::HistoryClear => save_history(store, vec![]),
     }
 }
 
@@ -273,7 +364,7 @@ mod tests {
                 value: Some("app".into()),
             },
         );
-        let Response::Exported { entries } = handle(&mut old, "A", Request::Export) else {
+        let Response::Exported { entries, .. } = handle(&mut old, "A", Request::Export) else {
             panic!()
         };
         let want: Entries = [("idx", "abc"), ("side", "1")]
@@ -283,13 +374,109 @@ mod tests {
 
         let mut new = Mem::default();
         assert_eq!(
-            handle(&mut new, "A", Request::Import { entries }),
+            handle(
+                &mut new,
+                "A",
+                Request::Import {
+                    entries,
+                    history: vec![]
+                }
+            ),
             Response::Imported { count: 2 }
         );
         assert_eq!(get(&mut new, "A", "side").as_deref(), Some("1"));
         assert_eq!(
             handle(&mut new, "A", Request::Export),
-            Response::Exported { entries: want }
+            Response::Exported {
+                entries: want,
+                history: vec![]
+            }
         );
+    }
+
+    fn history(s: &mut Mem, origin: &str, req: Request) -> Vec<String> {
+        match handle(s, origin, req) {
+            Response::History { items } => items,
+            r => panic!("{r:?}"),
+        }
+    }
+
+    #[test]
+    fn history_add_move_remove_clear_cap() {
+        let mut s = Mem::default();
+        let add = |q: &str| Request::HistoryAdd { query: q.into() };
+        history(&mut s, "A", add("cats"));
+        history(&mut s, "A", add("dogs"));
+        assert_eq!(
+            history(&mut s, "A", add(" cats ")),
+            ["cats", "dogs"],
+            "moved first"
+        );
+        assert_eq!(
+            history(&mut s, "A", add("  ")),
+            ["cats", "dogs"],
+            "blank ignored"
+        );
+        assert!(
+            history(&mut s, "B", Request::HistoryGet).is_empty(),
+            "per app"
+        );
+        assert_eq!(
+            history(
+                &mut s,
+                "A",
+                Request::HistoryRemove {
+                    query: "cats".into()
+                }
+            ),
+            ["dogs"]
+        );
+        for i in 0..30 {
+            history(&mut s, "A", add(&format!("q{i}")));
+        }
+        let h = history(&mut s, "A", Request::HistoryGet);
+        assert_eq!(h.len(), MAX_HISTORY);
+        assert_eq!((h[0].as_str(), h[19].as_str()), ("q29", "q10"));
+        assert!(history(&mut s, "A", Request::HistoryClear).is_empty());
+        assert!(history(&mut s, "A", Request::HistoryGet).is_empty());
+    }
+
+    #[test]
+    fn history_travels_with_export_and_import() {
+        let mut old = Mem::default();
+        history(&mut old, "A", Request::HistoryAdd { query: "a".into() });
+        history(&mut old, "A", Request::HistoryAdd { query: "b".into() });
+        let Response::Exported {
+            entries,
+            history: h,
+        } = handle(&mut old, "A", Request::Export)
+        else {
+            panic!()
+        };
+        assert_eq!(h, ["b", "a"]);
+        let mut new = Mem::default();
+        history(&mut new, "A", Request::HistoryAdd { query: "a".into() });
+        history(&mut new, "A", Request::HistoryAdd { query: "c".into() });
+        handle(
+            &mut new,
+            "A",
+            Request::Import {
+                entries,
+                history: h,
+            },
+        );
+        assert_eq!(
+            history(&mut new, "A", Request::HistoryGet),
+            ["c", "a", "b"],
+            "current first, then the imported ones not already in"
+        );
+        // An older delegate's export has no history.
+        let old_answer = r#"{"Exported":{"entries":{"side":"1"}}}"#;
+        let Response::Exported { history, .. } =
+            Response::from_bytes(old_answer.as_bytes()).unwrap()
+        else {
+            panic!()
+        };
+        assert!(history.is_empty());
     }
 }
