@@ -29,6 +29,10 @@ use super::{Discovered, Doc, DocKind, Extracted};
 /// The Radica web app; profiles and posts link into it.
 pub const WEBAPP_ID: &str = "Ex88TLL48HQPA6CuYQuhc2zKFjcEdUeHbreNBrfVL2Sw";
 
+/// Radica's heavy files (its stock GIFs) live in a web container of their own
+/// (`ui/freenet-assets.json` `key`, `ui/src/heavyAssets.ts`).
+pub const ASSETS_ID: &str = "2WZYMmNt4TfwVG9y7hsMSTenLgTdwYpQKDXg3fT7KC3t";
+
 /// The app path every feed and log is bound to (`ui/src/whoiam.ts` `RADICA_APP_PATH`).
 const APP_PATH: &str = "/v1/contract/web/Ex88TLL48HQPA6CuYQuhc2zKFjcEdUeHbreNBrfVL2Sw/";
 
@@ -250,7 +254,7 @@ fn comment_reply(text: &str) -> (&str, Option<&str>) {
 
 /// Text with its Markdown images (`![alt](src)`) taken out, and what they show as
 /// attachments: a `radica-media:` ref as its media contract, a `data:` image or an
-/// `http(s)` URL as it is, a path into Radica's app (its GIFs, `./gifs/…`) as
+/// `http(s)` URL as it is, a path into Radica's app as
 /// `freenet:<app>/<path>`. Other sources are dropped.
 fn embedded_images(text: &str) -> (String, Vec<String>) {
     let mut out = String::with_capacity(text.len());
@@ -283,10 +287,14 @@ fn embedded_images(text: &str) -> (String, Vec<String>) {
         {
             Some(src.to_owned())
         } else if !src.contains(':') {
-            Some(format!(
-                "freenet:{WEBAPP_ID}/{}",
-                src.trim_start_matches("./").trim_start_matches('/')
-            ))
+            let path = src.trim_start_matches("./").trim_start_matches('/');
+            // The stock GIFs are in the assets container, the rest in the app.
+            let container = if path.starts_with("gifs/") {
+                ASSETS_ID
+            } else {
+                WEBAPP_ID
+            };
+            Some(format!("freenet:{container}/{path}"))
         } else {
             None
         };
@@ -567,7 +575,7 @@ mod tests {
         assert_eq!(
             found,
             [
-                format!("freenet:{WEBAPP_ID}/gifs/applause-clap.gif"),
+                format!("freenet:{ASSETS_ID}/gifs/applause-clap.gif"),
                 media_ids(&format!("radica-media:{}", "ab".repeat(32)))[0].clone(),
                 "data:image/png;base64,AA".to_owned(),
             ]
