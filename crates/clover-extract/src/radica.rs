@@ -228,6 +228,26 @@ pub fn extract_log(id: &str, state: &[u8]) -> anyhow::Result<Extracted> {
     Ok(out)
 }
 
+/// A comment's text without its trailing `radica-reply:<author hex>:<comment id>` line
+/// (`ui/src/commentThread.ts`), and the comment key it answers.
+fn comment_reply(text: &str) -> (&str, Option<&str>) {
+    let trimmed = text.trim_end();
+    let (body, last) = trimmed.rsplit_once('\n').unwrap_or(("", trimmed));
+    match last.strip_prefix("radica-reply:") {
+        Some(key)
+            if key.split_once(':').is_some_and(|(a, id)| {
+                a.len() == 64
+                    && a.bytes().all(|b| b.is_ascii_hexdigit())
+                    && !id.is_empty()
+                    && !id.contains(char::is_whitespace)
+            }) =>
+        {
+            (body.trim_end(), Some(key))
+        }
+        _ => (text, None),
+    }
+}
+
 /// A caption without its article marker line.
 fn caption_text(caption: &str) -> String {
     caption
@@ -309,13 +329,19 @@ pub fn extract_feed(feed_id: &str, state: &[u8]) -> anyhow::Result<Extracted> {
         });
         media.extend(images);
         for (key, c) in &post.comments {
-            links.scan(c.text.as_bytes());
+            let (text, parent) = comment_reply(&c.text);
+            // A reply to a comment answers that comment, if the post still has it.
+            let reply_to = match parent {
+                Some(p) if post.comments.contains_key(p) => format!("comment/{}/{p}", post.id),
+                _ => format!("post/{}", post.id),
+            };
+            links.scan(text.as_bytes());
             commenters.insert(c.author.to_ascii_lowercase());
             docs.push(Doc {
                 item_key: format!("comment/{}/{key}", post.id),
                 kind: DocKind::Peep,
                 title: format!("Comment on {name}"),
-                text: c.text.clone(),
+                text: text.to_owned(),
                 link: link.clone(),
                 author: Some(c.author.to_ascii_lowercase()),
                 ts: Some(c.timestamp),
@@ -323,7 +349,7 @@ pub fn extract_feed(feed_id: &str, state: &[u8]) -> anyhow::Result<Extracted> {
                 nsfw: post.is_nsfw,
                 preview: None,
                 media: None,
-                reply_to: Some(format!("post/{}", post.id)),
+                reply_to: Some(reply_to),
                 attachments: Vec::new(),
             });
         }
@@ -451,6 +477,31 @@ mod tests {
                 imgs[1].clone()
             ]
         );
+    }
+
+    #[test]
+    fn replies_to_comments() {
+        let mut f = feed(ALICE);
+        let c2 = serde_json::json!({"id": "c2", "post_id": "p1", "author": ALICE,
+            "text": format!(">sure\nradica-reply:{BOB}:c1\n"), "timestamp": 7, "sig": "x"});
+        let c3 = serde_json::json!({"id": "c3", "post_id": "p1", "author": ALICE,
+            "text": format!("radica-reply:{BOB}:gone"), "timestamp": 8, "sig": "x"});
+        f["posts"]["p1"]["comments"][format!("{ALICE}:c2")] = c2;
+        f["posts"]["p1"]["comments"][format!("{ALICE}:c3")] = c3;
+        let id = feed_id(ALICE).unwrap();
+        let ex = extract_feed(&id, &serde_json::to_vec(&f).unwrap()).unwrap();
+        let doc = |k: String| ex.docs.iter().find(|d| d.item_key == k).unwrap();
+        let c2 = doc(format!("comment/p1/{ALICE}:c2"));
+        assert_eq!(c2.text, ">sure");
+        assert_eq!(c2.reply_to, Some(format!("comment/p1/{BOB}:c1")));
+        // Its parent is gone: it answers the post.
+        let c3 = doc(format!("comment/p1/{ALICE}:c3"));
+        assert_eq!(
+            (c3.text.as_str(), c3.reply_to.as_deref()),
+            ("", Some("post/p1"))
+        );
+        assert_eq!(super::comment_reply("no marker").1, None);
+        assert_eq!(super::comment_reply("x\nradica-reply:short:c1").1, None);
     }
 
     #[test]
