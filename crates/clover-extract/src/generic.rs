@@ -340,6 +340,8 @@ impl Collector {
             nsfw: false,
             preview: None,
             media: None,
+            reply_to: None,
+            attachments: Vec::new(),
         })
     }
 }

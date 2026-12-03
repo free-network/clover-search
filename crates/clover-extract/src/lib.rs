@@ -49,6 +49,12 @@ pub struct Doc {
     /// FreenetTube video, whose file is spread over Craftworks piece contracts).
     #[serde(default)]
     pub media: Option<Media>,
+    /// The `item_key` of the doc in the same contract this one answers (a comment's post).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
+    /// Every media contract the doc shows, in order (`preview` is the first).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<String>,
 }
 
 pub use clover_index::{DocKind, Media};

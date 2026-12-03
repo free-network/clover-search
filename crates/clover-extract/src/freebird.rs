@@ -526,6 +526,8 @@ pub fn extract_feed(
             nsfw: false,
             preview: None,
             media: None,
+            reply_to: None,
+            attachments: Vec::new(),
         });
     }
 
@@ -553,6 +555,8 @@ pub fn extract_feed(
             nsfw: false,
             preview: None,
             media: None,
+            reply_to: None,
+            attachments: Vec::new(),
         });
     }
     if bad > 0 {

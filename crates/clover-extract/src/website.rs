@@ -467,6 +467,8 @@ fn doc(contract_id: &str, path: &str, title: String, text: String, noindex: bool
         nsfw: false,
         preview: None,
         media: None,
+        reply_to: None,
+        attachments: Vec::new(),
     }
 }
 

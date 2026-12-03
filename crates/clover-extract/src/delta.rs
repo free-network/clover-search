@@ -244,6 +244,8 @@ pub fn extract_site(id: &str, code_hash: &str, state: &[u8]) -> Result<Extracted
             nsfw: false,
             preview: None,
             media: None,
+            reply_to: None,
+            attachments: Vec::new(),
         });
     }
     let mut ex = Extracted {

@@ -433,6 +433,8 @@ fn work(out: &mut Out, entry: &Entry, catalogs: &[String]) {
         nsfw: false,
         preview: None,
         media: None,
+        reply_to: None,
+        attachments: Vec::new(),
     });
 }
 
@@ -475,6 +477,8 @@ fn own(out: &mut Out, owner: PublicKey, store: &Store, catalogs: &[String]) {
             nsfw: false,
             preview: None,
             media: None,
+            reply_to: None,
+            attachments: Vec::new(),
         });
     }
     for list in Playlists::of(store).iter() {
@@ -500,6 +504,8 @@ fn own(out: &mut Out, owner: PublicKey, store: &Store, catalogs: &[String]) {
             nsfw: false,
             preview: None,
             media: None,
+            reply_to: None,
+            attachments: Vec::new(),
         });
     }
 }
@@ -560,6 +566,8 @@ fn discussion(
             nsfw: false,
             preview: None,
             media: None,
+            reply_to: None,
+            attachments: Vec::new(),
         });
     }
     Ok(())

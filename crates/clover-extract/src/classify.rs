@@ -85,7 +85,7 @@ pub const FREEBIRD_FEED_VERSION: u32 = 1;
 /// `freebird::extract_inbox`. Bump when this extractor's output changes.
 pub const FREEBIRD_INBOX_VERSION: u32 = 1;
 /// `radica::extract_feed`. Bump when this extractor's output changes.
-pub const RADICA_FEED_VERSION: u32 = 2;
+pub const RADICA_FEED_VERSION: u32 = 3;
 /// `radica::extract_log`. Bump when this extractor's output changes.
 pub const RADICA_LOG_VERSION: u32 = 1;
 /// Radica post images: no docs. Bump when this extractor's output changes.

@@ -107,6 +107,22 @@ fn media_ids(media_uri: &str) -> Vec<String> {
         .collect()
 }
 
+/// What a post or profile shows, in order: media contract ids, and the `data:` image URIs
+/// of older posts. Other refs (video, links) are left out.
+fn attachments(media_uri: &str) -> Vec<String> {
+    media_uri
+        .split(' ')
+        .filter_map(|u| {
+            if u.starts_with("data:image/") {
+                return Some(u.to_owned());
+            }
+            let h = u.strip_prefix(MEDIA_PREFIX)?;
+            let b = hex::decode(h).ok().filter(|b| b.len() == 32)?;
+            Some(instance_id(&MEDIA_B58, b))
+        })
+        .collect()
+}
+
 /// The `directory` log: every persona's hello.
 pub fn directory_id() -> String {
     log_id("directory")
@@ -129,6 +145,8 @@ struct Profile {
     display_name: String,
     #[serde(default)]
     bio: String,
+    #[serde(default)]
+    avatar_url: String,
 }
 
 #[derive(Deserialize)]
@@ -256,6 +274,8 @@ pub fn extract_feed(feed_id: &str, state: &[u8]) -> anyhow::Result<Extracted> {
             nsfw: false,
             preview: None,
             media: None,
+            reply_to: None,
+            attachments: attachments(&p.avatar_url),
         });
     }
     let mut commenters = BTreeSet::new();
@@ -284,6 +304,8 @@ pub fn extract_feed(feed_id: &str, state: &[u8]) -> anyhow::Result<Extracted> {
             nsfw: post.is_nsfw,
             preview: images.first().cloned(),
             media: None,
+            reply_to: None,
+            attachments: attachments(post.media_uri.as_deref().unwrap_or_default()),
         });
         media.extend(images);
         for (key, c) in &post.comments {
@@ -301,6 +323,8 @@ pub fn extract_feed(feed_id: &str, state: &[u8]) -> anyhow::Result<Extracted> {
                 nsfw: post.is_nsfw,
                 preview: None,
                 media: None,
+                reply_to: Some(format!("post/{}", post.id)),
+                attachments: Vec::new(),
             });
         }
     }
@@ -416,6 +440,17 @@ mod tests {
         assert_eq!(ex.docs[3].preview.as_ref(), Some(&imgs[0]));
         assert!(found.contains(&imgs[1].as_str()));
         assert_eq!(ex.docs[1].preview, None);
+        // Replies name their post; posts list every image, inline ones too.
+        assert_eq!(ex.docs[2].reply_to.as_deref(), Some("post/p1"));
+        assert_eq!(ex.docs[1].reply_to, None);
+        assert_eq!(
+            ex.docs[3].attachments,
+            [
+                imgs[0].clone(),
+                "data:image/png;base64,AAAA".into(),
+                imgs[1].clone()
+            ]
+        );
     }
 
     #[test]

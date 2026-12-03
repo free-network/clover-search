@@ -173,6 +173,8 @@ pub fn extract_album(id: &str, state: &[u8]) -> anyhow::Result<Extracted> {
             nsfw: false,
             preview: album.items.first().map(|i| i.key.clone()),
             media: None,
+            reply_to: None,
+            attachments: Vec::new(),
         }],
         ..links.into_extracted()
     };

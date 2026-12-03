@@ -182,6 +182,8 @@ pub fn extract_room(owner_vk: &[u8; 32], room_id: &str, state: &[u8]) -> Result<
         nsfw: false,
         preview: None,
         media: None,
+        reply_to: None,
+        attachments: Vec::new(),
     });
     Ok(ex)
 }

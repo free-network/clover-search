@@ -66,6 +66,8 @@ pub fn video_doc(contract_id: &str, path: &str, bytes: &[u8]) -> Option<Doc> {
         nsfw: false,
         preview: None,
         media: Some(Media::Video),
+        reply_to: None,
+        attachments: Vec::new(),
     })
 }
 
