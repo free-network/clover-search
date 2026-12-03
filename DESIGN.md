@@ -247,7 +247,7 @@ with no network GET. So adding an extractor (asocial, Delta, …) re-detects
 already-crawled contracts on the next run (user decision, 2026-11-30).
 
 How it is implemented:
-* The constants are in `classify.rs`: `CLASSIFY_VERSION` and one
+* The constants are in `clover-extract`'s `classify.rs`: `CLASSIFY_VERSION` and one
   `<KIND>_VERSION` per kind name (the three pointers, website, app-owned,
   the FreeNames registry and zone, the Freebird directory, feed and inbox,
   asocial store, River room, Atlas index, Delta site, unknown), each marked
@@ -1413,7 +1413,7 @@ Smaller choices made during implementation and accepted in bulk
 **Processor versions** (2026-11-30, approved by the user 2026-11-30; §3)
 * All versions start at 1; rows from before the migration have 0, so the
   first run after the upgrade re-does every contract once (offline).
-* The version constants live together in `classify.rs`, keyed by kind name,
+* The version constants live together in `clover-extract`'s `classify.rs`, keyed by kind name,
   not in each extractor module. Pointer kinds have versions too, but are
   re-processed every run regardless.
 * Only contracts with a processed row are checked. A stored contract without

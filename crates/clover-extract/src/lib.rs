@@ -5,6 +5,7 @@
 pub mod asocial;
 pub mod atlas;
 pub mod calliope;
+pub mod classify;
 pub mod craftworks;
 pub mod delta;
 pub mod freebird;

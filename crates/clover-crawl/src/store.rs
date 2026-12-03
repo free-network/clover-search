@@ -493,12 +493,7 @@ pub struct Source {
     pub confidence: Confidence,
 }
 
-/// The app a code hash is attributed to (see `app_code`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct App {
-    pub site_id: String,
-    pub label: String,
-}
+pub use clover_extract::classify::App;
 
 pub struct Store {
     conn: Connection,

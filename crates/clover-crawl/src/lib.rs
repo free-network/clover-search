@@ -4,7 +4,7 @@ pub use clover_extract::{self as extract, media};
 
 pub mod blobs;
 pub mod build;
-pub mod classify;
+pub use clover_extract::classify;
 pub mod crawl;
 pub mod node;
 pub mod publish;

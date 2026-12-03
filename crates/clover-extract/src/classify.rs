@@ -1,16 +1,23 @@
 //! Picks the extractor for a contract: pointer ids, then known code hashes, then state
-//! layout, then the app map (code shipped inside a known site's archive).
+//! layout, then the app map (code shipped inside a known site's archive). The crawler
+//! re-exports it as `clover_crawl::classify`.
 
 use std::sync::LazyLock;
 
 use anyhow::{Result, bail};
 
-use crate::extract::calliope::{self, CalliopeKind};
-use crate::extract::freebird::{self, FreebirdKind};
-use crate::extract::pixie::{self, PixieKind};
-use crate::extract::radica::{self, RadicaKind};
-use crate::extract::{asocial, atlas, delta, freenames, river, website};
-use crate::store::App;
+use crate::calliope::{self, CalliopeKind};
+use crate::freebird::{self, FreebirdKind};
+use crate::pixie::{self, PixieKind};
+use crate::radica::{self, RadicaKind};
+use crate::{asocial, atlas, delta, freenames, river, website};
+
+/// The app a code hash is attributed to (the crawler's app map, from `app_code`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct App {
+    pub site_id: String,
+    pub label: String,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Kind {
@@ -40,7 +47,7 @@ pub enum Kind {
     Unknown,
 }
 
-pub use clover_extract::kinds::*;
+pub use crate::kinds::*;
 
 /// Version of classification ([`classify`] and the code hashes it checks against). Bump
 /// when classification changes (a new kind, a new known code hash, a changed rule): every

@@ -364,7 +364,14 @@ fn build_then_query_locally() {
     );
     assert_eq!(report.n_buckets, 1);
     assert!(report.dictionary_trained);
-    for kind in ["head", "range", "passages", "dictionary", "top-sites", "graph"] {
+    for kind in [
+        "head",
+        "range",
+        "passages",
+        "dictionary",
+        "top-sites",
+        "graph",
+    ] {
         assert_eq!(report.chunks[kind].count, 1, "{kind}");
     }
     // Top sites: websites with enough indexed text, by PageRank. A ranks highest (B links
