@@ -52,7 +52,8 @@ pub struct Doc {
     /// The `item_key` of the doc in the same contract this one answers (a comment's post).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<String>,
-    /// Every media contract the doc shows, in order (`preview` is the first).
+    /// What the doc shows, in order: media contract ids, `data:` image URIs, and
+    /// links (`freenet:<id>/<path>`, `http(s)://…`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<String>,
 }

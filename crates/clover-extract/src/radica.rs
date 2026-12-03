@@ -248,6 +248,55 @@ fn comment_reply(text: &str) -> (&str, Option<&str>) {
     }
 }
 
+/// Text with its Markdown images (`![alt](src)`) taken out, and what they show as
+/// attachments: a `radica-media:` ref as its media contract, a `data:` image or an
+/// `http(s)` URL as it is, a path into Radica's app (its GIFs, `./gifs/…`) as
+/// `freenet:<app>/<path>`. Other sources are dropped.
+fn embedded_images(text: &str) -> (String, Vec<String>) {
+    let mut out = String::with_capacity(text.len());
+    let mut found = Vec::new();
+    let mut rest = text;
+    while let Some(i) = rest.find("![") {
+        let tail = &rest[i + 2..];
+        let parsed = tail.find("](").and_then(|close| {
+            let src_start = close + 2;
+            let src_len = tail[src_start..].find(')')?;
+            let src = &tail[src_start..src_start + src_len];
+            (!tail[..close].contains('\n') && !src.contains(char::is_whitespace))
+                .then_some((src, src_start + src_len + 1))
+        });
+        let Some((src, used)) = parsed else {
+            out.push_str(&rest[..i + 2]);
+            rest = tail;
+            continue;
+        };
+        out.push_str(&rest[..i]);
+        let hash = src
+            .strip_prefix(MEDIA_PREFIX)
+            .and_then(|h| hex::decode(h).ok())
+            .filter(|b| b.len() == 32);
+        let attachment = if let Some(b) = hash {
+            Some(instance_id(&MEDIA_B58, b))
+        } else if src.starts_with("data:image/")
+            || src.starts_with("https://")
+            || src.starts_with("http://")
+        {
+            Some(src.to_owned())
+        } else if !src.contains(':') {
+            Some(format!(
+                "freenet:{WEBAPP_ID}/{}",
+                src.trim_start_matches("./").trim_start_matches('/')
+            ))
+        } else {
+            None
+        };
+        found.extend(attachment);
+        rest = &tail[used..];
+    }
+    out.push_str(rest);
+    (out.trim().to_owned(), found)
+}
+
 /// A caption without its article marker line.
 fn caption_text(caption: &str) -> String {
     caption
@@ -306,7 +355,7 @@ pub fn extract_feed(feed_id: &str, state: &[u8]) -> anyhow::Result<Extracted> {
         }
         let images = media_ids(post.media_uri.as_deref().unwrap_or_default());
         let link = post_link(&pk, &post.id);
-        let mut text = caption_text(&post.caption);
+        let (mut text, embedded) = embedded_images(&caption_text(&post.caption));
         for extra in [&post.location, &post.event_date].into_iter().flatten() {
             text.push('\n');
             text.push_str(extra);
@@ -325,11 +374,15 @@ pub fn extract_feed(feed_id: &str, state: &[u8]) -> anyhow::Result<Extracted> {
             preview: images.first().cloned(),
             media: None,
             reply_to: None,
-            attachments: attachments(post.media_uri.as_deref().unwrap_or_default()),
+            attachments: attachments(post.media_uri.as_deref().unwrap_or_default())
+                .into_iter()
+                .chain(embedded)
+                .collect(),
         });
         media.extend(images);
         for (key, c) in &post.comments {
             let (text, parent) = comment_reply(&c.text);
+            let (text, embedded) = embedded_images(text);
             // A reply to a comment answers that comment, if the post still has it.
             let reply_to = match parent {
                 Some(p) if post.comments.contains_key(p) => format!("comment/{}/{p}", post.id),
@@ -341,7 +394,7 @@ pub fn extract_feed(feed_id: &str, state: &[u8]) -> anyhow::Result<Extracted> {
                 item_key: format!("comment/{}/{key}", post.id),
                 kind: DocKind::Peep,
                 title: format!("Comment on {name}"),
-                text: text.to_owned(),
+                text,
                 link: link.clone(),
                 author: Some(c.author.to_ascii_lowercase()),
                 ts: Some(c.timestamp),
@@ -350,7 +403,7 @@ pub fn extract_feed(feed_id: &str, state: &[u8]) -> anyhow::Result<Extracted> {
                 preview: None,
                 media: None,
                 reply_to: Some(reply_to),
-                attachments: Vec::new(),
+                attachments: embedded,
             });
         }
     }
@@ -502,6 +555,23 @@ mod tests {
         );
         assert_eq!(super::comment_reply("no marker").1, None);
         assert_eq!(super::comment_reply("x\nradica-reply:short:c1").1, None);
+    }
+
+    #[test]
+    fn images_in_text_become_attachments() {
+        let (text, found) = embedded_images(&format!(
+            "look ![gif](./gifs/applause-clap.gif) and ![image](radica-media:{}) ![x](data:image/png;base64,AA) ![y](javascript:x) !not [a](b)",
+            "ab".repeat(32)
+        ));
+        assert_eq!(text, "look  and    !not [a](b)");
+        assert_eq!(
+            found,
+            [
+                format!("freenet:{WEBAPP_ID}/gifs/applause-clap.gif"),
+                media_ids(&format!("radica-media:{}", "ab".repeat(32)))[0].clone(),
+                "data:image/png;base64,AA".to_owned(),
+            ]
+        );
     }
 
     #[test]
