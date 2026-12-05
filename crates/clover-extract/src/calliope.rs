@@ -312,6 +312,7 @@ pub fn extract_board(id: &str, slug: &str, state: &[u8]) -> anyhow::Result<Extra
                 preview: None,
                 media: None,
                 reply_to: None,
+                repost_of: None,
                 attachments: Vec::new(),
             });
         }
@@ -336,6 +337,7 @@ pub fn extract_board(id: &str, slug: &str, state: &[u8]) -> anyhow::Result<Extra
                     preview: None,
                     media: None,
                     reply_to: None,
+                    repost_of: None,
                     attachments: Vec::new(),
                 });
             }
@@ -393,6 +395,7 @@ pub fn extract_thread(id: &str, slug: &str, state: &[u8]) -> anyhow::Result<Extr
             preview: p.image.as_ref().map(|im| blob_id(&im.thumb)),
             media: None,
             reply_to: None,
+            repost_of: None,
             attachments: Vec::new(),
         });
     }

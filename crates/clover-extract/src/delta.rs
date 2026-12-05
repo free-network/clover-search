@@ -245,6 +245,7 @@ pub fn extract_site(id: &str, code_hash: &str, state: &[u8]) -> Result<Extracted
             preview: None,
             media: None,
             reply_to: None,
+            repost_of: None,
             attachments: Vec::new(),
         });
     }

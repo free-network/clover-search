@@ -174,6 +174,7 @@ pub fn extract_album(id: &str, state: &[u8]) -> anyhow::Result<Extracted> {
             preview: album.items.first().map(|i| i.key.clone()),
             media: None,
             reply_to: None,
+            repost_of: None,
             attachments: Vec::new(),
         }],
         ..links.into_extracted()

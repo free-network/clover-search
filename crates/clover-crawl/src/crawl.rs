@@ -1803,6 +1803,7 @@ mod tests {
             preview: None,
             media: None,
             reply_to: None,
+            repost_of: None,
             attachments: Vec::new(),
         }
     }

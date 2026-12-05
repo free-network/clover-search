@@ -468,6 +468,7 @@ fn doc(contract_id: &str, path: &str, title: String, text: String, noindex: bool
         preview: None,
         media: None,
         reply_to: None,
+        repost_of: None,
         attachments: Vec::new(),
     }
 }

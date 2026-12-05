@@ -11,6 +11,9 @@
 //! commit `da64dcc`) is crawled (user decision 2026-12-01): Radica's UI carries a persona's
 //! older feed forward to the current key when someone opens it.
 //!
+//! A repost is an ordinary post whose caption carries the shared post's permalink
+//! (`ui/src/repost.ts`): its doc names that post in `repost_of`, and its text is the rest.
+//!
 //! Signatures are not checked here: a feed is only read if its id is the feed id of the
 //! owner its state names, so the node validated it with Radica's contract, which checks
 //! every record.
@@ -125,6 +128,33 @@ fn attachments(media_uri: &str) -> Vec<String> {
             Some(instance_id(&MEDIA_B58, b))
         })
         .collect()
+}
+
+/// A repost's permalink, as `ui/src/repost.ts` `LINK_RE` finds it: the first
+/// `…#post=<id>&author=<64 hex>` at the start of the caption or after whitespace.
+static REPOST: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(
+        r"(?:^|\s)(\S*#post=([A-Za-z0-9_-]{1,100})&author=([0-9a-f]{64}))(?:[^0-9a-f]|$)",
+    )
+    .expect("valid regex")
+});
+
+/// A caption that shares a post: its own words (`repostText`) and the shared post's
+/// author key and id.
+fn repost(caption: &str) -> Option<(String, &str, &str)> {
+    let c = REPOST.captures(caption)?;
+    let link = c.get(1)?;
+    let rest = format!("{}{}", &caption[..link.start()], &caption[link.end()..]);
+    let text = rest
+        .lines()
+        .map(|l| l.trim_end_matches([' ', '\t']))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some((
+        text.trim().to_owned(),
+        c.get(3)?.as_str(),
+        c.get(2)?.as_str(),
+    ))
 }
 
 /// The `directory` log: every persona's hello.
@@ -352,10 +382,12 @@ pub fn extract_feed(feed_id: &str, state: &[u8]) -> anyhow::Result<Extracted> {
             preview: None,
             media: None,
             reply_to: None,
+            repost_of: None,
             attachments: attachments(&p.avatar_url),
         });
     }
     let mut commenters = BTreeSet::new();
+    let mut shared_authors = BTreeSet::new();
     let mut media = Vec::new();
     for post in s.posts.values() {
         if s.deleted.contains_key(&post.id) {
@@ -363,7 +395,16 @@ pub fn extract_feed(feed_id: &str, state: &[u8]) -> anyhow::Result<Extracted> {
         }
         let images = media_ids(post.media_uri.as_deref().unwrap_or_default());
         let link = post_link(&pk, &post.id);
-        let (mut text, embedded) = embedded_images(&caption_text(&post.caption));
+        let caption = caption_text(&post.caption);
+        let (caption, repost_of) = match repost(&caption) {
+            Some((words, author, id)) => {
+                shared_authors.insert(author.to_owned());
+                let shared = self::feed_id(author).map(|f| format!("{f}/post/{id}"));
+                (words, shared)
+            }
+            None => (caption, None),
+        };
+        let (mut text, embedded) = embedded_images(&caption);
         for extra in [&post.location, &post.event_date].into_iter().flatten() {
             text.push('\n');
             text.push_str(extra);
@@ -382,6 +423,7 @@ pub fn extract_feed(feed_id: &str, state: &[u8]) -> anyhow::Result<Extracted> {
             preview: images.first().cloned(),
             media: None,
             reply_to: None,
+            repost_of,
             attachments: attachments(post.media_uri.as_deref().unwrap_or_default())
                 .into_iter()
                 .chain(embedded)
@@ -411,6 +453,7 @@ pub fn extract_feed(feed_id: &str, state: &[u8]) -> anyhow::Result<Extracted> {
                 preview: None,
                 media: None,
                 reply_to: Some(reply_to),
+                repost_of: None,
                 attachments: embedded,
             });
         }
@@ -430,7 +473,11 @@ pub fn extract_feed(feed_id: &str, state: &[u8]) -> anyhow::Result<Extracted> {
     add_feeds(
         &mut out,
         feed_id,
-        s.following.iter().chain(&commenters).map(String::as_str),
+        s.following
+            .iter()
+            .chain(&commenters)
+            .chain(&shared_authors)
+            .map(String::as_str),
     );
     Ok(out)
 }
@@ -580,6 +627,37 @@ mod tests {
                 "data:image/png;base64,AA".to_owned(),
             ]
         );
+    }
+
+    #[test]
+    fn reposts_name_the_shared_post() {
+        let mut f = feed(ALICE);
+        let shared = format!("/v1/contract/web/{WEBAPP_ID}/#post=post_1_ab-c&author={BOB}");
+        f["posts"]["p4"] = serde_json::json!({"id": "p4", "author": ALICE, "caption": shared, "timestamp": 9, "sig": "x"});
+        f["posts"]["p5"] = serde_json::json!({"id": "p5", "author": ALICE,
+            "caption": format!("so true  \n\n{shared}"), "timestamp": 10, "sig": "x"});
+        let id = feed_id(ALICE).unwrap();
+        let ex = extract_feed(&id, &serde_json::to_vec(&f).unwrap()).unwrap();
+        let doc = |k: &str| ex.docs.iter().find(|d| d.item_key == k).unwrap();
+        let target = Some(format!("{}/post/post_1_ab-c", feed_id(BOB).unwrap()));
+        assert_eq!(
+            (doc("post/p4").text.as_str(), &doc("post/p4").repost_of),
+            ("", &target)
+        );
+        assert_eq!(
+            (doc("post/p5").text.as_str(), &doc("post/p5").repost_of),
+            ("so true", &target)
+        );
+        assert_eq!(doc("post/p1").repost_of, None);
+        assert!(
+            ex.discovered
+                .iter()
+                .any(|d| Some(&d.id) == feed_id(BOB).as_ref())
+        );
+        // Not a permalink: a longer key, or one glued to a word.
+        assert!(repost(&format!("#post=x&author={BOB}0")).is_none());
+        assert!(repost(&format!("x#post=x&author={BOB}")).is_some());
+        assert!(repost(&format!("see{}", "#post=x&author=12")).is_none());
     }
 
     #[test]

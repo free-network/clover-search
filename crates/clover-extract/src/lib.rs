@@ -52,6 +52,10 @@ pub struct Doc {
     /// The `item_key` of the doc in the same contract this one answers (a comment's post).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<String>,
+    /// The doc this one shares (a repost), as `<contract id>/<item_key>`; its
+    /// own words, if any, are the `text`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repost_of: Option<String>,
     /// What the doc shows, in order: media contract ids, `data:` image URIs, and
     /// links (`freenet:<id>/<path>`, `http(s)://…`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

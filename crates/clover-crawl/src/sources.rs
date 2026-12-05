@@ -786,6 +786,7 @@ mod tests {
             preview: None,
             media: None,
             reply_to: None,
+            repost_of: None,
             attachments: Vec::new(),
         };
         let ids = store.assign_doc_ids(site, &["index.html".into()]).unwrap();

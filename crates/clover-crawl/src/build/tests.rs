@@ -42,6 +42,7 @@ fn doc(key: &str, title: &str, text: &str, author: Option<&str>) -> Doc {
         preview: None,
         media: None,
         reply_to: None,
+        repost_of: None,
         attachments: Vec::new(),
     }
 }

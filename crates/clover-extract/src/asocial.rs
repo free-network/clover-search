@@ -434,6 +434,7 @@ fn work(out: &mut Out, entry: &Entry, catalogs: &[String]) {
         preview: None,
         media: None,
         reply_to: None,
+        repost_of: None,
         attachments: Vec::new(),
     });
 }
@@ -478,6 +479,7 @@ fn own(out: &mut Out, owner: PublicKey, store: &Store, catalogs: &[String]) {
             preview: None,
             media: None,
             reply_to: None,
+            repost_of: None,
             attachments: Vec::new(),
         });
     }
@@ -505,6 +507,7 @@ fn own(out: &mut Out, owner: PublicKey, store: &Store, catalogs: &[String]) {
             preview: None,
             media: None,
             reply_to: None,
+            repost_of: None,
             attachments: Vec::new(),
         });
     }
@@ -567,6 +570,7 @@ fn discussion(
             preview: None,
             media: None,
             reply_to: None,
+            repost_of: None,
             attachments: Vec::new(),
         });
     }

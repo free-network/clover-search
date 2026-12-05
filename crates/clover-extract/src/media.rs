@@ -111,6 +111,7 @@ pub fn doc(id: &str, info: &MediaInfo, link: String) -> Doc {
         preview: Some(id.to_owned()),
         media: None,
         reply_to: None,
+        repost_of: None,
         attachments: Vec::new(),
     }
 }
