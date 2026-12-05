@@ -227,6 +227,12 @@ struct FeedState {
 #[derive(Deserialize)]
 struct Entry {
     author: String,
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    ts: u64,
+    #[serde(default)]
+    body: String,
 }
 
 #[derive(Deserialize)]
@@ -252,6 +258,48 @@ fn add_feeds<'a>(out: &mut Extracted, own_id: &str, authors: impl IntoIterator<I
             d.candidate = false;
         }
     }
+}
+
+/// The id of the log of post edits: Radica keeps a post as first published and applies
+/// the newest edit by its author from here (`foldPostEdits` in its `shared/roomFold.js`).
+pub fn post_edits_id() -> String {
+    log_id("post-edits")
+}
+
+/// Post edits by `(author hex, post id)`: the newest caption.
+pub type PostEdits = BTreeMap<(String, String), String>;
+
+/// The `post-edits` log state → the newest edit of each post (by time, then entry id).
+/// The log contract checks each entry's signature against its author, so an edit
+/// applies only to its signer's posts.
+pub fn post_edits(state: &[u8]) -> anyhow::Result<PostEdits> {
+    #[derive(Deserialize)]
+    struct Edit {
+        r#type: String,
+        post: String,
+        caption: String,
+    }
+    let s: LogState = serde_json::from_slice(state).context("decoding Radica log state")?;
+    let mut newest: BTreeMap<(String, String), (u64, &str, String)> = BTreeMap::new();
+    for (key, e) in &s.entries {
+        if *key != format!("{}:{}", e.author, e.id) {
+            continue;
+        }
+        let Ok(b) = serde_json::from_str::<Edit>(&e.body) else {
+            continue;
+        };
+        if b.r#type != "edit" || b.caption.chars().count() > 4000 {
+            continue;
+        }
+        let k = (e.author.to_ascii_lowercase(), b.post);
+        if newest
+            .get(&k)
+            .is_none_or(|(ts, id, _)| (e.ts, e.id.as_str()) >= (*ts, *id))
+        {
+            newest.insert(k, (e.ts, &e.id, b.caption));
+        }
+    }
+    Ok(newest.into_iter().map(|(k, (_, _, c))| (k, c)).collect())
 }
 
 /// Log state → each entry author's feed. Nothing is indexed.
@@ -349,6 +397,16 @@ fn caption_text(caption: &str) -> String {
 /// NSFW. `#noindex` in the bio marks every doc noindex. Follows and commenters give their
 /// feeds; captions, comments and the bio are scanned for links.
 pub fn extract_feed(feed_id: &str, state: &[u8]) -> anyhow::Result<Extracted> {
+    extract_feed_edited(feed_id, state, &PostEdits::new())
+}
+
+/// [`extract_feed`] with the posts' newest `edits` (from [`post_edits`]) in place of
+/// their captions.
+pub fn extract_feed_edited(
+    feed_id: &str,
+    state: &[u8],
+    edits: &PostEdits,
+) -> anyhow::Result<Extracted> {
     let s: FeedState = serde_json::from_slice(state).context("decoding Radica feed state")?;
     let pk = s.owner.to_ascii_lowercase();
     if self::feed_id(&pk).as_deref() != Some(feed_id) {
@@ -395,7 +453,8 @@ pub fn extract_feed(feed_id: &str, state: &[u8]) -> anyhow::Result<Extracted> {
         }
         let images = media_ids(post.media_uri.as_deref().unwrap_or_default());
         let link = post_link(&pk, &post.id);
-        let caption = caption_text(&post.caption);
+        let edited = edits.get(&(pk.clone(), post.id.clone()));
+        let caption = caption_text(edited.unwrap_or(&post.caption));
         let (caption, repost_of) = match repost(&caption) {
             Some((words, author, id)) => {
                 shared_authors.insert(author.to_owned());
@@ -658,6 +717,35 @@ mod tests {
         assert!(repost(&format!("#post=x&author={BOB}0")).is_none());
         assert!(repost(&format!("x#post=x&author={BOB}")).is_some());
         assert!(repost(&format!("see{}", "#post=x&author=12")).is_none());
+    }
+
+    #[test]
+    fn the_newest_edit_by_the_author_replaces_a_caption() {
+        let edit = |author: &str, id: &str, ts: u64, post: &str, caption: &str| {
+            let body =
+                serde_json::json!({"type": "edit", "post": post, "caption": caption}).to_string();
+            (
+                format!("{author}:{id}"),
+                serde_json::json!({"author": author, "id": id, "ts": ts, "body": body, "sig": "x"}),
+            )
+        };
+        let entries: serde_json::Map<_, _> = [
+            edit(ALICE, "e1", 5, "p1", "first edit"),
+            edit(ALICE, "e2", 6, "p1", "second edit"),
+            edit(BOB, "e3", 9, "p1", "not bob's post"),
+        ]
+        .into_iter()
+        .collect();
+        let mut state = serde_json::json!({"entries": entries});
+        // Filed under another author's key: ignored.
+        state["entries"][format!("{BOB}:e4")] = edit(ALICE, "e4", 9, "p1", "forged").1;
+        let edits = post_edits(&serde_json::to_vec(&state).unwrap()).unwrap();
+        let id = feed_id(ALICE).unwrap();
+        let f = serde_json::to_vec(&feed(ALICE)).unwrap();
+        let ex = extract_feed_edited(&id, &f, &edits).unwrap();
+        let p1 = ex.docs.iter().find(|d| d.item_key == "post/p1").unwrap();
+        assert_eq!(p1.text, "second edit");
+        assert_ne!(post_edits_id(), log_id("handles"));
     }
 
     #[test]
