@@ -825,10 +825,14 @@ impl<'a> Crawler<'a> {
         let id = due.id.as_str();
         let fetched = match result {
             Err(e) => return self.fail(&due, now, &format!("fetch failed: {e:#}")),
-            Ok(None) if matches!(due.status, Status::Candidate | Status::Dropped) => {
+            // A candidate promoted (linked) while it was fetched is a failure like any other.
+            Ok(None)
+                if matches!(due.status, Status::Candidate | Status::Dropped)
+                    && self.store.drop_candidate(id, now + DROPPED_RETRY)? =>
+            {
                 self.stats.dropped += 1;
                 info!(%id, "candidate not found; dropped, retried in a month");
-                return self.store.drop_candidate(id, now + DROPPED_RETRY);
+                return Ok(());
             }
             Ok(None) => return self.fail(&due, now, &"node could not find the contract"),
             Ok(Some(f)) => f,
@@ -2311,7 +2315,7 @@ mod tests {
             )
             .unwrap();
         let week = unix_now() + DROPPED_RETRY;
-        e.store.drop_candidate(&elsewhere, week).unwrap();
+        assert!(e.store.drop_candidate(&elsewhere, week).unwrap());
         for x in [&in_state, &in_code, &elsewhere] {
             assert_eq!(e.store.status(x).unwrap(), Some(Status::Dropped), "{x}");
         }

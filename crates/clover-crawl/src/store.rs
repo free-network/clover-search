@@ -817,16 +817,14 @@ impl Store {
 
     /// A candidate the node could not find: kept, and retried at `retry_at` (user decision:
     /// dropped candidates stay in the database indefinitely and are retried weekly).
-    pub fn drop_candidate(&self, id: &str, retry_at: i64) -> Result<()> {
+    /// `false` when it is no longer a candidate (promoted while it was being fetched).
+    pub fn drop_candidate(&self, id: &str, retry_at: i64) -> Result<bool> {
         let n = self.conn.execute(
             "UPDATE contracts SET status = 'dropped', next_fetch = ?2
              WHERE id = ?1 AND status IN ('candidate', 'dropped')",
             params![id, retry_at],
         )?;
-        if n != 1 {
-            bail!("{id} is not a candidate");
-        }
-        Ok(())
+        Ok(n == 1)
     }
 
     pub fn block_contract(&self, id: &str, reason: &str) -> Result<()> {
@@ -1870,7 +1868,7 @@ mod tests {
         assert_eq!(s.depth("B").unwrap(), Some(1));
         assert_eq!(s.status("Z").unwrap(), Some(Status::Candidate));
 
-        s.drop_candidate("Z", 50).unwrap();
+        assert!(s.drop_candidate("Z", 50).unwrap());
         assert_eq!(s.due(0, 10).unwrap().len(), 1);
         // Retried once its week is up, after everything else.
         let due: Vec<_> = s.due(60, 10).unwrap().into_iter().map(|d| d.id).collect();
@@ -1887,6 +1885,9 @@ mod tests {
         s.enqueue_unlinked("A", &[discovered("Z", false)], Revive::OnLinks)
             .unwrap();
         assert_eq!(s.status("Z").unwrap(), Some(Status::Pending));
+        // Promoted while being fetched: no longer droppable.
+        assert!(!s.drop_candidate("Z", 50).unwrap());
+        assert_eq!(s.status("Z").unwrap(), Some(Status::Pending));
 
         s.block_contract("B", "test").unwrap();
         let due: Vec<_> = s.due(0, 10).unwrap().into_iter().map(|d| d.id).collect();
@@ -1900,7 +1901,7 @@ mod tests {
         s.add_seed("A").unwrap();
         s.enqueue_unlinked("A", &[discovered("Z", true)], Revive::OnLinks)
             .unwrap();
-        s.drop_candidate("Z", 50).unwrap();
+        assert!(s.drop_candidate("Z", 50).unwrap());
         let z = [discovered("Z", true)];
         let done = s.enqueue_unlinked("A", &z, Revive::OnLinks).unwrap();
         assert_eq!(done, Enqueued::default());
