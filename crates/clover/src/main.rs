@@ -543,12 +543,11 @@ fn main() -> Result<()> {
     }
     // Before the runtime starts, so its threads inherit the hub. Reads SENTRY_DSN and
     // SENTRY_ENVIRONMENT; without SENTRY_DSN nothing is sent.
-    let _sentry = sentry::init(sentry::ClientOptions {
-        release: sentry::release_name!(),
-        traces_sample_rate: if cfg!(debug_assertions) { 1.0 } else { 0.1 },
-        enable_logs: true,
-        ..Default::default()
-    });
+    let _sentry = sentry::init(
+        sentry::ClientOptions::new()
+            .maybe_release(sentry::release_name!())
+            .traces_sample_rate(if cfg!(debug_assertions) { 1.0 } else { 0.1 }),
+    );
     {
         use sentry::integrations::tracing::{ErrorLayer, LogLayer, SpanLayer};
         use tracing_subscriber::filter::LevelFilter;

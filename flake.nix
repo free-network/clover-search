@@ -88,6 +88,7 @@
                       package = stub;
                       signingKeyFile = "/etc/clover-search/publisher.key";
                       environmentFile = "/etc/clover-search/env";
+                      sentryDsn = "https://k@o1.ingest.sentry.io/1";
                     };
                   }
                 ];
@@ -95,7 +96,7 @@
               names = [
                 "clover-search-crawl.service"
                 "clover-search-publish.service"
-                "clover-search-publish.timer"
+                "clover-search-build.timer"
                 "clover-search-seed.service"
                 "clover-search-sources.service"
                 "clover-search-sources.timer"
@@ -110,6 +111,7 @@
               grep -q 'Conflicts=clover-search-crawl.service' $out/clover-search-sources.service
               grep -q 'ExecStart=.*seed --grace 1d --refresh 10m' $out/clover-search-seed.service
               ! grep -q 'republish' $out/clover-search-publish.service
+              grep -q 'SENTRY_DSN=https://k@o1.ingest.sentry.io/1' $out/clover-search-crawl.service
             '';
         };
 

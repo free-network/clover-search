@@ -25,7 +25,14 @@ let
     WorkingDirectory = cfg.dataDir;
     NoNewPrivileges = true;
     PrivateTmp = true;
+    Environment = sentryEnv;
   };
+  sentryEnv = lib.optionals (cfg.sentryDsn != null) [
+    "SENTRY_DSN=${cfg.sentryDsn}"
+    "SENTRY_ENVIRONMENT=production"
+    # anyhow errors carry a backtrace only with this; Sentry shows it as the stack.
+    "RUST_LIB_BACKTRACE=1"
+  ];
 in
 {
   imports = [
@@ -118,6 +125,16 @@ in
         default = "1536M";
         description = "MemoryMax= of the renderer (Chromium included).";
       };
+    };
+
+    sentryDsn = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      example = "https://<key>@o<org>.ingest.de.sentry.io/<project>";
+      description = ''
+        SENTRY_DSN of every service: errors, panics, spans and logs go to Sentry
+        (environment `production`). Null sends nothing.
+      '';
     };
 
     environmentFile = mkOption {
@@ -230,7 +247,7 @@ in
         RestartSec = "60s";
         MemoryMax = cfg.render.memoryMax;
         # Chromium keeps its profile under $HOME.
-        Environment = [ "HOME=${cfg.dataDir}/render-home" ];
+        Environment = sentryEnv ++ [ "HOME=${cfg.dataDir}/render-home" ];
       };
     };
 
