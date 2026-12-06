@@ -38,7 +38,7 @@ pub const MANIFEST_SHARD: &str = "manifest";
 /// inline (no factor shards), tier A with titles and teasers; ordered term ranges for
 /// completion (no prefix shards); passage blocks compressed with a trained dictionary
 /// (no doc shards).
-pub const FORMAT_VERSION: u32 = 6;
+pub const FORMAT_VERSION: u32 = 7;
 
 /// Format version of a manifest that predates the `format_version` field.
 fn format_version_1() -> u32 {
@@ -420,7 +420,7 @@ impl Manifest {
     }
 }
 
-/// Ranking weights for `bm25 · (1 + alpha·pagerank) · freshness(kind, ts)`.
+/// Ranking weights for `bm25 · (1 + alpha·quality) · freshness(kind, ts)`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Weights {
     pub alpha: f32,
@@ -443,9 +443,8 @@ impl Default for Weights {
 pub struct DocInputs {
     /// Weighted doc length: the length BM25 normalizes `tf` by.
     pub dl: u32,
-    /// PageRank, normalized to the corpus maximum and log-quantized
-    /// ([`quantize_pagerank`]).
-    pub pagerank: u8,
+    /// Static quality: PageRank percentile and LLM relevancy ([`quantize_quality`]).
+    pub quality: u8,
     pub kind: DocKind,
     /// The doc's source app: an index into [`Manifest::apps`].
     pub app: Option<u16>,
@@ -603,7 +602,7 @@ pub struct Bound {
     pub min_dl: u32,
     /// Largest [`quantize_proxy`]`(`[`proxy`]`(tf, dl))` of the piece.
     pub max_proxy: u16,
-    pub max_pagerank: u8,
+    pub max_quality: u8,
     /// The newest `ts` when every doc of the piece is a peep with a timestamp (its
     /// freshness bounds theirs); `None` otherwise (freshness bound 1).
     pub fresh_ts: Option<u64>,
@@ -618,7 +617,7 @@ impl Bound {
             max_tf: 0,
             min_dl: u32::MAX,
             max_proxy: 0,
-            max_pagerank: 0,
+            max_quality: 0,
             fresh_ts: Some(0),
             max_impact: 0.0,
         };
@@ -627,7 +626,7 @@ impl Bound {
             b.max_tf = b.max_tf.max(p.tf);
             b.min_dl = b.min_dl.min(d.dl);
             b.max_proxy = b.max_proxy.max(quantize_proxy(proxy(p.tf, d.dl)));
-            b.max_pagerank = b.max_pagerank.max(d.pagerank);
+            b.max_quality = b.max_quality.max(d.quality);
             b.fresh_ts = match (b.fresh_ts, d.kind, d.ts) {
                 (Some(m), DocKind::Peep, Some(ts)) => Some(m.max(ts)),
                 _ => None,
@@ -686,13 +685,13 @@ impl Bound {
         generic.min(impact * 1.0001)
     }
 
-    /// An upper bound on `(1 + α·pagerank) · freshness` of the piece's docs at `now_ms`.
+    /// An upper bound on `(1 + α·quality) · freshness` of the piece's docs at `now_ms`.
     pub fn quality(&self, w: &Weights, now_ms: u64) -> f32 {
         let fresh = match self.fresh_ts {
             Some(ts) => freshness(DocKind::Peep, Some(ts), now_ms, w),
             None => 1.0,
         };
-        (1.0 + w.alpha * dequantize_pagerank(self.max_pagerank)) * fresh
+        (1.0 + w.alpha * dequantize_quality(self.max_quality)) * fresh
     }
 }
 
@@ -724,6 +723,8 @@ pub struct Display {
     pub link: String,
     pub title: String,
     pub teaser: String,
+    /// The LLM's title (DESIGN §6 "LLM summaries").
+    pub llm_title: Option<String>,
 }
 
 /// A bucket's head chunk.
@@ -762,7 +763,7 @@ mod doc_table {
         docs: Vec<u32>,
         dl: Vec<u32>,
         #[serde(with = "serde_bytes")]
-        pagerank: Vec<u8>,
+        quality: Vec<u8>,
         #[serde(with = "serde_bytes")]
         kind: Vec<u8>,
         app: Vec<u32>,
@@ -791,7 +792,7 @@ mod doc_table {
                 })
                 .collect(),
             dl: t.values().map(|d| d.dl).collect(),
-            pagerank: t.values().map(|d| d.pagerank).collect(),
+            quality: t.values().map(|d| d.quality).collect(),
             kind: t
                 .values()
                 .map(|d| {
@@ -835,7 +836,7 @@ mod doc_table {
         let n = w.docs.len();
         if [
             w.dl.len(),
-            w.pagerank.len(),
+            w.quality.len(),
             w.kind.len(),
             w.app.len(),
             w.ts.len(),
@@ -879,7 +880,7 @@ mod doc_table {
                 doc,
                 DocInputs {
                     dl: w.dl[i],
-                    pagerank: w.pagerank[i],
+                    quality: w.quality[i],
                     kind,
                     app,
                     ts: (w.ts[i] != 0).then_some(w.ts[i]),
@@ -906,6 +907,9 @@ mod display_table {
         links: Vec<String>,
         titles: Vec<String>,
         teasers: Vec<String>,
+        /// LLM titles, "" for none; empty when no doc has one.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        llm_titles: Vec<String>,
     }
 
     pub fn serialize<S: Serializer>(t: &BTreeMap<u32, Display>, s: S) -> Result<S::Ok, S::Error> {
@@ -914,6 +918,13 @@ mod display_table {
             links: t.values().map(|d| d.link.clone()).collect(),
             titles: t.values().map(|d| d.title.clone()).collect(),
             teasers: t.values().map(|d| d.teaser.clone()).collect(),
+            llm_titles: if t.values().any(|d| d.llm_title.is_some()) {
+                t.values()
+                    .map(|d| d.llm_title.clone().unwrap_or_default())
+                    .collect()
+            } else {
+                Vec::new()
+            },
         }
         .serialize(s)
     }
@@ -923,22 +934,29 @@ mod display_table {
     ) -> Result<BTreeMap<u32, Display>, D::Error> {
         let w = Wire::deserialize(d)?;
         let n = w.docs.len();
-        if w.links.len() != n || w.titles.len() != n || w.teasers.len() != n {
+        if w.links.len() != n
+            || w.titles.len() != n
+            || w.teasers.len() != n
+            || !(w.llm_titles.is_empty() || w.llm_titles.len() == n)
+        {
             return Err(serde::de::Error::custom(
                 "display table columns differ in length",
             ));
         }
+        let mut llm = w.llm_titles.into_iter();
         Ok(w.docs
             .into_iter()
             .zip(w.links)
             .zip(w.titles.into_iter().zip(w.teasers))
             .map(|((d, link), (title, teaser))| {
+                let llm_title = llm.next().filter(|t| !t.is_empty());
                 (
                     d,
                     Display {
                         link,
                         title,
                         teaser,
+                        llm_title,
                     },
                 )
             })
@@ -973,6 +991,20 @@ pub struct DocMeta {
     /// "Reader"). Optional: readers that predate it ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read: Option<ReadRef>,
+    /// The LLM's summary of the doc (DESIGN §6 "LLM summaries").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm: Option<Summary>,
+}
+
+/// An LLM's summary of a doc.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Summary {
+    /// At most 120 chars.
+    pub title: String,
+    /// At most 1200 chars.
+    pub description: String,
+    /// At most 10, each at most 20 chars, lowercase.
+    pub tags: Vec<String>,
 }
 
 /// The contract a doc was extracted from, how to extract it and which item it is.
@@ -1033,22 +1065,18 @@ impl PassageBlock {
     }
 }
 
-/// Log-scale PageRank quantization: 64 levels over six decades of the normalized
-/// PageRank (0 below 1e-6), coarse on purpose.
-pub fn quantize_pagerank(p: f32) -> u8 {
-    if p.is_nan() || p <= 1e-6 {
+/// Linear quantization of a doc's static quality in `[0, 1]` (DESIGN §4: half
+/// PageRank percentile, half LLM relevancy) to 256 levels.
+pub fn quantize_quality(q: f32) -> u8 {
+    if q.is_nan() {
         return 0;
     }
-    let x = (f64::from(p.min(1.0)).log10() + 6.0) / 6.0 * 62.0;
-    (1.0 + x.round()).clamp(1.0, 63.0) as u8
+    (q.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
-/// Inverse of [`quantize_pagerank`].
-pub fn dequantize_pagerank(q: u8) -> f32 {
-    if q == 0 {
-        return 0.0;
-    }
-    10f64.powf(f64::from(q.min(63) - 1) / 62.0 * 6.0 - 6.0) as f32
+/// Inverse of [`quantize_quality`].
+pub fn dequantize_quality(q: u8) -> f32 {
+    f32::from(q) / 255.0
 }
 
 /// Freshness factor: peeps decay with half-life `w.peep_half_life_ms` from `now_ms`;
@@ -1378,7 +1406,7 @@ pub(crate) mod tests {
         .unwrap_err();
         assert_eq!(
             err.to_string(),
-            "the index has format v5, this reader supports v6"
+            "the index has format v5, this reader supports v7"
         );
         assert!(matches!(
             decode_manifest(b"garbage"),
@@ -1391,7 +1419,7 @@ pub(crate) mod tests {
     fn chunks_roundtrip() {
         let inputs = DocInputs {
             dl: 10,
-            pagerank: quantize_pagerank(0.5),
+            quality: quantize_quality(0.5),
             kind: DocKind::Peep,
             app: Some(1),
             ts: Some(5),
@@ -1441,14 +1469,26 @@ pub(crate) mod tests {
                     },
                 ),
             ]),
-            display: BTreeMap::from([(
-                4,
-                Display {
-                    link: "freenet:x/".into(),
-                    title: "T".into(),
-                    teaser: "自由".into(),
-                },
-            )]),
+            display: BTreeMap::from([
+                (
+                    4,
+                    Display {
+                        link: "freenet:x/".into(),
+                        title: "T".into(),
+                        teaser: "自由".into(),
+                        llm_title: Some("Freedom".into()),
+                    },
+                ),
+                (
+                    9,
+                    Display {
+                        link: "freenet:y/".into(),
+                        title: "U".into(),
+                        teaser: String::new(),
+                        llm_title: None,
+                    },
+                ),
+            ]),
         };
         assert_eq!(decode::<HeadChunk>(&encode(&head)).unwrap(), head);
         let tier = TierChunk {
@@ -1487,6 +1527,11 @@ pub(crate) mod tests {
                         kind: "radica-feed".into(),
                         item: "post/1".into(),
                     }),
+                    llm: (i == 4).then(|| Summary {
+                        title: "Freenet contracts".into(),
+                        description: "About contracts and delegates.".into(),
+                        tags: vec!["freenet".into(), "contracts".into()],
+                    }),
                 },
                 first: 0,
                 passages: vec![format!(
@@ -1500,6 +1545,11 @@ pub(crate) mod tests {
         let samples: Vec<Vec<u8>> = (0..400).map(|i| to_cbor(&block(i))).collect();
         let dict = zstd::dict::from_samples(&samples, 4096).unwrap();
         let b = block(1234);
+        let summarized = block(4);
+        assert_eq!(
+            decode_with_dict::<PassageBlock>(&encode_with_dict(&summarized, &dict), &dict).unwrap(),
+            summarized
+        );
         let with = encode_with_dict(&b, &dict);
         let without = encode(&b);
         assert!(
@@ -1534,16 +1584,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn pagerank_is_log_quantized() {
-        assert_eq!(quantize_pagerank(0.0), 0);
-        assert_eq!(quantize_pagerank(1e-7), 0);
-        assert_eq!(quantize_pagerank(1.0), 63);
-        assert_eq!(dequantize_pagerank(63), 1.0);
-        for p in [1e-5f32, 1e-3, 0.02, 0.3, 0.9] {
-            let q = dequantize_pagerank(quantize_pagerank(p));
-            assert!((q / p - 1.0).abs() < 0.13, "{p} → {q}");
+    fn quality_is_linear() {
+        assert_eq!(quantize_quality(-1.0), 0);
+        assert_eq!(quantize_quality(f32::NAN), 0);
+        assert_eq!(quantize_quality(2.0), 255);
+        assert_eq!(dequantize_quality(255), 1.0);
+        for q in [0.0f32, 0.1, 0.5, 0.73, 1.0] {
+            assert!((dequantize_quality(quantize_quality(q)) - q).abs() <= 0.5 / 255.0 + 1e-6);
         }
-        assert!(quantize_pagerank(0.5) > quantize_pagerank(0.3));
     }
 
     #[test]
@@ -1559,7 +1607,7 @@ pub(crate) mod tests {
                     },
                     DocInputs {
                         dl: 5 + i * 13,
-                        pagerank: (i % 60) as u8,
+                        quality: (i * 4 % 256) as u8,
                         kind: if i % 2 == 0 {
                             DocKind::Peep
                         } else {
@@ -1586,7 +1634,7 @@ pub(crate) mod tests {
                 let s = bm25_tf(f32::from(p.tf), d.dl as f32, avgdl);
                 assert!(s <= ub + 1e-5, "{s} > {ub} at {avgdl}");
                 assert!(s <= b.tf_part(avgdl, Some(d.dl)) + 1e-5);
-                let q = (1.0 + dequantize_pagerank(d.pagerank))
+                let q = (1.0 + dequantize_quality(d.quality))
                     * freshness(d.kind, d.ts, 2_000_000, &w);
                 assert!(q <= b.quality(&w, 2_000_000) + 1e-6);
                 // The whole contribution, with the impact bound (now after the build).

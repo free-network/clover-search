@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use crate::format::{
     BlockDoc, BlockRef, BucketRef, ChunkHash, ChunkKind, Display, DocInputs, DocKind, DocMeta,
     FORMAT_VERSION, HeadChunk, Manifest, PassageBlock, Posting, RangeChunk, RangeRef, TierChunk,
-    Weights, bucket_of, encode, encode_with_dict, quantize_pagerank, to_cbor,
+    Weights, bucket_of, encode, encode_with_dict, quantize_quality, to_cbor,
 };
 use crate::layout::layout_bucket;
 use crate::passage::{split_passages, teaser};
@@ -34,8 +34,8 @@ pub fn train_dictionary(samples: &[Vec<u8>]) -> std::io::Result<Vec<u8>> {
 pub struct MiniDoc {
     pub title: String,
     pub text: String,
-    /// Normalized PageRank in `[0, 1]`.
-    pub pagerank: f32,
+    /// Static quality in `[0, 1]`.
+    pub quality: f32,
     pub kind: DocKind,
     pub ts: Option<u64>,
     /// Index into [`BUILTIN_APPS`].
@@ -44,11 +44,11 @@ pub struct MiniDoc {
 }
 
 impl MiniDoc {
-    pub fn page(text: &str, pagerank: f32) -> Self {
+    pub fn page(text: &str, quality: f32) -> Self {
         Self {
             title: String::new(),
             text: text.to_owned(),
-            pagerank,
+            quality,
             kind: DocKind::Page,
             ts: None,
             app: Some(0),
@@ -104,7 +104,7 @@ pub fn mini_build(docs: &[MiniDoc], n_buckets: u32, block_docs: usize, built_at:
         }
         let di = DocInputs {
             dl,
-            pagerank: quantize_pagerank(d.pagerank),
+            quality: quantize_quality(d.quality),
             kind: d.kind,
             app: d.app,
             ts: d.ts,
@@ -149,6 +149,7 @@ pub fn mini_build(docs: &[MiniDoc], n_buckets: u32, block_docs: usize, built_at:
                     aliases: vec![],
                     preview: None,
                     read: None,
+                    llm: None,
                 },
                 first: 0,
                 passages: passages[i].clone(),
@@ -209,6 +210,7 @@ pub fn mini_build(docs: &[MiniDoc], n_buckets: u32, block_docs: usize, built_at:
         link: docs[d as usize].link.clone(),
         title: docs[d as usize].title.clone(),
         teaser: teaser(&docs[d as usize].text),
+        llm_title: None,
     };
     let buckets: Vec<BucketRef> = by_bucket
         .into_values()

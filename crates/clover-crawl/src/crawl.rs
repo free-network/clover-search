@@ -2,7 +2,7 @@
 //! then process them: classify, extract, index. Processing is shared with
 //! `clover-search reprocess` ([`crate::reprocess`]), which runs it over the stored bytes.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::LazyLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -25,6 +25,7 @@ use crate::extract::{
     Alias, Discovered, Doc, Extracted, asocial, atlas, delta, freenames, generic, links, river,
     unknown, website,
 };
+use crate::llm::{self, LLM_VERSION, Llm};
 use crate::node::{Fetched, Node, is_unavailable};
 use crate::reprocess;
 use crate::seeds::{Seeds, parse_id};
@@ -41,6 +42,14 @@ const BACKOFF_BASE: i64 = 10 * 60;
 const BACKOFF_MAX: i64 = 7 * DAY;
 /// A candidate the node couldn't find is retried this often, indefinitely.
 const DROPPED_RETRY: i64 = 30 * DAY;
+/// LLM judgments queued per database query.
+const LLM_BATCH: usize = 200;
+/// How long the crawl waits before looking for docs to judge again after finding none.
+const LLM_IDLE_CHECK: Duration = Duration::from_secs(60);
+/// Failed LLM requests in a row that pause judging (a bad key, no credit, the API down)…
+const LLM_FAILURES_TO_PAUSE: u32 = 10;
+/// …for this long.
+const LLM_PAUSE: Duration = Duration::from_secs(15 * 60);
 
 static REGISTRY_ID: LazyLock<String> = LazyLock::new(freenames::registry_id);
 
@@ -138,6 +147,12 @@ pub struct Options {
     pub concurrency: usize,
     /// Read from `seeds.toml`; applied at the start of the run.
     pub seeds: Seeds,
+    /// Judges and summarizes the indexed docs (DESIGN.md §3 "LLM judgments"); none: off.
+    pub llm: Option<Llm>,
+    /// LLM requests at a time.
+    pub llm_concurrency: usize,
+    /// Send at most this many docs to the LLM.
+    pub max_judgments: Option<usize>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -152,6 +167,9 @@ pub struct Stats {
     pub redo_failed: usize,
     pub docs_indexed: usize,
     pub docs_removed: usize,
+    /// Content hashes the LLM judged, and judgments that failed.
+    pub judged: usize,
+    pub judge_failed: usize,
 }
 
 pub(crate) fn unix_now() -> i64 {
@@ -371,6 +389,11 @@ pub(crate) async fn crawl_with<F: Fetcher>(
     // Set when a fetch found the node unreachable: start nothing new, let the fetches in
     // flight finish, then wait for the node.
     let mut outage: Option<anyhow::Error> = None;
+    let mut judge = Judging {
+        left: opts.max_judgments,
+        ..Default::default()
+    };
+    let mut judging = FuturesUnordered::new();
 
     loop {
         if in_flight.is_empty()
@@ -403,24 +426,62 @@ pub(crate) async fn crawl_with<F: Fetcher>(
                 });
             }
         }
+        if let Some(model) = &opts.llm {
+            // A `--once` run waits for unjudged docs only: docs judged by an older
+            // version are re-judged while it fetches anyway.
+            let stale = !opts.once || !in_flight.is_empty();
+            while judging.len() < opts.llm_concurrency {
+                let Some((hash, text)) = c.next_to_judge(&mut judge, stale)? else {
+                    break;
+                };
+                judging.push(async move {
+                    let result = model.judge(&text).await;
+                    (hash, result)
+                });
+            }
+        }
 
-        let Some((due, result)) = in_flight.next().await else {
-            if outage.is_some() {
+        enum Event<A, B> {
+            Fetched(A),
+            Judged(B),
+            Idle,
+        }
+        let event = tokio::select! {
+            Some(x) = in_flight.next(), if !in_flight.is_empty() => Event::Fetched(x),
+            Some(x) = judging.next(), if !judging.is_empty() => Event::Judged(x),
+            else => Event::Idle,
+        };
+        let (due, result) = match event {
+            Event::Fetched(x) => x,
+            Event::Judged((hash, result)) => {
+                c.judged(&mut judge, &hash, result)?;
                 continue;
             }
-            if !budget_left(started) || opts.once {
-                break;
+            Event::Idle => {
+                if outage.is_some() {
+                    continue;
+                }
+                // Docs the last fetches gave may wait for a judgment.
+                if opts.llm.is_some() && judge.recheck() {
+                    continue;
+                }
+                if !budget_left(started) || opts.once {
+                    break;
+                }
+                let Some(at) = c.store.next_due_at()? else {
+                    bail!("the frontier is empty; add seeds first");
+                };
+                let due_in = Duration::from_secs((at - unix_now()).max(0) as u64);
+                let mut wait = due_in
+                    .min(next_refresh.saturating_duration_since(Instant::now()))
+                    .min(next_render_check.saturating_duration_since(Instant::now()));
+                if opts.llm.is_some() {
+                    wait = wait.min(judge.wake().saturating_duration_since(Instant::now()));
+                }
+                info!(seconds = wait.as_secs(), "nothing due; waiting");
+                tokio::time::sleep(wait).await;
+                continue;
             }
-            let Some(at) = c.store.next_due_at()? else {
-                bail!("the frontier is empty; add seeds first");
-            };
-            let due_in = Duration::from_secs((at - unix_now()).max(0) as u64);
-            let wait = due_in
-                .min(next_refresh.saturating_duration_since(Instant::now()))
-                .min(next_render_check.saturating_duration_since(Instant::now()));
-            info!(seconds = wait.as_secs(), "nothing due; waiting");
-            tokio::time::sleep(wait).await;
-            continue;
         };
         busy.remove(&due.id);
         match result {
@@ -435,6 +496,49 @@ pub(crate) async fn crawl_with<F: Fetcher>(
         }
     }
     Ok(c.stats)
+}
+
+/// The crawl's LLM queue and retry state.
+#[derive(Default)]
+pub(crate) struct Judging {
+    /// `(content hash, a doc with it)`, from [`Store::llm_due`].
+    queue: VecDeque<(String, u64)>,
+    /// Hashes being judged.
+    busy: HashSet<String>,
+    /// No query for more before this (the last one found none).
+    next_query: Option<Instant>,
+    /// Judging paused until this after [`LLM_FAILURES_TO_PAUSE`] failures in a row.
+    paused_until: Option<Instant>,
+    failed_in_row: u32,
+    /// Whether the last idle recheck found nothing.
+    rechecked: bool,
+    /// Docs that may still be sent ([`Options::max_judgments`]).
+    left: Option<usize>,
+}
+
+impl Judging {
+    fn paused(&self) -> bool {
+        self.left == Some(0) || self.paused_until.is_some_and(|t| Instant::now() < t)
+    }
+
+    /// When judging may start again.
+    fn wake(&self) -> Instant {
+        let now = Instant::now();
+        self.paused_until
+            .unwrap_or(now)
+            .max(self.next_query.unwrap_or(now))
+    }
+
+    /// When the crawl would stop or wait: query for docs to judge at once, once. Returns
+    /// whether to go on.
+    fn recheck(&mut self) -> bool {
+        if self.paused() || self.rechecked {
+            return false;
+        }
+        self.rechecked = true;
+        self.next_query = None;
+        true
+    }
 }
 
 /// Per-run state around the store, the text index and the blob store, for crawling and
@@ -938,7 +1042,10 @@ impl<'a> Crawler<'a> {
         {
             self.store.set_zone_persona(id, &hex::encode(persona))?;
         }
-        let extracted = match self.extract(input, &kind, pure, render.as_ref()) {
+        let extracted = match self
+            .extract(input, &kind, pure, render.as_ref())
+            .and_then(unique_items)
+        {
             Ok(x) => x,
             Err(e) => {
                 return Ok(Outcome::Failed(format!(
@@ -1452,7 +1559,16 @@ impl<'a> Crawler<'a> {
                 || source_changed
                 || previous.get(&doc.item_key).map(|(_, h)| h) != Some(&hash)
             {
-                index.upsert(writer, doc_id, a.id, doc, &own_aliases, &source_terms)?;
+                let llm = store.llm_result(&hash)?;
+                index.upsert(
+                    writer,
+                    doc_id,
+                    a.id,
+                    doc,
+                    &own_aliases,
+                    &source_terms,
+                    llm.as_deref(),
+                )?;
                 self.stats.docs_indexed += 1;
             }
             current.insert(doc.item_key.as_str());
@@ -1538,6 +1654,108 @@ impl<'a> Crawler<'a> {
         }
         Ok(())
     }
+}
+
+impl Crawler<'_> {
+    /// The next content hash to judge and what the model is shown of it, with
+    /// `stale` docs judged by an older [`LLM_VERSION`] after the unjudged ones.
+    fn next_to_judge(
+        &mut self,
+        j: &mut Judging,
+        stale: bool,
+    ) -> Result<Option<(String, llm::DocText)>> {
+        if j.paused() {
+            return Ok(None);
+        }
+        loop {
+            if j.queue.is_empty() {
+                if j.next_query.is_some_and(|t| Instant::now() < t) {
+                    return Ok(None);
+                }
+                // The docs just processed are committed: let the reader see them.
+                self.index.reload()?;
+                let due = self
+                    .store
+                    .llm_due(unix_now(), LLM_VERSION, stale, LLM_BATCH + j.busy.len())?;
+                j.queue = due
+                    .into_iter()
+                    .filter(|(h, _)| !j.busy.contains(h))
+                    .collect();
+                if j.queue.is_empty() {
+                    j.next_query = Some(Instant::now() + LLM_IDLE_CHECK);
+                    return Ok(None);
+                }
+                j.rechecked = false;
+            }
+            let (hash, doc_id) = j.queue.pop_front().expect("not empty");
+            if j.busy.contains(&hash) {
+                continue;
+            }
+            let skip = match self.index.doc_text(doc_id)? {
+                None => "the doc is not in the text index",
+                Some((_, Some(author))) if self.store.author_blocked(&author)? => {
+                    "its author is blocked"
+                }
+                Some((text, _)) => {
+                    j.busy.insert(hash.clone());
+                    j.left = j.left.map(|n| n - 1);
+                    return Ok(Some((hash, text)));
+                }
+            };
+            // Not sent; looked at again once the back-off is over.
+            debug!(%hash, doc_id, "not judged: {skip}");
+            self.store
+                .record_llm_failure(&hash, LLM_VERSION, unix_now(), |_| DROPPED_RETRY)?;
+        }
+    }
+
+    /// Record the LLM's answer for `hash` and merge it into its docs, or back off.
+    fn judged(&mut self, j: &mut Judging, hash: &str, result: Result<llm::Judgment>) -> Result<()> {
+        j.busy.remove(hash);
+        let now = unix_now();
+        match result {
+            Ok(answer) => {
+                j.failed_in_row = 0;
+                let json = serde_json::to_string(&answer)?;
+                self.store.record_llm(hash, LLM_VERSION, now, &json)?;
+                for doc_id in self.store.docs_with_hash(hash)? {
+                    self.index.set_llm(&self.writer, doc_id, &json)?;
+                }
+                // ponytail: a commit per answer, so a later rewrite of the doc (aliases,
+                // sources) reads it back; batch them if commits become the bottleneck.
+                self.writer.commit()?;
+                self.stats.judged += 1;
+                debug!(%hash, score = answer.score(), title = %answer.title, "judged");
+            }
+            Err(e) => {
+                self.stats.judge_failed += 1;
+                let failures = self
+                    .store
+                    .record_llm_failure(hash, LLM_VERSION, now, backoff)?;
+                warn!(%hash, failures, "LLM judgment failed: {e:#}");
+                j.failed_in_row += 1;
+                if j.failed_in_row >= LLM_FAILURES_TO_PAUSE {
+                    tracing::error!(
+                        failures = j.failed_in_row,
+                        minutes = LLM_PAUSE.as_secs() / 60,
+                        "LLM requests keep failing; judging paused"
+                    );
+                    j.failed_in_row = 0;
+                    j.paused_until = Some(Instant::now() + LLM_PAUSE);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// An extractor giving two docs one item key is a bug: they would share a doc id.
+fn unique_items(x: Extracted) -> Result<Extracted> {
+    let mut seen = HashSet::new();
+    if let Some(d) = x.docs.iter().find(|d| !seen.insert(d.item_key.as_str())) {
+        bail!("two docs have item key {:?}", d.item_key);
+    }
+    Ok(x)
 }
 
 #[cfg(test)]
@@ -1694,6 +1912,9 @@ mod tests {
             once: true,
             concurrency: 2,
             seeds: Seeds::default(),
+            llm: None,
+            llm_concurrency: 1,
+            max_judgments: None,
         }
     }
 
@@ -1774,6 +1995,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn judgments_are_merged_and_failures_back_off() {
+        let a = id(1);
+        let mut e = env();
+        e.store.add_seed(&a).unwrap();
+        let extracted = Extracted {
+            docs: vec![doc("index.html", "plant tulips in autumn", false)],
+            ..Default::default()
+        };
+        apply(&mut e, &a, Kind::Website, "S1", &extracted);
+        let mut c = Crawler::new(&mut e.store, &e.index, &e.blobs).unwrap();
+        let mut j = Judging::default();
+        let (hash, text) = c.next_to_judge(&mut j, false).unwrap().expect("a doc");
+        assert!(text.text.contains("tulips"), "{text:?}");
+        assert!(j.busy.contains(&hash));
+        let answer = llm::Judgment {
+            title: "Tulips".into(),
+            description: "Planting tulip bulbs.".into(),
+            tags: vec!["gardening".into()],
+            readable: true,
+            substance: llm::Substance::Thin,
+            original: true,
+            spam: false,
+            complete: true,
+            coherence: llm::Coherence::Good,
+            hub: false,
+            nsfw: false,
+        };
+        c.judged(&mut j, &hash, Ok(answer.clone())).unwrap();
+        assert_eq!(c.stats.judged, 1);
+        assert!(!j.busy.contains(&hash));
+        let stored = c.store.llm_result(&hash).unwrap().unwrap();
+        assert_eq!(llm::Judgment::parse(&stored), Some(answer));
+        // Merged into the doc: its tags are searchable.
+        let hits = c.index.query("gardening", 5).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(c.store.llm_due(unix_now(), LLM_VERSION, true, 10).unwrap().is_empty());
+
+        // Failures back off per doc, and enough in a row pause judging.
+        for n in 0..LLM_FAILURES_TO_PAUSE {
+            assert!(!j.paused(), "after {n}");
+            c.judged(&mut j, &hash, Err(anyhow::anyhow!("API down")))
+                .unwrap();
+        }
+        assert!(j.paused());
+        assert!(c.next_to_judge(&mut j, true).unwrap().is_none());
+        assert_eq!(c.stats.judge_failed, LLM_FAILURES_TO_PAUSE as usize);
+        // The answer stays while re-judgments fail.
+        assert_eq!(c.store.llm_result(&hash).unwrap(), Some(stored));
+    }
+
+    #[tokio::test]
     async fn max_fetches_is_respected() {
         let mut e = env();
         let mut node = fake_node();
@@ -1786,6 +2058,9 @@ mod tests {
             once: false,
             concurrency: 2,
             seeds: Seeds::default(),
+            llm: None,
+            llm_concurrency: 1,
+            max_judgments: None,
         };
         let stats = crawl(&mut e.store, &e.index, &e.blobs, &node, &opts)
             .await

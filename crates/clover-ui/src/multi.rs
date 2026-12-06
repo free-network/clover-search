@@ -493,7 +493,7 @@ mod tests {
                 passage: 0,
                 inputs: DocInputs {
                     dl: 1,
-                    pagerank: 0,
+                    quality: 0,
                     kind: DocKind::Page,
                     app: None,
                     ts: None,
@@ -512,6 +512,7 @@ mod tests {
                 aliases: vec![],
                 preview: None,
                 read: None,
+                llm: None,
             }),
             passage: None,
         }

@@ -15,9 +15,10 @@ pub use format::{
     DecodeError, Display, DocInputs, DocKind, DocMeta, FORMAT_VERSION, GraphNode, HashMismatch,
     HeadChunk, LinkGraph, MANIFEST_SHARD, MAX_DECODED, Manifest, ManifestError, Media,
     PROXY_REF_DL, PassageBlock, Piece, Posting, Postings, Preview, RangeChunk, RangeRef, ReadRef,
+    Summary,
     TermEntry, TierChunk, TopSite, TopSites, Weights, bm25_tf, bucket_of, decode, decode_manifest,
-    decode_with_dict, dequantize_pagerank, dequantize_proxy, freshness, idf, proxy,
-    quantize_pagerank, quantize_proxy, to_cbor, verify_chunk,
+    decode_with_dict, dequantize_quality, dequantize_proxy, freshness, idf, proxy,
+    quantize_quality, quantize_proxy, to_cbor, verify_chunk,
 };
 #[cfg(feature = "build")]
 pub use format::{ZSTD_LEVEL, encode, encode_with_dict};

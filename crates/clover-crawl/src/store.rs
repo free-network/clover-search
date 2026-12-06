@@ -106,6 +106,20 @@ static CRAWL_MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
         ) WITHOUT ROWID;
         CREATE INDEX renders_blob ON renders (blob);",
         ),
+        // LLM judgments (DESIGN.md §3 "LLM judgments"): crawl data, the model's answers.
+        M::up(
+            "CREATE TABLE llm (
+            -- Content hash of the judged doc (processed `docs.hash`).
+            hash TEXT PRIMARY KEY NOT NULL,
+            -- `llm::LLM_VERSION` of the stored answer (of the failing request, without one).
+            version INTEGER NOT NULL,
+            judged_at INTEGER,
+            -- The model's answer (`llm::Judgment` JSON); kept when a re-judgment fails.
+            result TEXT,
+            failures INTEGER NOT NULL DEFAULT 0,
+            next_try INTEGER NOT NULL DEFAULT 0
+        ) WITHOUT ROWID;",
+        ),
     ])
 });
 
@@ -1142,6 +1156,105 @@ impl Store {
     }
 
     /// The latest good render blob of `id`.
+    pub fn author_blocked(&self, author: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row("SELECT 1 FROM blocklist WHERE author = ?1", [author], |_| {
+                Ok(())
+            })
+            .optional()?
+            .is_some())
+    }
+
+    /// The stored LLM answer for docs with content hash `hash`.
+    pub fn llm_result(&self, hash: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT result FROM llm WHERE hash = ?1 AND result IS NOT NULL",
+                [hash],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Up to `limit` content hashes due for an LLM judgment at `now`, each with one doc
+    /// having it: never judged first, then (with `stale`) ones judged by a version older
+    /// than `version`, then failed ones whose back-off is over. Docs of blocked contracts
+    /// are left out.
+    pub fn llm_due(
+        &self,
+        now: i64,
+        version: u32,
+        stale: bool,
+        limit: usize,
+    ) -> Result<Vec<(String, u64)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT d.hash, MIN(d.doc_id) FROM docs d
+             LEFT JOIN llm l ON l.hash = d.hash
+             WHERE d.contract_id NOT IN
+                   (SELECT contract_id FROM blocklist WHERE contract_id IS NOT NULL)
+               AND (l.hash IS NULL
+                    OR (l.next_try <= ?1
+                        AND (l.result IS NULL OR (?3 AND l.version < ?2))))
+             GROUP BY d.hash
+             ORDER BY MAX(l.hash IS NOT NULL), MAX(l.result IS NULL), MIN(d.doc_id)
+             LIMIT ?4",
+        )?;
+        let rows = stmt.query_map(params![now, version, stale, limit as i64], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Doc ids with content hash `hash`.
+    pub fn docs_with_hash(&self, hash: &str) -> Result<Vec<u64>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT doc_id FROM docs WHERE hash = ?1")?;
+        let rows = stmt.query_map([hash], |r| r.get::<_, i64>(0))?;
+        Ok(rows
+            .map(|r| r.map(|id| id as u64))
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Store the model's answer for `hash`.
+    pub fn record_llm(&self, hash: &str, version: u32, now: i64, result: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO llm (hash, version, judged_at, result) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (hash) DO UPDATE SET version = excluded.version,
+                judged_at = excluded.judged_at, result = excluded.result,
+                failures = 0, next_try = 0",
+            params![hash, version, now, result],
+        )?;
+        Ok(())
+    }
+
+    /// A failed judgment of `hash`: retried at the back-off `backoff(failures so far)`
+    /// gives; a stored answer stays. Returns the failure count.
+    pub fn record_llm_failure(
+        &self,
+        hash: &str,
+        version: u32,
+        now: i64,
+        backoff: impl Fn(u32) -> i64,
+    ) -> Result<u32> {
+        let failures: u32 = self
+            .conn
+            .query_row("SELECT failures FROM llm WHERE hash = ?1", [hash], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .unwrap_or(0);
+        self.conn.execute(
+            "INSERT INTO llm (hash, version, failures, next_try) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (hash) DO UPDATE SET failures = excluded.failures,
+                next_try = excluded.next_try",
+            params![hash, version, failures + 1, now + backoff(failures)],
+        )?;
+        Ok(failures + 1)
+    }
+
     pub fn render_blob_of(&self, id: &str) -> Result<Option<String>> {
         Ok(self
             .conn
@@ -1850,6 +1963,51 @@ mod tests {
             s.assign_doc_ids("A", &keys(&["/d", "/b"])).unwrap(),
             vec![4, 2]
         );
+    }
+
+    #[test]
+    fn llm_queue() {
+        let mut s = Store::open_in_memory().unwrap();
+        let row = |doc_id, hash: &str| DocRow {
+            doc_id,
+            item_key: format!("/{doc_id}"),
+            kind: "page".into(),
+            hash: hash.into(),
+            nsfw: false,
+            preview: None,
+            media: None,
+        };
+        s.record_processed(&processed(
+            "A",
+            "S",
+            &[row(1, "stale"), row(2, "new"), row(3, "new"), row(4, "failed")],
+        ))
+        .unwrap();
+        s.record_processed(&processed("B", "S", &[row(5, "blocked")]))
+            .unwrap();
+        s.block_contract("B", "test").unwrap();
+        s.record_llm("stale", 1, 10, "{}").unwrap();
+        let backoff = |f: u32| 100 * (i64::from(f) + 1);
+        assert_eq!(s.record_llm_failure("failed", 2, 10, backoff).unwrap(), 1);
+        let hashes = |now, stale| -> Vec<(String, u64)> { s.llm_due(now, 2, stale, 10).unwrap() };
+        // Unjudged first (once, by its first doc); failed only after its back-off; stale
+        // only when asked for.
+        assert_eq!(hashes(50, true), [("new".into(), 2), ("stale".into(), 1)]);
+        assert_eq!(hashes(50, false), [("new".into(), 2)]);
+        assert_eq!(
+            hashes(200, true),
+            [("new".into(), 2), ("stale".into(), 1), ("failed".into(), 4)]
+        );
+        assert_eq!(s.docs_with_hash("new").unwrap(), [2, 3]);
+
+        // A failed re-judgment keeps the answer and backs off longer.
+        assert_eq!(s.record_llm_failure("stale", 2, 20, backoff).unwrap(), 1);
+        assert_eq!(s.llm_result("stale").unwrap().as_deref(), Some("{}"));
+        assert!(hashes(50, true).iter().all(|(h, _)| h != "stale"));
+        assert_eq!(s.record_llm_failure("stale", 2, 20, backoff).unwrap(), 2);
+        s.record_llm("stale", 2, 30, "{\"x\":1}").unwrap();
+        assert!(hashes(1000, true).iter().all(|(h, _)| h != "stale"));
+        assert_eq!(s.llm_result("failed").unwrap(), None);
     }
 
     #[test]

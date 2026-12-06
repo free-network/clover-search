@@ -91,6 +91,10 @@ struct Fields {
     aliases: Field,
     /// The contract's best source repo as `owner/repo` and `owner`, one value each.
     source: Field,
+    /// The LLM's tags for the doc, one value each.
+    tags: Field,
+    /// The LLM's answer for the doc (`llm::Judgment` JSON), stored only.
+    llm: Field,
 }
 
 fn schema() -> (Schema, Fields) {
@@ -112,7 +116,9 @@ fn schema() -> (Schema, Fields) {
         ts: b.add_u64_field("ts", STORED | FAST),
         author: b.add_text_field("author", STRING | STORED),
         aliases: b.add_text_field("aliases", text_opts.clone()),
-        source: b.add_text_field("source", text_opts),
+        source: b.add_text_field("source", text_opts.clone()),
+        tags: b.add_text_field("tags", text_opts),
+        llm: b.add_text_field("llm", STORED),
     };
     (b.build(), fields)
 }
@@ -179,7 +185,8 @@ impl TextIndex {
     }
 
     /// Replace the indexed copy of `doc`, whose contract has these aliases and source terms
-    /// (see [`crate::sources::source_terms`]).
+    /// (see [`crate::sources::source_terms`]), with its LLM answer `llm` if it has one.
+    #[allow(clippy::too_many_arguments)]
     pub fn upsert(
         &self,
         w: &IndexWriter,
@@ -188,10 +195,14 @@ impl TextIndex {
         doc: &Doc,
         aliases: &[String],
         source: &[String],
+        llm: Option<&str>,
     ) -> Result<()> {
         self.delete(w, doc_id);
         let f = &self.fields;
         let mut d = TantivyDocument::new();
+        if let Some(json) = llm {
+            self.add_llm(&mut d, json);
+        }
         for a in aliases {
             d.add_text(f.aliases, a);
         }
@@ -245,49 +256,101 @@ impl TextIndex {
         replaced: Field,
         values: &[String],
     ) -> Result<usize> {
+        let term = Term::from_field_text(self.fields.contract_id, contract_id);
+        self.rewrite_where(w, term, &[replaced], |d| {
+            for v in values {
+                d.add_text(replaced, v);
+            }
+        })
+    }
+
+    /// Re-index committed doc `doc_id` with the LLM answer `json` (`llm::Judgment`).
+    /// Returns whether the doc is indexed.
+    pub fn set_llm(&self, w: &IndexWriter, doc_id: u64, json: &str) -> Result<bool> {
+        let term = Term::from_field_u64(self.fields.doc_id, doc_id);
+        let f = &self.fields;
+        let n = self.rewrite_where(w, term, &[f.tags, f.llm], |d| self.add_llm(d, json))?;
+        Ok(n > 0)
+    }
+
+    fn add_llm(&self, d: &mut TantivyDocument, json: &str) {
+        d.add_text(self.fields.llm, json);
+        for t in crate::llm::Judgment::parse(json).map_or(vec![], |j| j.tags) {
+            d.add_text(self.fields.tags, t);
+        }
+    }
+
+    /// Re-index every committed doc matching `term`, without the values of `replaced` and
+    /// with what `add` adds. Returns how many docs were rewritten.
+    fn rewrite_where(
+        &self,
+        w: &IndexWriter,
+        term: Term,
+        replaced: &[Field],
+        add: impl Fn(&mut TantivyDocument),
+    ) -> Result<usize> {
         self.reader.reload()?;
         let searcher = self.reader.searcher();
-        let f = &self.fields;
-        let q = TermQuery::new(
-            Term::from_field_text(f.contract_id, contract_id),
-            IndexRecordOption::Basic,
-        );
-        let addrs = searcher.search(&q, &DocSetCollector)?;
+        let addrs = searcher.search(
+            &TermQuery::new(term, IndexRecordOption::Basic),
+            &DocSetCollector,
+        )?;
         for addr in &addrs {
             let old: TantivyDocument = searcher.doc(*addr)?;
             let doc_id = old
-                .get_first(f.doc_id)
+                .get_first(self.fields.doc_id)
                 .and_then(|v| v.as_u64())
                 .context("indexed doc without doc_id")?;
             let mut d = TantivyDocument::new();
-            for field in [f.doc_id, f.ts] {
-                if let Some(v) = old.get_first(field).and_then(|v| v.as_u64()) {
-                    d.add_u64(field, v);
+            for (field, value) in old.field_values() {
+                if !replaced.contains(&field) {
+                    d.add_field_value(field, value);
                 }
             }
-            for field in [f.contract_id, f.title, f.text, f.link, f.kind, f.author] {
-                if let Some(v) = old.get_first(field).and_then(|v| v.as_str()) {
-                    d.add_text(field, v);
-                }
-            }
-            for field in [f.aliases, f.source] {
-                if field == replaced {
-                    for v in values {
-                        d.add_text(field, v);
-                    }
-                } else {
-                    for v in old.get_all(field).filter_map(|v| v.as_str()) {
-                        d.add_text(field, v);
-                    }
-                }
-            }
+            add(&mut d);
             self.delete(w, doc_id);
             w.add_document(d)?;
         }
         Ok(addrs.len())
     }
 
-    /// BM25 over title, text, aliases and source.
+    /// What the LLM is shown of committed doc `doc_id`, with its author; `None` when it is
+    /// not indexed.
+    pub fn doc_text(&self, doc_id: u64) -> Result<Option<(crate::llm::DocText, Option<String>)>> {
+        let searcher = self.reader.searcher();
+        let q = TermQuery::new(
+            Term::from_field_u64(self.fields.doc_id, doc_id),
+            IndexRecordOption::Basic,
+        );
+        let Some(&addr) = searcher.search(&q, &DocSetCollector)?.iter().next() else {
+            return Ok(None);
+        };
+        let d: TantivyDocument = searcher.doc(addr)?;
+        let text = |field| {
+            d.get_first(field)
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let f = &self.fields;
+        let author = Some(text(f.author)).filter(|a| !a.is_empty());
+        Ok(Some((
+            crate::llm::DocText {
+                kind: text(f.kind),
+                title: text(f.title),
+                link: text(f.link),
+                text: text(f.text),
+            },
+            author,
+        )))
+    }
+
+    /// Make committed changes visible to [`Self::doc_text`].
+    pub fn reload(&self) -> Result<()> {
+        Ok(self.reader.reload()?)
+    }
+
+    /// BM25 over title, text, aliases, source and tags.
     pub fn query(&self, query: &str, limit: usize) -> Result<Vec<Hit>> {
         self.reader.reload()?;
         let searcher = self.reader.searcher();
@@ -298,6 +361,7 @@ impl TextIndex {
                 self.fields.text,
                 self.fields.aliases,
                 self.fields.source,
+                self.fields.tags,
             ],
         );
         let q = parser.parse_query(query)?;

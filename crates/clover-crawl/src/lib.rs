@@ -6,6 +6,7 @@ pub mod blobs;
 pub mod build;
 pub use clover_extract::classify;
 pub mod crawl;
+pub mod llm;
 pub mod node;
 pub mod publish;
 pub mod render;

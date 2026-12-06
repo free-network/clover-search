@@ -15,7 +15,7 @@ use std::ops::Range;
 
 use crate::format::{
     Bound, ChunkHash, ChunkKind, Display, DocInputs, HeadChunk, Manifest, Posting, TierChunk,
-    Weights, bm25_tf, bucket_of, dequantize_pagerank, freshness, idf,
+    Weights, bm25_tf, bucket_of, dequantize_quality, freshness, idf,
 };
 use crate::types::TypeFilter;
 
@@ -248,7 +248,7 @@ pub fn rank(
     }
 
     let quality = |d: &DocInputs| {
-        (1.0 + w.alpha * dequantize_pagerank(d.pagerank)) * freshness(d.kind, d.ts, now_ms, w)
+        (1.0 + w.alpha * dequantize_quality(d.quality)) * freshness(d.kind, d.ts, now_ms, w)
     };
     // The most an unloaded piece can add for any doc. The impacts it was tiered by
     // bound it when they were computed as at query time (default weights, freshness

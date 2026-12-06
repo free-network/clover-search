@@ -131,7 +131,7 @@ fn exact_bm25_from_inline_inputs() {
 }
 
 #[test]
-fn pagerank_and_freshness() {
+fn quality_and_freshness() {
     let peep = |ts| MiniDoc {
         kind: DocKind::Peep,
         ts: Some(ts),

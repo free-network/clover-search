@@ -296,7 +296,7 @@ mod tests {
     fn filters_by_kind_or_app() {
         let m = manifest(&["website", "asocial", "freefold"]);
         let f = |kind, app| DocInputs {
-            pagerank: 0,
+            quality: 0,
             kind,
             ts: None,
             dl: 1,

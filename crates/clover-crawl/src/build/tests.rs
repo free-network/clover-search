@@ -157,7 +157,7 @@ pub(crate) fn crawl() -> Crawl {
             })
             .unwrap();
         for (doc_id, d) in ids.iter().zip(docs) {
-            index.upsert(&w, *doc_id, id, d, &[], &[]).unwrap();
+            index.upsert(&w, *doc_id, id, d, &[], &[], None).unwrap();
         }
     }
     // In tantivy, but the store has no row for it (like a noindex doc).
@@ -169,6 +169,7 @@ pub(crate) fn crawl() -> Crawl {
             &doc("A/hidden", "Freenet", "freenet", None),
             &[],
             &[],
+            None,
         )
         .unwrap();
     w.commit().unwrap();
@@ -220,6 +221,7 @@ pub(crate) fn change_doc(c: &Crawl, item_key: &str, text: &str) {
             &doc(item_key, title, text, None),
             &[],
             &[],
+            None,
         )
         .unwrap();
     w.commit().unwrap();
@@ -249,7 +251,7 @@ pub(crate) fn add_doc(c: &Crawl, contract: &str, item_key: &str, text: &str) -> 
     let index = TextIndex::open(&c.index()).unwrap();
     let mut w = index.writer().unwrap();
     index
-        .upsert(&w, id, contract, &doc(item_key, "", text, None), &[], &[])
+        .upsert(&w, id, contract, &doc(item_key, "", text, None), &[], &[], None)
         .unwrap();
     w.commit().unwrap();
     id as u32
@@ -349,7 +351,7 @@ fn add_contract(c: &Crawl, id: &str, kind: &str, docs: &[Doc]) -> Vec<u32> {
     let index = TextIndex::open(&c.index()).unwrap();
     let mut w = index.writer().unwrap();
     for (doc_id, d) in ids.iter().zip(docs) {
-        index.upsert(&w, *doc_id, id, d, &[], &[]).unwrap();
+        index.upsert(&w, *doc_id, id, d, &[], &[], None).unwrap();
     }
     w.commit().unwrap();
     ids.into_iter().map(|i| i as u32).collect()

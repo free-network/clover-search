@@ -1,0 +1,280 @@
+//! LLM summaries and relevancy (DESIGN §3 "LLM judgments"): every indexed doc is sent once
+//! (per content hash and [`LLM_VERSION`]) to an OpenAI-compatible endpoint (DeepSeek by
+//! default) through swiftide's structured prompt. The crawl keeps the model's raw answer
+//! ([`Judgment`] as JSON) in the crawl database; processing merges it with the doc, and the
+//! build turns it into points ([`Judgment::score`]), so weights change without new calls.
+
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use swiftide::integrations::openai::{OpenAI, Options};
+use swiftide::traits::StructuredPrompt;
+
+/// Bump when the prompt or [`Judgment`] changes: docs judged by an older version keep
+/// their judgment and are re-judged gradually, after every unjudged doc.
+pub const LLM_VERSION: u32 = 1;
+
+pub const DEFAULT_BASE_URL: &str = "https://api.deepseek.com";
+pub const DEFAULT_MODEL: &str = "deepseek-flash";
+/// Characters of a doc's text sent to the model.
+const MAX_TEXT_CHARS: usize = 6000;
+const MAX_TITLE_CHARS: usize = 120;
+const MAX_DESCRIPTION_CHARS: usize = 1200;
+const MAX_TAGS: usize = 10;
+const MAX_TAG_CHARS: usize = 20;
+const TIMEOUT: Duration = Duration::from_secs(180);
+
+/// How much real information a doc holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Substance {
+    None,
+    Thin,
+    Moderate,
+    Rich,
+}
+
+/// How well-formed a doc's writing is, in its own language.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Coherence {
+    Poor,
+    Ok,
+    Good,
+}
+
+/// The model's answer for one doc, as stored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Judgment {
+    /// A short English title for the document, at most 120 characters.
+    pub title: String,
+    /// What the document is and what it contains, in English plain text, at most 1200
+    /// characters.
+    pub description: String,
+    /// Up to 10 lowercase English topic tags, each at most 20 characters.
+    pub tags: Vec<String>,
+    /// True when it holds content a human can actually read: not code dumps, keys,
+    /// hashes, encoded or binary data, or bare lists of identifiers.
+    pub readable: bool,
+    /// How much real information it holds.
+    pub substance: Substance,
+    /// True when it is its own content: not boilerplate, a default or template page, a
+    /// copy or mirror of something else, or a test page.
+    pub original: bool,
+    /// True when it is spam, a scam, SEO filler or machine-generated junk.
+    pub spam: bool,
+    /// True when it is a finished document: not a stub, placeholder, error page,
+    /// "coming soon" page or empty listing.
+    pub complete: bool,
+    /// How well-formed its writing is, in its own language.
+    pub coherence: Coherence,
+    /// True when it is a useful directory or index pointing to other content.
+    pub hub: bool,
+    /// True when it is not safe for work: sexual, pornographic or gory content.
+    pub nsfw: bool,
+}
+
+impl Judgment {
+    /// Relevancy in points, 0..=100 (DESIGN §4).
+    pub fn score(&self) -> u8 {
+        let pts = |b: bool, p: u8| if b { p } else { 0 };
+        pts(self.readable, 20)
+            + match self.substance {
+                Substance::None => 0,
+                Substance::Thin => 7,
+                Substance::Moderate => 14,
+                Substance::Rich => 20,
+            }
+            + pts(self.original, 15)
+            + pts(!self.spam, 15)
+            + pts(self.complete, 10)
+            + match self.coherence {
+                Coherence::Poor => 0,
+                Coherence::Ok => 5,
+                Coherence::Good => 10,
+            }
+            + pts(self.hub, 10)
+    }
+
+    /// Hold the summary to its limits: models overshoot them now and then.
+    fn clean(mut self) -> Self {
+        let cut = |s: &str, n: usize| s.trim().chars().take(n).collect::<String>();
+        self.title = cut(&self.title, MAX_TITLE_CHARS);
+        self.description = cut(&self.description, MAX_DESCRIPTION_CHARS);
+        let mut tags: Vec<String> = Vec::new();
+        for t in &self.tags {
+            let t = cut(&t.to_lowercase(), MAX_TAG_CHARS);
+            if !t.is_empty() && !tags.contains(&t) && tags.len() < MAX_TAGS {
+                tags.push(t);
+            }
+        }
+        self.tags = tags;
+        self
+    }
+
+    /// A stored answer; `None` (logged) for one that no longer parses.
+    pub fn parse(json: &str) -> Option<Self> {
+        serde_json::from_str(json)
+            .inspect_err(|e| tracing::warn!("stored LLM judgment does not parse: {e}"))
+            .ok()
+    }
+}
+
+/// What the model sees of a doc.
+#[derive(Debug, Clone)]
+pub struct DocText {
+    pub kind: String,
+    pub title: String,
+    pub link: String,
+    pub text: String,
+}
+
+fn prompt(d: &DocText) -> String {
+    let text: String = d.text.chars().take(MAX_TEXT_CHARS).collect();
+    let cut = if d.text.chars().count() > MAX_TEXT_CHARS {
+        " (cut)"
+    } else {
+        ""
+    };
+    format!(
+        "You review one document found on Freenet, a peer-to-peer network, for a search \
+         engine. Summarize it and judge how useful it is to a human searcher. Answer in \
+         English whatever the document's language, and judge only what is given below.\n\n\
+         Kind: {kind}\nLink: {link}\nTitle: {title}\nText{cut}:\n<<<\n{text}\n>>>",
+        kind = d.kind,
+        link = d.link,
+        title = d.title,
+    )
+}
+
+/// The model endpoint.
+#[derive(Debug, Clone)]
+pub struct Llm {
+    client: OpenAI,
+    pub model: String,
+}
+
+impl Llm {
+    /// From `DEEPSEEK_API_KEY` (required), `LLM_BASE_URL` and `LLM_MODEL`; `None` without
+    /// a key.
+    pub fn from_env() -> Result<Option<Self>> {
+        let Some(key) = std::env::var("DEEPSEEK_API_KEY")
+            .ok()
+            .filter(|k| !k.is_empty())
+        else {
+            return Ok(None);
+        };
+        let base = std::env::var("LLM_BASE_URL").unwrap_or_else(|_| DEFAULT_BASE_URL.into());
+        let model = std::env::var("LLM_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.into());
+        let client = OpenAI::builder()
+            .api_base(&base)
+            .api_key(key)
+            .default_prompt_model(&model)
+            .default_options(
+                Options::builder()
+                    .temperature(0.0)
+                    // Room for the model's reasoning as well as the answer.
+                    .max_completion_tokens(4000),
+            )
+            .build()
+            .context("configuring the LLM client")?;
+        Ok(Some(Self { client, model }))
+    }
+
+    /// Summarize and judge `doc`.
+    pub async fn judge(&self, doc: &DocText) -> Result<Judgment> {
+        let answer: Judgment =
+            tokio::time::timeout(TIMEOUT, self.client.structured_prompt(prompt(doc).into()))
+                .await
+                .context("LLM request timed out")??;
+        Ok(answer.clean())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn judgment() -> Judgment {
+        Judgment {
+            title: format!("  {}  ", "long title ".repeat(20)),
+            description: "x".repeat(1300),
+            tags: ["Freenet", "freenet", " ", "a-tag-much-longer-than-twenty"]
+                .into_iter()
+                .map(String::from)
+                .chain((0..20).map(|i| format!("t{i}")))
+                .collect(),
+            readable: true,
+            substance: Substance::Rich,
+            original: true,
+            spam: false,
+            complete: true,
+            coherence: Coherence::Good,
+            hub: true,
+            nsfw: false,
+        }
+    }
+
+    #[test]
+    fn scores_and_limits() {
+        let j = judgment();
+        assert_eq!(j.score(), 100);
+        let junk = Judgment {
+            readable: false,
+            substance: Substance::None,
+            original: false,
+            spam: true,
+            complete: false,
+            coherence: Coherence::Poor,
+            hub: false,
+            ..j.clone()
+        };
+        assert_eq!(junk.score(), 0);
+        let c = j.clean();
+        assert_eq!(c.title.chars().count(), 120);
+        assert!(!c.title.starts_with(' '));
+        assert_eq!(c.description.chars().count(), 1200);
+        assert_eq!(c.tags.len(), 10);
+        assert_eq!(c.tags[..2], ["freenet", "a-tag-much-longer-th"]);
+        let back = Judgment::parse(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert_eq!(back, c);
+        assert!(Judgment::parse(r#"{"title":"x"}"#).is_none());
+    }
+
+    #[test]
+    fn prompt_cuts_long_text() {
+        let d = DocText {
+            kind: "page".into(),
+            title: "T".into(),
+            link: "freenet:x/".into(),
+            text: "é".repeat(MAX_TEXT_CHARS + 5),
+        };
+        let p = prompt(&d);
+        assert!(p.contains("Text (cut):"));
+        assert_eq!(p.matches('é').count(), MAX_TEXT_CHARS);
+    }
+
+    /// Judges a doc with the configured endpoint (`.env`).
+    #[tokio::test]
+    #[ignore = "calls the LLM API"]
+    async fn live_judgment() {
+        let _ = dotenvy::dotenv();
+        let llm = Llm::from_env().unwrap().expect("DEEPSEEK_API_KEY");
+        let j = llm
+            .judge(&DocText {
+                kind: "page".into(),
+                title: "Tulips".into(),
+                link: "freenet:x/index.html".into(),
+                text: "Mein Garten im Herbst: wie man Tulpenzwiebeln pflanzt, wie tief, \
+                       und wann sie blühen."
+                    .into(),
+            })
+            .await
+            .unwrap();
+        println!("{j:#?} score {}", j.score());
+        assert!(j.readable && !j.spam);
+    }
+}

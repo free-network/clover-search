@@ -56,8 +56,11 @@ zstd = "0.14"
 infer = "0.22.0"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 blurhash = "0.2.3"
+swiftide = { version = "0.34.1", default-features = false, features = ["openai"] }
+schemars = "1.2.3"
 
 [dev-dependencies]
 clover-extract = { workspace = true, features = ["media", "test-util"] }
+dotenvy = "0.15"
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "time", "test-util"] }

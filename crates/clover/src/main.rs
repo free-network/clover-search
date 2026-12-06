@@ -117,6 +117,15 @@ enum Command {
         /// Stop when nothing is due instead of waiting for the next scheduled fetch.
         #[arg(long)]
         once: bool,
+        /// Don't judge docs with the LLM (otherwise on when DEEPSEEK_API_KEY is set).
+        #[arg(long)]
+        no_llm: bool,
+        /// LLM requests at a time.
+        #[arg(long, default_value_t = 16)]
+        llm_concurrency: usize,
+        /// Send at most this many docs to the LLM this run.
+        #[arg(long)]
+        max_judgments: Option<usize>,
     },
     /// Manage seeds.
     Seeds {
@@ -548,7 +557,19 @@ async fn main() -> Result<()> {
             seeds: seeds_path,
             max,
             once,
+            no_llm,
+            llm_concurrency,
+            max_judgments,
         } => {
+            let llm = if *no_llm {
+                None
+            } else {
+                clover_crawl::llm::Llm::from_env()?
+            };
+            match &llm {
+                Some(l) => eprintln!("LLM judgments on ({})", l.model),
+                None => eprintln!("LLM judgments off (--no-llm, or no DEEPSEEK_API_KEY)"),
+            }
             let mut store = open_store(&cli)?;
             let index = open_index(&cli)?;
             let blobs = open_blobs(&cli)?;
@@ -557,6 +578,9 @@ async fn main() -> Result<()> {
                 once: *once,
                 concurrency: node.concurrency,
                 seeds: seeds::load(seeds_path)?,
+                llm,
+                llm_concurrency: (*llm_concurrency).max(1),
+                max_judgments: *max_judgments,
             };
             let stats = crawl::crawl(&mut store, &index, &blobs, &node.connect(), &opts).await?;
             println!("{stats:?}");

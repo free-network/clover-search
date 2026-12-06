@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 
 use crate::format::{
     Bound, Display, DocInputs, HeadChunk, Piece, Posting, Postings, TermEntry, TierChunk, Weights,
-    dequantize_pagerank, freshness, proxy,
+    dequantize_quality, freshness, proxy,
 };
 use crate::types::TYPE_TERM_PREFIX;
 
@@ -29,7 +29,7 @@ pub const TIER_CHUNK_POSTINGS: usize = 32768;
 /// The doc-local impact postings are tiered by.
 pub fn impact(term: &str, p: &Posting, d: &DocInputs, built_at: u64, w: &Weights) -> f32 {
     let quality =
-        (1.0 + w.alpha * dequantize_pagerank(d.pagerank)) * freshness(d.kind, d.ts, built_at, w);
+        (1.0 + w.alpha * dequantize_quality(d.quality)) * freshness(d.kind, d.ts, built_at, w);
     if term.starts_with(TYPE_TERM_PREFIX) {
         quality
     } else {
@@ -148,7 +148,7 @@ mod tests {
     fn tiers_hold_every_posting_once_in_impact_order() {
         let inputs = |doc: u32| DocInputs {
             dl: 10 + doc % 50,
-            pagerank: (doc % 64) as u8,
+            quality: (doc * 4 % 256) as u8,
             kind: DocKind::Page,
             app: None,
             ts: None,
@@ -159,6 +159,7 @@ mod tests {
             link: format!("freenet:x/{doc}"),
             title: format!("t{doc}"),
             teaser: String::new(),
+            llm_title: None,
         };
         let big: Vec<Posting> = (0..(TIER_CHUNK_POSTINGS as u32 + 1000))
             .map(|doc| Posting {

@@ -36,9 +36,9 @@ use anyhow::{Context, Result, bail, ensure};
 use clover_index::{
     AuthorNames, BUILTIN_APPS, BlockDoc, BlockRef, BucketRef, ChunkHash, ChunkKind, Display,
     DocInputs, DocKind, DocMeta, FORMAT_VERSION, GraphNode, LinkGraph, MANIFEST_SHARD, Manifest,
-    Media, NSFW, PassageBlock, Posting, Preview, RangeRef, ReadRef, TOKENIZER_VERSION,
+    Media, NSFW, PassageBlock, Posting, Preview, RangeRef, ReadRef, Summary, TOKENIZER_VERSION,
     TYPE_TERM_PREFIX, TopSite, TopSites, Weights, app_slug, bucket_of, cut_ranges, cut_words,
-    encode, encode_with_dict, layout_bucket, quantize_pagerank, split_passages, teaser, to_cbor,
+    encode, encode_with_dict, layout_bucket, quantize_quality, split_passages, teaser, to_cbor,
     tokenize, train_dictionary, type_term,
 };
 use rayon::prelude::*;
@@ -59,8 +59,19 @@ const CLOVER_TOKENIZER: &str = "clover";
 /// Weight of each clover-tokenized field: a term occurrence there counts this many
 /// times towards the doc's term frequency and length. A clover-tokenized field missing
 /// here fails the build.
-pub const FIELD_WEIGHTS: [(&str, u32); 4] =
-    [("title", 2), ("text", 1), ("aliases", 2), ("source", 1)];
+pub const FIELD_WEIGHTS: [(&str, u32); 5] = [
+    ("title", 2),
+    ("text", 1),
+    ("aliases", 2),
+    ("source", 1),
+    ("tags", 2),
+];
+
+/// Share of a doc's static quality from its LLM relevancy; the rest is its contract's
+/// PageRank percentile (DESIGN §4, user decision 2026-12-06).
+pub const LLM_SHARE: f32 = 0.5;
+/// LLM relevancy of a doc not judged yet: the middle of the scale.
+const UNJUDGED: f32 = 0.5;
 
 /// Inline titles (tier A) are cut to this many chars; the passage blocks hold all of it.
 pub const TITLE_CHARS: usize = 120;
@@ -546,6 +557,18 @@ struct Corpus {
     names: AuthorNames,
 }
 
+/// Each contract's PageRank as a percentile in `[0, 1]`: the share of contracts ranked
+/// strictly lower, so ties share one.
+fn percentiles(pagerank: &HashMap<String, f32>) -> HashMap<String, f32> {
+    let mut sorted: Vec<f32> = pagerank.values().copied().collect();
+    sorted.sort_by(f32::total_cmp);
+    let top = (sorted.len().max(2) - 1) as f32;
+    pagerank
+        .iter()
+        .map(|(c, &p)| (c.clone(), sorted.partition_point(|&x| x < p) as f32 / top))
+        .collect()
+}
+
 /// The link graph in as few chunks as fit (none when it is empty).
 fn graph_chunks(g: &LinkGraph) -> Result<Vec<Chunk>> {
     if g.nodes.is_empty() {
@@ -669,6 +692,8 @@ fn read_corpus(searcher: &Searcher, schema: &Schema, store: &StoreData) -> Resul
     let f_kind = field(schema, "kind")?;
     let f_ts = field(schema, "ts")?;
     let f_author = field(schema, "author")?;
+    // Optional: indexes built before LLM judgments have none.
+    let f_llm = schema.get_field("llm").ok();
     let fields = text_fields(schema)?;
     ensure!(
         !fields.is_empty(),
@@ -679,6 +704,7 @@ fn read_corpus(searcher: &Searcher, schema: &Schema, store: &StoreData) -> Resul
         store.contracts.iter().map(String::as_str),
         store.edges.iter().map(|(s, d)| (s.as_str(), d.as_str())),
     );
+    let percentile = percentiles(&pagerank);
 
     // Pass 1: stored fields → doc metadata and passages, and each segment's local doc →
     // our doc id.
@@ -727,6 +753,10 @@ fn read_corpus(searcher: &Searcher, schema: &Schema, store: &StoreData) -> Resul
                 parse_kind(&text(f_kind).with_context(|| format!("doc {doc_id} without kind"))?)?;
             let ts = d.get_first(f_ts).and_then(|v| v.as_u64());
             let body = text(f_text).unwrap_or_default();
+            let judgment = f_llm
+                .and_then(|f| d.get_first(f))
+                .and_then(|v| v.as_str())
+                .and_then(crate::llm::Judgment::parse);
             // A preview whose contract was not found to be media (not crawled yet, or
             // not a file) is left out.
             let preview = store
@@ -752,6 +782,11 @@ fn read_corpus(searcher: &Searcher, schema: &Schema, store: &StoreData) -> Resul
                     kind: kind.clone(),
                     item: store.items.get(&doc_id).cloned().unwrap_or_default(),
                 }),
+                llm: judgment.as_ref().map(|j| Summary {
+                    title: j.title.clone(),
+                    description: j.description.clone(),
+                    tags: j.tags.clone(),
+                }),
             };
             let app = store.apps.get(&contract).with_context(|| {
                 format!("doc {doc_id}: its contract {contract} has no processed row")
@@ -761,11 +796,17 @@ fn read_corpus(searcher: &Searcher, schema: &Schema, store: &StoreData) -> Resul
             }
             let inputs = DocInputs {
                 dl: 0, // set from the postings below
-                pagerank: quantize_pagerank(pagerank.get(&contract).copied().unwrap_or(0.0)),
+                quality: quantize_quality(
+                    (1.0 - LLM_SHARE) * percentile.get(&contract).copied().unwrap_or(0.0)
+                        + LLM_SHARE
+                            * judgment
+                                .as_ref()
+                                .map_or(UNJUDGED, |j| f32::from(j.score()) / 100.0),
+                ),
                 kind,
                 app: None, // set from the app table below
                 ts,
-                nsfw: store.nsfw.contains(&doc_id),
+                nsfw: store.nsfw.contains(&doc_id) || judgment.as_ref().is_some_and(|j| j.nsfw),
                 media,
             };
             let data = DocData {
@@ -999,6 +1040,7 @@ fn buckets(corpus: &Corpus, prev: u32, built_at: u64) -> Result<(u32, Vec<Bucket
             link: doc.meta.link.clone(),
             title: cut_words(&doc.meta.title, TITLE_CHARS),
             teaser: doc.teaser.clone(),
+            llm_title: doc.meta.llm.as_ref().map(|s| s.title.clone()),
         }
     };
     let layout = |n: u32| -> Result<Vec<Bucket>> {
