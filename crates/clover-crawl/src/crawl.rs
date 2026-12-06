@@ -1752,6 +1752,11 @@ impl Crawler<'_> {
                     "its author is blocked"
                 }
                 Some((text, _)) => {
+                    if let Some(answer) = llm::trivial(&text) {
+                        self.record_judgment(&hash, &answer)?;
+                        debug!(%hash, "judged without the LLM: no text of its own");
+                        continue;
+                    }
                     j.busy.insert(hash.clone());
                     j.left = j.left.map(|n| n - 1);
                     let contract = match j.contracts.get(&contract_id) {
@@ -1794,6 +1799,21 @@ impl Crawler<'_> {
         Ok(llm::Contract { pages, files })
     }
 
+    /// Store `answer` for `hash` and merge it into its docs.
+    fn record_judgment(&mut self, hash: &str, answer: &llm::Judgment) -> Result<()> {
+        let json = serde_json::to_string(answer)?;
+        self.store
+            .record_llm(hash, LLM_VERSION, unix_now(), &json)?;
+        for doc_id in self.store.docs_with_hash(hash)? {
+            self.index.set_llm(&self.writer, doc_id, &json)?;
+        }
+        // ponytail: a commit per answer, so a later rewrite of the doc (aliases,
+        // sources) reads it back; batch them if commits become the bottleneck.
+        self.writer.commit()?;
+        self.stats.judged += 1;
+        Ok(())
+    }
+
     /// Record the LLM's answer for `hash` and merge it into its docs, or back off.
     fn judged(&mut self, j: &mut Judging, hash: &str, result: Result<llm::Judgment>) -> Result<()> {
         j.busy.remove(hash);
@@ -1801,15 +1821,7 @@ impl Crawler<'_> {
         match result {
             Ok(answer) => {
                 j.failed_in_row = 0;
-                let json = serde_json::to_string(&answer)?;
-                self.store.record_llm(hash, LLM_VERSION, now, &json)?;
-                for doc_id in self.store.docs_with_hash(hash)? {
-                    self.index.set_llm(&self.writer, doc_id, &json)?;
-                }
-                // ponytail: a commit per answer, so a later rewrite of the doc (aliases,
-                // sources) reads it back; batch them if commits become the bottleneck.
-                self.writer.commit()?;
-                self.stats.judged += 1;
+                self.record_judgment(hash, &answer)?;
                 info!(%hash, score = answer.score(), title = %answer.title, "LLM judged");
             }
             Err(e) => {
@@ -2086,7 +2098,15 @@ mod tests {
         let mut e = env();
         e.store.add_seed(&a).unwrap();
         let extracted = Extracted {
-            docs: vec![doc("index.html", "plant tulips in autumn", false)],
+            docs: vec![
+                doc(
+                    "index.html",
+                    "plant tulips in autumn, ten centimetres deep, a hand apart",
+                    false,
+                ),
+                // No text of its own: answered without the model.
+                doc("old.html", "", false),
+            ],
             ..Default::default()
         };
         apply(&mut e, &a, Kind::Website, "S1", &extracted);
@@ -2095,8 +2115,8 @@ mod tests {
         let (hash, text, contract) = c.next_to_judge(&mut j, false).unwrap().expect("a doc");
         assert!(text.text.contains("tulips"), "{text:?}");
         // The tools see the doc's contract: its docs.
-        assert_eq!(contract.pages.len(), 1);
-        assert_eq!(contract.pages[0].0, "index.html");
+        let keys: Vec<&str> = contract.pages.iter().map(|p| p.0.as_str()).collect();
+        assert_eq!(keys, ["index.html", "old.html"]);
         assert!(j.busy.contains(&hash));
         let answer = llm::Judgment {
             title: "Tulips".into(),
@@ -2104,7 +2124,8 @@ mod tests {
             tags: vec!["gardening".into()],
             readable: true,
             substance: llm::Substance::Thin,
-            original: true,
+            copy: false,
+            template: false,
             spam: false,
             complete: true,
             coherence: llm::Coherence::Good,
@@ -2119,6 +2140,10 @@ mod tests {
         // Merged into the doc: its tags are searchable.
         let hits = c.index.query("gardening", 5).unwrap();
         assert_eq!(hits.len(), 1);
+        // The empty doc is answered on the spot, without being sent.
+        assert!(c.next_to_judge(&mut j, false).unwrap().is_none());
+        assert_eq!(c.stats.judged, 2);
+        assert!(j.busy.is_empty());
         assert!(
             c.store
                 .llm_due(unix_now(), LLM_VERSION, true, 10)

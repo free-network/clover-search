@@ -21,18 +21,41 @@ use swiftide::chat_completion::{Tool as _, ToolOutput};
 use swiftide::integrations::openai::{OpenAI, Options};
 use swiftide::traits::AgentContext;
 
-/// Bump when the prompt or [`Judgment`] changes: docs judged by an older version keep
-/// their judgment and are re-judged gradually, after every unjudged doc.
-pub const LLM_VERSION: u32 = 2;
+/// Bump when the prompt or [`Judgment`] changes. Answers of an older version stay in use;
+/// a doc is judged again once its contract was re-fetched after it was judged.
+pub const LLM_VERSION: u32 = 3;
 
 pub const DEFAULT_BASE_URL: &str = "https://api.deepseek.com";
 pub const DEFAULT_MODEL: &str = "deepseek-flash";
 /// Characters of a doc's text sent to the model.
 const MAX_TEXT_CHARS: usize = 6000;
 const MAX_TITLE_CHARS: usize = 120;
-const MAX_DESCRIPTION_CHARS: usize = 1200;
+const MAX_DESCRIPTION_CHARS: usize = 300;
 const MAX_TAGS: usize = 10;
-const MAX_TAG_CHARS: usize = 20;
+/// Longer tags are dropped, not cut: a cut word is no tag.
+const MAX_TAG_CHARS: usize = 32;
+/// A doc with fewer letters and digits than this besides its title is not sent to the
+/// model ([`trivial`]).
+const MIN_TEXT_CHARS: usize = 40;
+/// Words about a page's form rather than its topic; the model is told not to tag with
+/// them, and tags that still are are dropped.
+const FORM_TAGS: &[&str] = &[
+    "stub",
+    "redirect",
+    "mirror",
+    "wikipedia mirror",
+    "copy",
+    "placeholder",
+    "template",
+    "boilerplate",
+    "empty",
+    "empty page",
+    "no content",
+    "page",
+    "website",
+    "html",
+    "wiki",
+];
 const TIMEOUT: Duration = Duration::from_secs(300);
 /// Model turns per judgment (each tool call is one).
 const MAX_STEPS: usize = 8;
@@ -60,29 +83,41 @@ pub enum Coherence {
     Good,
 }
 
-/// The model's answer for one doc, as stored.
+/// The model's answer for one doc, as stored (version 3; [`JudgmentV2`] answers are read
+/// into it).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Judgment {
-    /// A short English title for the document, at most 120 characters.
+    /// A short English title naming the document's subject, at most 120 characters.
+    /// About what it says, not how it is published: no "mirror", "stub", "redirect",
+    /// "Wikipedia", "excerpt", file names, sizes or ids.
     pub title: String,
-    /// What the document is and what it contains, in English plain text, at most 1200
-    /// characters.
+    /// What the document says about its subject, in English plain text, at most 300
+    /// characters. Its content only: not its source, site, format, size, links or
+    /// contract.
     pub description: String,
-    /// Up to 10 lowercase English topic tags, each at most 20 characters.
+    /// Up to 10 lowercase English tags naming its topics (subjects, fields, names,
+    /// places), each at most 32 characters, words separated by spaces. Never words about
+    /// the page's form or quality such as stub, redirect, mirror, copy, placeholder,
+    /// template, empty or wikipedia.
     pub tags: Vec<String>,
     /// True when it holds content a human can actually read: not code dumps, keys,
-    /// hashes, encoded or binary data, or bare lists of identifiers.
+    /// hashes, encoded or binary data, or bare lists of identifiers. False for a page with
+    /// no text of its own besides its title, such as a redirect.
     pub readable: bool,
     /// How much real information it holds.
     pub substance: Substance,
-    /// True when it is its own content: not boilerplate, a default or template page, a
-    /// copy or mirror of something else, or a test page.
-    pub original: bool,
+    /// True when it reproduces content published elsewhere: a mirror, an archive or a
+    /// repost of another work, however faithful.
+    pub copy: bool,
+    /// True when it is boilerplate rather than content: a default, template, sample or
+    /// test page, or generated scaffolding.
+    pub template: bool,
     /// True when it is spam, a scam, SEO filler or machine-generated junk.
     pub spam: bool,
     /// True when it is a finished document: not a stub, placeholder, error page,
-    /// "coming soon" page or empty listing.
+    /// "coming soon" page or empty listing. An excerpt or an article's lead section that
+    /// reads as a whole is complete.
     pub complete: bool,
     /// How well-formed its writing is, in its own language.
     pub coherence: Coherence,
@@ -90,6 +125,43 @@ pub struct Judgment {
     pub hub: bool,
     /// True when it is not safe for work: sexual, pornographic or gory content.
     pub nsfw: bool,
+}
+
+/// A version-2 answer: one `original` where version 3 has `copy` and `template`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JudgmentV2 {
+    title: String,
+    description: String,
+    tags: Vec<String>,
+    readable: bool,
+    substance: Substance,
+    original: bool,
+    spam: bool,
+    complete: bool,
+    coherence: Coherence,
+    hub: bool,
+    nsfw: bool,
+}
+
+impl From<JudgmentV2> for Judgment {
+    /// `original: false` meant copy or template; both lose its points, as before.
+    fn from(v: JudgmentV2) -> Self {
+        Judgment {
+            title: v.title,
+            description: v.description,
+            tags: v.tags,
+            readable: v.readable,
+            substance: v.substance,
+            copy: !v.original,
+            template: !v.original,
+            spam: v.spam,
+            complete: v.complete,
+            coherence: v.coherence,
+            hub: v.hub,
+            nsfw: v.nsfw,
+        }
+    }
 }
 
 impl Judgment {
@@ -103,7 +175,8 @@ impl Judgment {
                 Substance::Moderate => 14,
                 Substance::Rich => 20,
             }
-            + pts(self.original, 15)
+            + pts(!self.template, 10)
+            + pts(!self.copy, 5)
             + pts(!self.spam, 15)
             + pts(self.complete, 10)
             + match self.coherence {
@@ -121,8 +194,18 @@ impl Judgment {
         self.description = cut(&self.description, MAX_DESCRIPTION_CHARS);
         let mut tags: Vec<String> = Vec::new();
         for t in &self.tags {
-            let t = cut(&t.to_lowercase(), MAX_TAG_CHARS);
-            if !t.is_empty() && !tags.contains(&t) && tags.len() < MAX_TAGS {
+            let t = t
+                .to_lowercase()
+                .replace(['-', '_'], " ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !t.is_empty()
+                && t.chars().count() <= MAX_TAG_CHARS
+                && !FORM_TAGS.contains(&t.as_str())
+                && !tags.contains(&t)
+                && tags.len() < MAX_TAGS
+            {
                 tags.push(t);
             }
         }
@@ -130,12 +213,36 @@ impl Judgment {
         self
     }
 
-    /// A stored answer; `None` (logged) for one that no longer parses.
+    /// A stored answer of any version; `None` (logged) for one that no longer parses.
     pub fn parse(json: &str) -> Option<Self> {
         serde_json::from_str(json)
+            .or_else(|_| serde_json::from_str::<JudgmentV2>(json).map(Self::from))
             .inspect_err(|e| tracing::warn!("stored LLM judgment does not parse: {e}"))
             .ok()
     }
+}
+
+/// The answer for a doc with no text of its own besides its title (an empty page, a
+/// redirect), given without asking the model.
+pub fn trivial(d: &DocText) -> Option<Judgment> {
+    let own = d.text.replacen(d.title.trim(), "", 1);
+    if own.chars().filter(|c| c.is_alphanumeric()).count() >= MIN_TEXT_CHARS {
+        return None;
+    }
+    Some(Judgment {
+        title: d.title.trim().chars().take(MAX_TITLE_CHARS).collect(),
+        description: String::new(),
+        tags: Vec::new(),
+        readable: false,
+        substance: Substance::None,
+        copy: false,
+        template: true,
+        spam: false,
+        complete: false,
+        coherence: Coherence::Poor,
+        hub: false,
+        nsfw: false,
+    })
 }
 
 fn unix_now() -> i64 {
@@ -169,7 +276,31 @@ in English whatever the document's language. You may look at the rest of the con
 document comes from (its other pages, and a website's files) when that helps you judge it, \
 for example to tell a template or a copy from original content; most documents need no \
 tools. Judge the document itself, not the rest of the contract. When done, call `stop` \
-with your judgment as its arguments.";
+with your judgment as its arguments.
+
+Title, description and tags are shown to searchers and must follow one standard for \
+every document:
+- They are about the document's subject only. Its form, source and quality (a mirror, a \
+copy, a redirect, a stub, an excerpt, a template, which site or wiki it comes from, its \
+size or format) go only in the fields made for them: copy, template, complete, readable, \
+substance. Never write words like mirror, stub, redirect, Wikipedia, excerpt, page, \
+document or website about the document itself.
+- Title: the name of the subject as a searcher would type it, in its usual spelling: \
+\"Bernstein polynomial\", \"Joseph L. Doob\", \"Skandragon's Dev Notes\". For a post \
+or article with a headline of its own, that headline. Add a short qualifier in \
+parentheses only to tell apart a common name: \"Decline (disambiguation)\", \"DM32 \
+(calculator)\". No prefixes, suffixes, dashes or quotes around it.
+- Description: one or two plain sentences, present tense, starting with what the subject \
+is or what the text says: \"A polynomial written as a linear combination of Bernstein \
+basis polynomials, used to approximate continuous functions.\" Never start with \"This \
+page\", \"This document\", \"A mirror of\" or the title. Empty when the document says \
+nothing beyond its title.
+- Tags: 3 to 8, most specific first: the subject itself if it is a known term, then its \
+field, then the broader field, then notable people, places, software or organizations it \
+is about. Singular lowercase nouns as they are commonly written (\"number theory\", \
+\"privacy\", \"rust\"), spaces between words, no hyphens. Use the common broad field \
+names: mathematics, physics, computer science, cryptography, software, freenet, politics, \
+history, art, music, literature, science, technology.";
 
 fn prompt(d: &DocText, c: &Contract) -> String {
     let text: String = d.text.chars().take(MAX_TEXT_CHARS).collect();
@@ -452,14 +583,24 @@ mod tests {
         Judgment {
             title: format!("  {}  ", "long title ".repeat(20)),
             description: "x".repeat(1300),
-            tags: ["Freenet", "freenet", " ", "a-tag-much-longer-than-twenty"]
-                .into_iter()
-                .map(String::from)
-                .chain((0..20).map(|i| format!("t{i}")))
-                .collect(),
+            tags: [
+                "Freenet",
+                "freenet",
+                " ",
+                "Number-Theory",
+                "number theory",
+                "Wikipedia mirror",
+                "stub",
+                "a tag much longer than thirty two chars",
+            ]
+            .into_iter()
+            .map(String::from)
+            .chain((0..20).map(|i| format!("t{i}")))
+            .collect(),
             readable: true,
             substance: Substance::Rich,
-            original: true,
+            copy: false,
+            template: false,
             spam: false,
             complete: true,
             coherence: Coherence::Good,
@@ -475,7 +616,8 @@ mod tests {
         let junk = Judgment {
             readable: false,
             substance: Substance::None,
-            original: false,
+            copy: true,
+            template: true,
             spam: true,
             complete: false,
             coherence: Coherence::Poor,
@@ -486,12 +628,53 @@ mod tests {
         let c = j.clean();
         assert_eq!(c.title.chars().count(), 120);
         assert!(!c.title.starts_with(' '));
-        assert_eq!(c.description.chars().count(), 1200);
+        assert_eq!(c.description.chars().count(), 300);
         assert_eq!(c.tags.len(), 10);
-        assert_eq!(c.tags[..2], ["freenet", "a-tag-much-longer-th"]);
+        // Lowercased, hyphens as spaces, form words and over-long tags dropped, deduped.
+        assert_eq!(c.tags[..3], ["freenet", "number theory", "t0"]);
         let back = Judgment::parse(&serde_json::to_string(&c).unwrap()).unwrap();
         assert_eq!(back, c);
         assert!(Judgment::parse(r#"{"title":"x"}"#).is_none());
+    }
+
+    #[test]
+    fn version_2_answers_still_parse_and_score_the_same() {
+        let v2 = |original: bool| {
+            format!(
+                r#"{{"title":"T","description":"D","tags":["a"],"readable":true,
+                "substance":"thin","original":{original},"spam":false,"complete":true,
+                "coherence":"good","hub":false,"nsfw":false}}"#
+            )
+        };
+        let orig = Judgment::parse(&v2(true)).unwrap();
+        assert!(!orig.copy && !orig.template);
+        // Version 2: 20 + 7 + 15 (original) + 15 + 10 + 10.
+        assert_eq!(orig.score(), 77);
+        let not = Judgment::parse(&v2(false)).unwrap();
+        assert!(not.copy && not.template);
+        assert_eq!(not.score(), 62);
+    }
+
+    #[test]
+    fn docs_without_text_of_their_own_are_not_sent() {
+        let doc = |title: &str, text: &str| DocText {
+            kind: "page".into(),
+            title: title.into(),
+            link: "freenet:x/a.html".into(),
+            text: text.into(),
+        };
+        let j = trivial(&doc("Bicantellated 8-simplex", "Bicantellated 8-simplex")).unwrap();
+        assert_eq!(j.title, "Bicantellated 8-simplex");
+        assert!(!j.readable && !j.complete && j.template && j.tags.is_empty());
+        assert_eq!(j.score(), 20);
+        assert!(trivial(&doc("Empty", "")).is_some());
+        assert!(
+            trivial(&doc(
+                "T",
+                "T A real sentence with more than forty letters in it."
+            ))
+            .is_none()
+        );
     }
 
     #[test]

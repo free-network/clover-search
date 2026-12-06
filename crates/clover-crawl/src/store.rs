@@ -1237,7 +1237,8 @@ impl Store {
 
     /// Up to `limit` content hashes due for an LLM judgment at `now`, each with one doc
     /// having it and that doc's contract: never judged first, then (with `stale`) ones
-    /// judged by a version older than `version`, then failed ones whose back-off is over.
+    /// judged by a version older than `version` whose contract was fetched again since
+    /// (until then the old answer serves), then failed ones whose back-off is over.
     /// Within each, every contract's first [`LLM_FIRST_PER_CONTRACT`] go first, so one huge
     /// site can't take the budget, and then higher PageRank ([`Self::set_llm_ranks`]).
     /// Docs of blocked contracts are left out.
@@ -1259,7 +1260,10 @@ impl Store {
                      (SELECT contract_id FROM blocklist WHERE contract_id IS NOT NULL)
                  AND (l.hash IS NULL
                       OR (l.next_try <= ?1
-                          AND (l.result IS NULL OR (?3 AND l.version < ?2))))
+                          AND (l.result IS NULL
+                               OR (?3 AND l.version < ?2
+                                   AND (SELECT fetched_at FROM contracts c
+                                        WHERE c.id = d.contract_id) > l.judged_at))))
                GROUP BY d.hash),
              ranked AS (
                SELECT due.*, COALESCE(r.rank, 0) AS rank,
@@ -2182,6 +2186,16 @@ mod tests {
             .unwrap();
         s.block_contract("B", "test").unwrap();
         s.record_llm("stale", 1, 10, "{}").unwrap();
+        // An older version's answer serves until its contract is fetched again.
+        s.add_seed("A").unwrap();
+        s.record_ok("A", 5, 1000).unwrap();
+        assert!(
+            s.llm_due(50, 2, true, 10)
+                .unwrap()
+                .iter()
+                .all(|(h, _, _)| h != "stale")
+        );
+        s.record_ok("A", 20, 1000).unwrap();
         let backoff = |f: u32| 100 * (i64::from(f) + 1);
         assert_eq!(s.record_llm_failure("failed", 2, 10, backoff).unwrap(), 1);
         let hashes = |now, stale| -> Vec<(String, u64)> {

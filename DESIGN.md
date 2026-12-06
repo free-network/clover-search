@@ -121,8 +121,15 @@ structured prompt against an OpenAI-compatible endpoint, by default DeepSeek's
 `deepseek-flash`; `DEEPSEEK_API_KEY` in `.env`, optionally `LLM_BASE_URL`,
 `LLM_MODEL`). The model is shown the doc's kind, link, title and its first 6000
 chars of text (after processing, so a website's rendered text too) and answers a
-`Judgment`: an English title (≤ 120 chars), description (≤ 1200 chars) and up to 10
-tags (≤ 20 chars), and the relevancy criteria of §4, plus `nsfw`. The model runs as a
+`Judgment`: an English title (≤ 120 chars), description (≤ 300 chars) and up to 10
+topic tags (≤ 32 chars; longer ones and form words like "stub" or "mirror" are dropped,
+hyphens become spaces), and the relevancy criteria of §4, plus `nsfw`. The system prompt
+sets one labeling standard: title, description and tags are about the subject only (the
+subject's name as searched; one or two sentences saying what it is; 3-8 tags, most
+specific first, common broad field names), while form and source (copy, template,
+redirect, stub) go only into the criteria. A doc with fewer than 40 letters and digits
+besides its title (an empty page, a redirect) is not sent: it gets a fixed answer
+(unreadable, no substance, incomplete, template). The model runs as a
 swiftide agent (at most 8 turns) and answers through a `stop` tool whose arguments are
 the `Judgment` schema. Its tools read only the doc's own contract, so a judgment depends
 on nothing else (user decision 2026-12-06): `list_pages` / `read_page` (the contract's
@@ -133,7 +140,9 @@ one), with the `LLM_VERSION` it was made by. Processing merges it into the doc's
 index entry (stored `llm`, searchable `tags`), and an answer arriving during the crawl
 rewrites the docs with that hash in place. Judging runs beside fetching
 (`--llm-concurrency`, default 16; `--max-judgments`; `--no-llm`): unjudged docs first,
-then docs judged by an older `LLM_VERSION`, which keep their old answer until then; a
+then docs judged by an older `LLM_VERSION` whose contract was fetched again since they
+were judged (until then the old answer serves: version 2 answers are read with their
+`original` as both `copy` and `template`); a
 `--once` run waits for unjudged docs only. Docs of blocked contracts and authors are
 not sent, nor `#noindex` ones (never indexed). A failed request backs off per doc like
 a failed fetch (`backoff(failures)`), keeping any older answer; 10 failures in a row
@@ -516,7 +525,8 @@ are not followed; a comment the page owner hid is not indexed.
   |---|---|---|
   | `readable`: content a human can read | bool | 20 |
   | `substance` | none / thin / moderate / rich | 0 / 7 / 14 / 20 |
-  | `original`: not boilerplate, template, copy or test | bool | 15 |
+  | `template`: boilerplate, default, sample or test page | bool | 10 when false |
+  | `copy`: reproduces content published elsewhere (mirror, archive) | bool | 5 when false |
   | `spam`: spam, scam, SEO filler, machine junk | bool | 15 when false |
   | `complete`: not a stub, placeholder or error page | bool | 10 |
   | `coherence` | poor / ok / good | 0 / 5 / 10 |
@@ -1776,6 +1786,15 @@ nothing outside it. Summaries are in English; titles ≤ 120 chars, descriptions
 tags of ≤ 20 chars. An `LLM_VERSION` bump re-judges gradually. Retries back off like
 fetches. A UI setting swaps in the LLM's title and description; tags show as badges.
 Format v7.
+
+**LLM judgment v3 (2026-12-07, user decisions).** From a review of 19k v2 answers: docs
+without text of their own get a fixed answer without a call; tags are topics only (≤ 32
+chars, form words dropped); titles and descriptions follow one labeling standard about
+the subject, never its form or source; descriptions ≤ 300 chars; a lead-only article is
+complete and a redirect unreadable; `original` is split into `template` (10 points) and
+`copy` (5), so a faithful mirror keeps the template points. v2 answers stay in use until
+their contract is re-fetched. Website redirect pages (`<meta http-equiv="refresh">`)
+link to their target, so their title works as an alias of it (extractor v4).
 
 **LLM spend limit and queue order (2026-12-07, user decision).** At most $0.50 per
 sliding hour on LLM requests, priced from each response's token usage and kept in a
