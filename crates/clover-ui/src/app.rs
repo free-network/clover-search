@@ -1860,10 +1860,10 @@ fn Reader(r: ReadRef, query: String, back: String, on_back: EventHandler<MouseEv
         },
         Some(Ok(reading)) => {
             let all = &reading.docs;
-            let item = clover_extract::read::select(all, &r.item);
+            let item = clover_extract::read::thread(all, &r.item);
             let everything = whole() || item.is_empty();
-            let shown: Vec<_> = if everything {
-                all.iter().take(limit()).collect()
+            let shown: Vec<(&clover_extract::Doc, usize)> = if everything {
+                all.iter().take(limit()).map(|d| (d, 0)).collect()
             } else {
                 item.clone()
             };
@@ -1884,12 +1884,16 @@ fn Reader(r: ReadRef, query: String, back: String, on_back: EventHandler<MouseEv
                         if all.is_empty() { "Nothing readable in this contract." } else { "The contract no longer holds this item; here is everything it holds." }
                     }
                 }
-                for (i, d) in shown.into_iter().enumerate() {
+                for (i, (d, depth)) in shown.into_iter().enumerate() {
                     ReaderDoc {
                         key: "{i}-{d.item_key}",
                         doc: d.clone(),
                         terms: terms.clone(),
-                        reply: i > 0 && !whole(),
+                        depth,
+                        // The item opened, when it is a reply inside its thread.
+                        focus: !whole() && i > 0 && d.item_key == r.item,
+                        kind: r.kind.clone(),
+                        query: query.clone(),
                         page: reading
                             .page
                             .clone()
@@ -1928,7 +1932,12 @@ fn Reader(r: ReadRef, query: String, back: String, on_back: EventHandler<MouseEv
 fn ReaderDoc(
     doc: clover_extract::Doc,
     terms: Vec<String>,
-    reply: bool,
+    /// How deep in its thread (0: the item or the post it answers).
+    depth: usize,
+    focus: bool,
+    /// The reader's contract kind (a repost shares a doc of the same app).
+    kind: String,
+    query: String,
     /// A website page: its contract and HTML.
     page: Option<(String, String)>,
 ) -> Element {
@@ -1945,8 +1954,46 @@ fn ReaderDoc(
         .ts
         .map(|ts| link::relative_time(ts, js_sys::Date::now() as u64));
     let open = link::resolve(&doc.link).ok();
+    let mut reading = use_context::<Signal<Option<ReadRef>>>();
+    // The shared doc of a repost (`<contract>/<item>`), opened in the reader.
+    let shared = doc
+        .repost_of
+        .as_deref()
+        .and_then(|s| s.split_once('/'))
+        .map(|(c, item)| {
+            let r = ReadRef {
+                contract: c.to_owned(),
+                kind: kind.clone(),
+                item: item.to_owned(),
+            };
+            let idx = current_hash().and_then(|h| link::hash_param(&h, "idx").map(str::to_owned));
+            (link::read_hash(&query, &r, idx.as_deref()), r)
+        });
+    // Everything it shows; its preview is the first of them (else on its own).
+    let attachments: Vec<String> = if doc.attachments.is_empty() {
+        vec![]
+    } else {
+        doc.attachments
+            .iter()
+            .map(|a| {
+                if a.contains(':') {
+                    a.clone()
+                } else {
+                    format!("freenet:{a}")
+                }
+            })
+            .collect()
+    };
+    let class = match (depth, focus) {
+        (0, _) => "reader-doc".to_owned(),
+        (d, f) => format!(
+            "reader-doc reply depth-{}{}",
+            d.min(6),
+            if f { " focus" } else { "" }
+        ),
+    };
     rsx! {
-        section { class: if reply { "reader-doc reply" } else { "reader-doc" },
+        section { class: "{class}",
             if !doc.title.trim().is_empty() {
                 h2 {
                     for (i, (t, hit)) in title.into_iter().enumerate() {
@@ -1968,8 +2015,34 @@ fn ReaderDoc(
                     a { href: "{t.href()}", target: "_blank", rel: "noopener", "Open in its app" }
                 }
             }
-            if let Some(p) = preview {
-                MediaPreview { preview: p, title: doc.title.clone() }
+            if let Some((href, r)) = shared {
+                p { class: "reader-repost",
+                    "Reposted: "
+                    a {
+                        // Ours, not a page change: else the node shell's link interceptor
+                        // turns it into a navigation that closes our WebSocket.
+                        "data-freenet-no-intercept": "true",
+                        href: "{href}",
+                        onclick: move |e| {
+                            e.prevent_default();
+                            let nsfw = current_hash().is_some_and(|h| link::hash_nsfw(&h));
+                            set_hash(&href, nsfw);
+                            reading.set(Some(r.clone()));
+                        },
+                        "read the shared post"
+                    }
+                }
+            }
+            if attachments.is_empty() {
+                if let Some(p) = preview {
+                    MediaPreview { preview: p, title: doc.title.clone() }
+                }
+            } else {
+                div { class: "reader-attachments",
+                    for (i, a) in attachments.into_iter().enumerate() {
+                        div { key: "{i}", {rich::image(a, doc.title.clone())} }
+                    }
+                }
             }
             if let Some((contract, html)) = page {
                 rich::PageView { contract, path: doc.item_key.clone(), html, terms: terms.clone(), title: doc.title.clone() }

@@ -118,16 +118,41 @@ pub fn page_html(kind: &str, state: &[u8], item: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// The docs to show for item `item`: the item, then its replies (a post's comments),
-/// in the contract's order. Empty when the contract no longer holds it.
-pub fn select<'a>(docs: &'a [Doc], item: &str) -> Vec<&'a Doc> {
-    let replies = item
-        .strip_prefix("post/")
-        .map(|id| format!("comment/{id}/"));
-    let is_reply = |d: &Doc| replies.as_ref().is_some_and(|p| d.item_key.starts_with(p));
-    let mut out: Vec<&Doc> = docs.iter().filter(|d| d.item_key == item).collect();
-    if !out.is_empty() {
-        out.extend(docs.iter().filter(|d| is_reply(d)));
+/// The thread item `item` is in, as `(doc, depth)`: the doc it ultimately answers
+/// (following [`Doc::reply_to`] within the contract: a comment's post), then every reply
+/// under the doc it answers, depth first, in the contract's order. An item that answers
+/// nothing is the thread's root. Empty when the contract no longer holds it.
+pub fn thread<'a>(docs: &'a [Doc], item: &str) -> Vec<(&'a Doc, usize)> {
+    let find = |key: &str| docs.iter().find(|d| d.item_key == key);
+    let Some(mut root) = find(item) else {
+        return vec![];
+    };
+    // Bounded: a reply_to loop cannot hang the reader.
+    for _ in 0..docs.len() {
+        match root.reply_to.as_deref().and_then(find) {
+            Some(parent) if parent.item_key != root.item_key => root = parent,
+            _ => break,
+        }
+    }
+    let mut out = vec![(root, 0)];
+    let mut stack = vec![(root.item_key.as_str(), 0)];
+    let mut seen = std::collections::HashSet::from([root.item_key.as_str()]);
+    while let Some((key, depth)) = stack.pop() {
+        let at = out
+            .iter()
+            .position(|(d, _)| d.item_key == key)
+            .expect("pushed with its doc");
+        let children: Vec<&Doc> = docs
+            .iter()
+            .filter(|d| d.reply_to.as_deref() == Some(key) && seen.insert(d.item_key.as_str()))
+            .collect();
+        // Insert right after the parent's subtree so far: the parent, then its replies.
+        for (i, c) in children.iter().enumerate() {
+            out.insert(at + 1 + i, (*c, depth + 1));
+        }
+        for c in children.iter().rev() {
+            stack.push((c.item_key.as_str(), depth + 1));
+        }
     }
     out
 }
@@ -157,26 +182,44 @@ mod tests {
     }
 
     #[test]
-    fn item_and_replies() {
-        let docs: Vec<Doc> = [
-            "profile",
-            "post/1",
-            "comment/1/a",
-            "post/2",
-            "comment/2/b",
-            "comment/1/c",
-        ]
-        .map(doc)
-        .into();
+    fn threads_follow_reply_to() {
+        let reply = |item: &str, to: &str| Doc {
+            reply_to: Some(to.into()),
+            ..doc(item)
+        };
+        let docs: Vec<Doc> = vec![
+            doc("profile"),
+            doc("post/1"),
+            reply("comment/1/a", "post/1"),
+            doc("post/2"),
+            reply("comment/2/b", "post/2"),
+            reply("comment/1/c", "post/1"),
+            reply("comment/1/d", "comment/1/a"),
+            reply("comment/1/e", "comment/1/d"),
+            // Answers a comment the post no longer has: not in the thread.
+            reply("comment/1/f", "comment/1/gone"),
+        ];
         let keys = |item| {
-            select(&docs, item)
+            thread(&docs, item)
                 .iter()
-                .map(|d| d.item_key.clone())
+                .map(|(d, depth)| format!("{}@{depth}", d.item_key))
                 .collect::<Vec<_>>()
         };
-        assert_eq!(keys("post/1"), ["post/1", "comment/1/a", "comment/1/c"]);
-        assert_eq!(keys("profile"), ["profile"]);
+        let one = [
+            "post/1@0",
+            "comment/1/a@1",
+            "comment/1/d@2",
+            "comment/1/e@3",
+            "comment/1/c@1",
+        ];
+        assert_eq!(keys("post/1"), one);
+        assert_eq!(keys("comment/1/e"), one, "a comment shows its whole thread");
+        assert_eq!(keys("profile"), ["profile@0"]);
+        assert_eq!(keys("comment/1/f"), ["comment/1/f@0"]);
         assert!(keys("post/9").is_empty());
+        // A loop ends.
+        let looped = vec![reply("x", "y"), reply("y", "x")];
+        assert_eq!(thread(&looped, "x").len(), 2);
     }
 
     #[test]
@@ -240,7 +283,7 @@ mod tests {
             let code = f.code.unwrap();
             match read(kind, id, &code.hash, &f.state, &code.params) {
                 Ok(docs) => {
-                    let sel = select(&docs, item);
+                    let sel: Vec<&Doc> = thread(&docs, item).into_iter().map(|(d, _)| d).collect();
                     println!(
                         "{kind} {id}: {} docs, {} for {item:?}",
                         docs.len(),

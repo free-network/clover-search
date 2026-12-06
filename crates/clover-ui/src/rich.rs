@@ -87,7 +87,7 @@ fn MdNode(node: Md, terms: Vec<String>) -> Element {
 
 /// A Markdown image, loaded on click like a result's preview: from the node for
 /// Freenet links, or from the web (marked as such).
-fn image(src: String, alt: String) -> Element {
+pub(crate) fn image(src: String, alt: String) -> Element {
     let preview = |contract: &str, file: Option<&str>| Preview {
         contract: contract.to_owned(),
         mime: String::new(),

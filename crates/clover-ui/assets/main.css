@@ -632,6 +632,14 @@ footer a { color: var(--green); }
   border-radius: 0.9rem; background: var(--card); box-shadow: var(--shadow);
 }
 .reader-doc.reply { margin-left: 1.5rem; }
+/* Replies nest under what they answer (Doc::reply_to). */
+.reader-doc.depth-2 { margin-left: 2.5rem; }
+.reader-doc.depth-3 { margin-left: 3.5rem; }
+.reader-doc.depth-4 { margin-left: 4.5rem; }
+.reader-doc.depth-5, .reader-doc.depth-6 { margin-left: 5.5rem; }
+.reader-doc.focus { border-left: 4px solid var(--stem); }
+.reader-repost { margin: 0.4rem 0; padding: 0.4rem 0.7rem; border-left: 3px solid var(--card-border); color: var(--muted); }
+.reader-attachments { display: flex; flex-wrap: wrap; gap: 0.6rem; margin: 0.5rem 0; }
 .reader-doc > h2 { margin: 0 0 0.3rem; font-size: 1.2rem; overflow-wrap: anywhere; }
 .reader-doc .meta { display: flex; flex-wrap: wrap; gap: 0.4rem; color: var(--muted); font-size: 0.88rem; }
 .reader-text { overflow-wrap: anywhere; line-height: 1.55; margin: 0.6rem 0 0; }
