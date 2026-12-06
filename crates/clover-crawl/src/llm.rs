@@ -330,18 +330,40 @@ impl Llm {
             .context("LLM request timed out")??;
         match agent.stop_reason() {
             Some(StopReason::RequestedByTool(_, Some(args))) => {
-                let answer: Judgment = serde_json::from_value(args.clone())
-                    .context("the LLM's answer does not match the judgment")?;
-                Ok(answer.clean())
+                Ok(parse_answer(args)?.clean())
             }
             other => bail!("the LLM stopped without a judgment: {other:?}"),
         }
     }
 }
 
+/// The stop tool's arguments as a [`Judgment`]. Models sometimes wrap them in an
+/// object named after the schema (`{"judgment": {...}}`, seen with deepseek-flash).
+fn parse_answer(args: &serde_json::Value) -> Result<Judgment> {
+    let direct = serde_json::from_value::<Judgment>(args.clone());
+    match (direct, args.as_object()) {
+        (Ok(j), _) => Ok(j),
+        (Err(e), Some(o)) if o.len() == 1 && o.values().all(|v| v.is_object()) => {
+            serde_json::from_value(o.values().next().expect("one value").clone())
+                .map_err(|_| e)
+                .context("the LLM's answer does not match the judgment")
+        }
+        (Err(e), _) => Err(e).context("the LLM's answer does not match the judgment"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wrapped_answer_is_unwrapped() {
+        let j = serde_json::to_value(judgment()).unwrap();
+        assert!(parse_answer(&j).is_ok());
+        assert!(parse_answer(&serde_json::json!({ "judgment": j })).is_ok());
+        assert!(parse_answer(&serde_json::json!({ "judgment": 1 })).is_err());
+        assert!(parse_answer(&serde_json::json!({ "a": {}, "b": {} })).is_err());
+    }
 
     fn judgment() -> Judgment {
         Judgment {

@@ -1758,7 +1758,7 @@ impl Crawler<'_> {
                 // sources) reads it back; batch them if commits become the bottleneck.
                 self.writer.commit()?;
                 self.stats.judged += 1;
-                debug!(%hash, score = answer.score(), title = %answer.title, "judged");
+                info!(%hash, score = answer.score(), title = %answer.title, "LLM judged");
             }
             Err(e) => {
                 self.stats.judge_failed += 1;
