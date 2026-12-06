@@ -539,9 +539,37 @@ fn create_parent(path: &Path) -> Result<()> {
 }
 
 /// Open (creating) a database file and bring it to its latest schema.
+/// See [`Store::write_tx`].
+enum WriteTx<'a> {
+    Top(rusqlite::Transaction<'a>),
+    Nested(rusqlite::Savepoint<'a>),
+}
+
+impl WriteTx<'_> {
+    fn commit(self) -> rusqlite::Result<()> {
+        match self {
+            Self::Top(t) => t.commit(),
+            Self::Nested(s) => s.commit(),
+        }
+    }
+}
+
+impl std::ops::Deref for WriteTx<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        match self {
+            Self::Top(t) => t,
+            Self::Nested(s) => s,
+        }
+    }
+}
+
 fn open_migrated(path: &Path, migrations: &Migrations, what: &str) -> Result<Connection> {
     create_parent(path)?;
     let mut conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+    // Wait for the other process's lock instead of failing at once (SQLite's default is 0);
+    // the renderer raises it further (see `set_busy_timeout`).
+    conn.busy_timeout(std::time::Duration::from_secs(60))?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     // The crawler and the renderer open the same databases; when both start at once, one
     // may migrate between the other reading the schema version and applying it. Its retry
@@ -872,7 +900,7 @@ impl Store {
     /// allocated the first time a `(contract, item key)` is seen and kept from then on, also
     /// across reprocessing.
     pub fn assign_doc_ids(&mut self, contract_id: &str, item_keys: &[String]) -> Result<Vec<u64>> {
-        let tx = self.conn.savepoint()?;
+        let tx = self.write_tx()?;
         let ids = {
             // Look up before inserting: an upsert would advance the AUTOINCREMENT counter
             // even when it hits an existing row, leaving holes in the id space.
@@ -905,7 +933,7 @@ impl Store {
     /// `unknown` whose code now belongs to this app are marked for re-processing and made
     /// due at `now`; returns how many.
     pub fn record_processed(&mut self, f: &ProcessedOutcome) -> Result<usize> {
-        let tx = self.conn.savepoint()?;
+        let tx = self.write_tx()?;
         tx.execute(
             "INSERT INTO processed
                 (contract_id, kind, state_hash, title, classify_version, extractor_version,
@@ -1030,7 +1058,7 @@ impl Store {
     /// Forget the processed state hash of these contracts, so their next fetch re-processes
     /// them even when unchanged, and make them due at `now`.
     fn redo(&mut self, ids: &[String], now: i64) -> Result<()> {
-        let tx = self.conn.savepoint()?;
+        let tx = self.write_tx()?;
         {
             let mut forget =
                 tx.prepare_cached("UPDATE processed SET state_hash = NULL WHERE contract_id = ?1")?;
@@ -1055,7 +1083,7 @@ impl Store {
         state_blob: &str,
         code: Option<(&str, &str, &[u8])>,
     ) -> Result<Vec<String>> {
-        let tx = self.conn.savepoint()?;
+        let tx = self.write_tx()?;
         let (old_state, old_code): (Option<String>, Option<String>) = tx.query_row(
             "SELECT state_blob, code_blob FROM contracts WHERE id = ?1",
             [id],
@@ -1119,7 +1147,7 @@ impl Store {
         now: i64,
         next: i64,
     ) -> Result<Option<String>> {
-        let tx = self.conn.savepoint()?;
+        let tx = self.write_tx()?;
         let old: Option<String> = tx
             .query_row(
                 "SELECT blob FROM renders WHERE contract_id = ?1",
@@ -1298,6 +1326,21 @@ impl Store {
 
     /// How long a writer waits for the other process's lock (the render service shares
     /// `crawl.sqlite` with the crawler, whose batches can hold it for a while).
+    /// A write transaction holding the write lock from its start. A deferred one that
+    /// reads and then writes fails with "database is locked" when another process (crawler,
+    /// renderer) committed in between: SQLite skips the busy handler then.
+    /// Inside a caller's transaction it is a savepoint (the outer one holds the lock).
+    fn write_tx(&mut self) -> Result<WriteTx<'_>> {
+        Ok(if self.conn.is_autocommit() {
+            WriteTx::Top(
+                self.conn
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?,
+            )
+        } else {
+            WriteTx::Nested(self.conn.savepoint()?)
+        })
+    }
+
     pub fn set_busy_timeout(&self, timeout: std::time::Duration) -> Result<()> {
         self.conn.busy_timeout(timeout)?;
         Ok(())
@@ -1369,7 +1412,7 @@ impl Store {
         if found.is_empty() {
             return Ok(done);
         }
-        let tx = self.conn.savepoint()?;
+        let tx = self.write_tx()?;
         let depth: u32 = tx.query_row("SELECT depth FROM contracts WHERE id = ?1", [src], |r| {
             r.get(0)
         })?;
@@ -1563,7 +1606,7 @@ impl Store {
     /// `(contract_id, author hex)` pairs. The id is derived from the author, so an existing
     /// row is never changed.
     pub fn add_freebird_authors(&mut self, rows: &[(String, String)]) -> Result<()> {
-        let tx = self.conn.savepoint()?;
+        let tx = self.write_tx()?;
         {
             let mut ins = tx.prepare_cached(
                 "INSERT INTO freebird_authors VALUES (?1, ?2)
@@ -1591,7 +1634,7 @@ impl Store {
 
     /// `(room_id, owner_vk base58)` pairs.
     pub fn add_river_rooms(&mut self, rows: &[(String, String)]) -> Result<()> {
-        let tx = self.conn.savepoint()?;
+        let tx = self.write_tx()?;
         {
             let mut ins = tx.prepare_cached(
                 "INSERT INTO river_rooms VALUES (?1, ?2) ON CONFLICT (room_id) DO NOTHING",
@@ -1664,7 +1707,7 @@ impl Store {
         contract_id: Option<&str>,
         rows: &[Source],
     ) -> Result<BTreeSet<String>> {
-        let tx = self.conn.savepoint()?;
+        let tx = self.write_tx()?;
         let mut touched = BTreeSet::new();
         {
             let mut old = tx.prepare_cached(
@@ -1881,6 +1924,27 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Prod's renderer died with "database is locked" when the crawler committed while
+    /// `record_render` ran: a deferred transaction that read first could not take the
+    /// write lock and SQLite skipped the busy handler.
+    #[test]
+    fn record_render_waits_for_a_concurrent_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let (crawl, processed) = (dir.path().join("crawl.sqlite"), dir.path().join("processed.sqlite"));
+        let mut store = Store::open(&crawl, &processed).unwrap();
+        store.record_render("a", "b1", "s1", 1, 2).unwrap();
+        let other = Connection::open(&crawl).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            other.execute("UPDATE renders SET failures = 0", []).unwrap();
+            other.execute_batch("COMMIT").unwrap();
+        });
+        // Reads while the other connection holds the write lock, then commits after it.
+        store.record_render("a", "b2", "s2", 3, 4).unwrap();
+        writer.join().unwrap();
+    }
 
     fn discovered(id: &str, candidate: bool) -> Discovered {
         Discovered {
