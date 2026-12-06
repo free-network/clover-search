@@ -25,6 +25,8 @@ mod graph_view;
 #[cfg(target_arch = "wasm32")]
 mod node;
 #[cfg(target_arch = "wasm32")]
+mod report;
+#[cfg(target_arch = "wasm32")]
 mod rich;
 #[cfg(target_arch = "wasm32")]
 mod worker;

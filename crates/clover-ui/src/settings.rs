@@ -20,6 +20,8 @@ pub const NSFW: &str = "nsfw";
 pub const SIDE: &str = "side";
 /// Show the LLM's titles and descriptions in results: `"1"` or `"0"`.
 pub const LLM: &str = "llm";
+/// Send error reports through sentry-relay (DESIGN §6 "Error reports"): `"1"` or `"0"`.
+pub const REPORTS: &str = "reports";
 
 /// Earlier generations of the delegate, newest first: (code hash, key), base58. When
 /// the current delegate holds nothing, the UI copies the newest one that holds

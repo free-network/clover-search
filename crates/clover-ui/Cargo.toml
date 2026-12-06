@@ -30,9 +30,11 @@ dioxus = { version = "=0.7.10", features = ["web"] }
 clover-extract = { path = "../clover-extract" }
 freenet-stdlib = { version = "0.12.2", features = ["net"] }
 js-sys = "=0.3.95"
+# Opt-in error reports, sealed to the relay and dropped into its Freenet inbox.
+sentry-relay = { git = "https://github.com/free-network/sentry-relay", rev = "63c789fef225c4f7fdb2df2d1f60e0343e9a7aae" }
 wasm-bindgen = "=0.2.118"
 wasm-bindgen-futures = "=0.4.68"
-web-sys = { version = "=0.3.95", features = ["Blob", "BlobPropertyBag", "console", "DedicatedWorkerGlobalScope", "Document", "Element", "Event", "EventTarget", "HtmlElement", "Location", "MessageEvent", "Performance", "PerformanceEntry", "Url", "WebSocket", "Window", "Worker", "WorkerOptions", "WorkerType"] }
+web-sys = { version = "=0.3.95", features = ["Blob", "BlobPropertyBag", "console", "DedicatedWorkerGlobalScope", "Document", "Element", "ErrorEvent", "Event", "EventTarget", "HtmlElement", "Location", "MessageEvent", "Performance", "PerformanceEntry", "PromiseRejectionEvent", "Url", "WebSocket", "Window", "Worker", "WorkerOptions", "WorkerType"] }
 
 [dev-dependencies]
 clover-index = { workspace = true, features = ["build"] }

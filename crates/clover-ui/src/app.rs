@@ -105,6 +105,8 @@ pub fn App() -> Element {
             c.set(Some(up))
         })
     });
+    // Error reports (DESIGN §6 "Error reports"): captured from now, sent once enabled.
+    use_hook(|| crate::report::install(engines.node.clone()));
     // The shell's tab shows its own icon unless told ours.
     use_hook(|| to_shell("favicon", "href", FAVICON));
 
@@ -163,12 +165,16 @@ pub fn App() -> Element {
     let mut side = use_signal(|| false);
     // Results show the LLM's titles and descriptions (DESIGN §6 "LLM summaries").
     let mut llm_summaries = use_context_provider(|| LlmSummaries(Signal::new(false))).0;
+    let mut reports = use_signal(|| false);
     let mut settings_note = use_signal(|| None::<String>);
     let settings_node = engines.node.clone();
     // Apply stored settings: the URL's `idx=` / `nsfw=1` win unless `replace`.
     let mut apply_settings = move |entries: &clover_settings::Entries, replace: bool| {
         side.set(entries.get(settings::SIDE).map(String::as_str) == Some("1"));
         llm_summaries.set(entries.get(settings::LLM).map(String::as_str) == Some("1"));
+        let on = entries.get(settings::REPORTS).map(String::as_str) == Some("1");
+        reports.set(on);
+        crate::report::set_enabled(on);
         let h = current_hash().unwrap_or_default();
         let new = settings::apply_to_hash(&h, entries, replace);
         if new != h {
@@ -715,8 +721,12 @@ pub fn App() -> Element {
     } else {
         format!("{q} — clover-search")
     };
-    let (save_nsfw, save_side, save_llm) =
-        (save_setting.clone(), save_setting.clone(), save_setting.clone());
+    let (save_nsfw, save_side, save_llm, save_reports) = (
+        save_setting.clone(),
+        save_setting.clone(),
+        save_setting.clone(),
+        save_setting.clone(),
+    );
     let (export_node, import_node) = (settings_node.clone(), settings_node.clone());
     // The results (or the search's progress), also beside the reader.
     let results_view = rsx! {
@@ -970,6 +980,12 @@ pub fn App() -> Element {
                     on_llm: move |on: bool| {
                         llm_summaries.set(on);
                         save_llm(settings::LLM, if on { "1" } else { "0" }.into());
+                    },
+                    reports: crate::report::available().then(|| reports()),
+                    on_reports: move |on: bool| {
+                        reports.set(on);
+                        crate::report::set_enabled(on);
+                        save_reports(settings::REPORTS, if on { "1" } else { "0" }.into());
                     },
                     note: settings_note(),
                     on_export: move |_| {
@@ -2310,6 +2326,9 @@ fn Settings(
     on_side: EventHandler<bool>,
     llm: bool,
     on_llm: EventHandler<bool>,
+    /// None when the UI was built without a relay.
+    reports: Option<bool>,
+    on_reports: EventHandler<bool>,
     note: Option<String>,
     on_export: EventHandler<MouseEvent>,
     on_import: EventHandler<String>,
@@ -2362,6 +2381,16 @@ fn Settings(
                     onchange: move |e: FormEvent| on_llm.call(e.checked()),
                 }
                 " Show titles and descriptions written by an LLM"
+            }
+            if let Some(on) = reports {
+                label { class: "reports-setting",
+                    input {
+                        r#type: "checkbox",
+                        checked: on,
+                        onchange: move |e: FormEvent| on_reports.call(e.checked()),
+                    }
+                    " Send error reports (crashes and their messages, never your searches) to the clover-search developers"
+                }
             }
             div { class: "settings-io",
                 span { class: "hint", "Settings are saved on your Freenet node. " }

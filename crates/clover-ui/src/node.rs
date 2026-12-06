@@ -16,8 +16,8 @@ use freenet_stdlib::client_api::{
     ErrorKind, HostResponse, RequestError, WebApi,
 };
 use freenet_stdlib::prelude::{
-    ApplicationMessage, ContractInstanceId, DelegateContainer, DelegateKey, DelegateWasmAPIVersion,
-    InboundDelegateMsg, OutboundDelegateMsg, Parameters,
+    ApplicationMessage, ContractInstanceId, ContractKey, DelegateContainer, DelegateKey, DelegateWasmAPIVersion,
+    InboundDelegateMsg, OutboundDelegateMsg, Parameters, StateDelta, UpdateData,
 };
 use futures::channel::oneshot;
 use futures::future::{Either, select};
@@ -186,6 +186,11 @@ impl Shared {
                     key,
                     cause,
                 })) => self.answer(key.id(), Err(Failure::transient(cause.to_string()))),
+                // Updates are error reports, sent without waiting (see `update`).
+                ErrorKind::RequestError(RequestError::ContractError(ContractError::Update {
+                    key,
+                    cause,
+                })) => web_sys::console::warn_1(&format!("UPDATE {} failed: {cause}", key.id()).into()),
                 // Only settings talk to delegates (a legacy one may be gone).
                 ErrorKind::RequestError(RequestError::DelegateError(d)) => {
                     self.fail_settings(&format!("the node reported: {d}"))
@@ -263,6 +268,23 @@ impl Node {
             Some(_) => Ok(got),
             None => Err("the node returned the state without its contract".into()),
         }
+    }
+
+    /// GET `id`'s state.
+    pub async fn get_state(&self, id: ContractInstanceId) -> Result<Vec<u8>, String> {
+        Ok(self.request(id, false).await?.state)
+    }
+
+    /// Send `delta` to `key` without waiting for the node's answer (a failure is
+    /// only logged; see `on_result`).
+    pub async fn update(&self, key: ContractKey, delta: Vec<u8>) -> Result<(), String> {
+        let mut api = self.api.lock().await;
+        self.ensure_connected(&mut api).await?;
+        let req = ClientRequest::ContractOp(ContractRequest::Update {
+            key,
+            data: UpdateData::Delta(StateDelta::from(delta)),
+        });
+        self.send(&mut api, req).await
     }
 
     /// Ask the settings delegate (DESIGN §6 "Settings"), registering it with the node

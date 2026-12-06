@@ -1168,6 +1168,19 @@ result's LLM title (inline in tier A as `Display::llm_title`) and description
 (`DocMeta::llm`, in its passage block) in place of its own title and snippet. The LLM's
 tags are always shown, as badges.
 
+### Error reports
+
+The node's sandbox keeps the UI from reaching Sentry (`connect-src` is the node), so
+errors go through [sentry-relay](https://github.com/free-network/sentry-relay): with
+"Send error reports" on (setting `reports`, off by default, offered only when the UI
+was built with `CLOVER_SENTRY_RELAY`), a panic or an uncaught error/rejection becomes
+a Sentry event, sealed to the relay (HPKE with X-Wing, X25519 + ML-KEM-768) and pushed
+into the `clover-search` source's inbox contract, found through the relay's pointer.
+The relay daemon forwards it to the `clover-search-frontend` project and acks it, which
+removes it from the inbox. Events carry the message, the panic location and the JS
+stack, never the page address (it holds the search); at most 10 per page load. Panics
+in the reader worker are not reported.
+
 ## 7. Seeds
 
 Every contract id found in the source trees, in `seeds.toml`:
@@ -1733,6 +1746,15 @@ authors' own contracts); every extractor can add names to it (§6 "Author names"
 
 **Link graph in chunks (2026-12-06, user decision).** The link graph outgrew one chunk;
 it is cut into as many as fit and still holds every crawled contract (§6 "Link graph").
+
+**Sentry (2026-12-06, user decisions).** The `clover-search` binary reports errors,
+panics, spans and logs to the `clover-search-server` Sentry project when `SENTRY_DSN`
+is set (module option `sentryDsn`; traces sampled at 0.1 in release builds). The UI
+reports only by opt-in, through sentry-relay (§6 "Error reports"): a Freenet inbox
+contract per source, reports sealed with a throwaway X-Wing (X25519MLKEM768) HPKE key
+so only the relay's public keys are published, cleaned up by the relay's signed acks,
+and found through a freenet-migrate pointer contract; one relay daemon serves many
+sources, each forwarded to its own DSN. Published as `free-network/sentry-relay`.
 
 **LLM judgments (2026-12-06, user decisions).** Every indexed doc is summarized and judged
 by an LLM during the crawl, through swiftide's structured prompt (DeepSeek

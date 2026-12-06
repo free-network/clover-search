@@ -5,6 +5,10 @@
 //! * `CLOVER_SHARD_CODE_HASH`: BLAKE3 of `signed_shard_contract.wasm` (the manifest).
 //! * `CLOVER_CHUNK_CODE_HASH`: BLAKE3 of `chunk_contract.wasm` (every other chunk).
 //!
+//! Optional: `CLOVER_SENTRY_RELAY`, the sentry-relay address (`<source>:<base58>`,
+//! from `sentry-relay address`) error reports go to when the user turns them on.
+//! Without it the UI offers no error reports.
+//!
 //! There is no default: a UI built against the wrong key or code would
 //! silently find nothing, so a wasm build without them fails. Native builds
 //! (unit tests only; the app does not exist off the browser) accept them
@@ -24,6 +28,7 @@ fn main() {
     for var in VARS {
         println!("cargo::rerun-if-env-changed={var}");
     }
+    println!("cargo::rerun-if-env-changed=CLOVER_SENTRY_RELAY");
     let wasm = env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("wasm32");
     let values: Vec<Option<String>> = VARS.iter().map(|v| env::var(v).ok()).collect();
 
@@ -37,6 +42,8 @@ fn main() {
                 &var["CLOVER_".len()..]
             );
         }
+        let relay = env::var("CLOVER_SENTRY_RELAY").ok().filter(|r| !r.trim().is_empty());
+        code += &format!("pub const SENTRY_RELAY: Option<&str> = {:?};\n", relay.as_deref().map(str::trim));
         println!("cargo::rustc-cfg=clover_config");
     } else if wasm {
         let missing: Vec<&str> = VARS

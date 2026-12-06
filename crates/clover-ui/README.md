@@ -28,6 +28,10 @@ The manifest's contract id is `blake3(shard_code_hash ‖ publisher_vk ‖
 "manifest")`, a chunk's `blake3(chunk_code_hash ‖ content_hash ‖ kind)`, so a
 wrong value makes every GET miss.
 
+Optional: `CLOVER_SENTRY_RELAY`, the address from `sentry-relay address <key>
+clover-search` (DESIGN §6 "Error reports"). With it the settings offer "Send error
+reports"; without it the UI reports nothing.
+
 For local work, `dev.env` holds dev values: the public key of the well-known
 seed `[1; 32]` and all-zero code hashes (replace them with the hashes of the
 wasm you publish a test index with). Never deploy a UI built with them.
