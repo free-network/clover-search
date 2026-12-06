@@ -32,6 +32,12 @@ Optional: `CLOVER_SENTRY_RELAY`, the address from `sentry-relay address <key>
 clover-search` (DESIGN §6 "Error reports"). With it the settings offer "Send error
 reports"; without it the UI reports nothing.
 
+`deploy-tool deploy` builds the wasm with DWARF and, before publishing, runs
+sentry-relay's `sentry-wasm-debug-files` (deploy.toml `[build] post-build`): it adds a
+build id, uploads the DWARF to Sentry's `clover-search-frontend` project and ships the
+stripped wasm, so wasm frames in error reports are symbolicated. It needs the `sentry`
+CLI logged in (`sentry auth login`).
+
 For local work, `dev.env` holds dev values: the public key of the well-known
 seed `[1; 32]` and all-zero code hashes (replace them with the hashes of the
 wasm you publish a test index with). Never deploy a UI built with them.

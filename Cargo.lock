@@ -6350,7 +6350,7 @@ dependencies = [
 [[package]]
 name = "sentry-relay"
 version = "0.1.0"
-source = "git+https://github.com/free-network/sentry-relay?rev=63c789fef225c4f7fdb2df2d1f60e0343e9a7aae#63c789fef225c4f7fdb2df2d1f60e0343e9a7aae"
+source = "git+https://github.com/free-network/sentry-relay?rev=ac81642c5bcd9dd92f1373d5603dafe78bc0cb9b#ac81642c5bcd9dd92f1373d5603dafe78bc0cb9b"
 dependencies = [
  "blake3",
  "bs58",
@@ -6359,15 +6359,19 @@ dependencies = [
  "freenet-stdlib 0.12.2",
  "getrandom 0.4.3",
  "hpke",
+ "js-sys",
  "sentry-relay-inbox",
  "serde_bytes",
  "serde_json",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]
 name = "sentry-relay-inbox"
 version = "0.1.0"
-source = "git+https://github.com/free-network/sentry-relay?rev=63c789fef225c4f7fdb2df2d1f60e0343e9a7aae#63c789fef225c4f7fdb2df2d1f60e0343e9a7aae"
+source = "git+https://github.com/free-network/sentry-relay?rev=ac81642c5bcd9dd92f1373d5603dafe78bc0cb9b#ac81642c5bcd9dd92f1373d5603dafe78bc0cb9b"
 dependencies = [
  "blake3",
  "ciborium",

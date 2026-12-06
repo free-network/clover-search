@@ -1179,7 +1179,11 @@ into the `clover-search` source's inbox contract, found through the relay's poin
 The relay daemon forwards it to the `clover-search-frontend` project and acks it, which
 removes it from the inbox. Events carry the message, the panic location and the JS
 stack, never the page address (it holds the search); at most 10 per page load. Panics
-in the reader worker are not reported.
+in the reader worker are not reported. The capture and the events are sentry-relay's
+`browser` module; each deploy uploads the wasm's DWARF to Sentry and ships it stripped
+with a build id (`deploy.toml`), so wasm frames are symbolicated to function, file and
+line. (binaryen cannot process the DWARF, so that build skips wasm-opt; stripped and
+compressed it is no larger than the optimized one.)
 
 ## 7. Seeds
 

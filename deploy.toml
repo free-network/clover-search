@@ -6,3 +6,9 @@ id = "clover-search"
 [app]
 type = "dioxus"
 package-id = "clover-ui"
+# DWARF for Sentry: split off and uploaded below, never published.
+debug-symbols = true
+
+# The wasm's debug info to Sentry (needs the `sentry` CLI logged in), then stripped.
+[build]
+post-build = ["env", "SENTRY_ORG=free-network", "SENTRY_PROJECT=clover-search-frontend", "sentry-wasm-debug-files"]

@@ -12,9 +12,14 @@
       url = "github:free-network/freenet-shared";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    # `sentry-wasm-debug-files`, the UI deploy's post-build step (deploy.toml).
+    sentry-relay = {
+      url = "github:free-network/sentry-relay";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
-  outputs = { self, nixpkgs, rust-overlay, flake-utils, freenet-shared, ... }:
+  outputs = { self, nixpkgs, rust-overlay, flake-utils, freenet-shared, sentry-relay, ... }:
     {
       # services.clover-search: crawler service, build + publish timer, source search timer.
       nixosModules.default = import ./nix/module.nix self;
@@ -127,6 +132,7 @@
 
             # Dioxus CLI: keep in step with `dioxus` in crates/clover-ui/Cargo.toml
             dioxus-cli
+            sentry-relay.packages.${system}.default
 
             # Build dependencies (zstd-sys/lzma-sys link these via pkg-config; sqlite is bundled)
             pkg-config
