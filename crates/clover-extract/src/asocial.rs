@@ -48,7 +48,7 @@ use asocial_thread::{Subject, Thread, discussion_parameters};
 use freenet_stdlib::prelude::{ContractKey, Parameters};
 
 use super::links::LinkSet;
-use super::{Discovered, Doc, DocKind, Extracted};
+use super::{AuthorName, Discovered, Doc, DocKind, Extracted};
 
 /// The asocial portal: site `asocial portal` of publisher
 /// `6e2qtUXtZP1jDPpKKf3ZVNnANdZowJH6UgjtZmsdvLwo` (the live portal's site parameters) under the
@@ -245,6 +245,7 @@ struct Out {
     links: LinkSet,
     docs: Vec<Doc>,
     derived: Vec<String>,
+    names: Vec<AuthorName>,
 }
 
 impl Out {
@@ -253,6 +254,7 @@ impl Out {
             links: LinkSet::new(id),
             docs: Vec::new(),
             derived: Vec::new(),
+            names: Vec::new(),
         }
     }
 
@@ -277,6 +279,7 @@ impl Out {
     fn finish(self, own_id: &str) -> Extracted {
         let mut out = Extracted {
             docs: self.docs,
+            names: self.names,
             ..self.links.into_extracted()
         };
         let mut seen: BTreeSet<String> = out.discovered.iter().map(|d| d.id.clone()).collect();
@@ -462,6 +465,7 @@ fn own(out: &mut Out, owner: PublicKey, store: &Store, catalogs: &[String]) {
             out.derived.extend(person_ids(*k, catalogs));
         }
         let name = p.name().trim();
+        out.names.extend(AuthorName::of(&author, name));
         out.docs.push(Doc {
             item_key: "profile".into(),
             kind: DocKind::Profile,

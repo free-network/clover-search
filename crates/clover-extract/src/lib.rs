@@ -97,6 +97,27 @@ pub struct Extracted {
     pub app_reads: Vec<String>,
     /// The media file the state is, if any (set for every kind by `Crawler::extract`).
     pub media: Option<crate::media::MediaInfo>,
+    /// Display names the content gives authors, by their [`Doc::author`] key (DESIGN §6
+    /// "Author names"): e.g. a persona's own profile. None for opted-out authors.
+    pub names: Vec<AuthorName>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AuthorName {
+    /// The author's key, as in [`Doc::author`].
+    pub author: String,
+    pub name: String,
+}
+
+impl AuthorName {
+    /// `author`'s name, if it has a non-empty one.
+    pub fn of(author: &str, name: &str) -> Option<Self> {
+        let name = name.trim();
+        (!name.is_empty()).then(|| AuthorName {
+            author: author.to_owned(),
+            name: name.to_owned(),
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

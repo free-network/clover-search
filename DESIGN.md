@@ -1103,6 +1103,20 @@ middle, the contracts it links to on the right and those linking to it on the le
 all of them below; any of them recentres. `#graph` alone starts from the 25 most
 linked-to contracts.
 
+### Author names
+
+Results and the reader name authors instead of showing their keys. Every extractor can
+give names: `Extracted::names` (`AuthorName`: a `Doc::author` key and its display name),
+stored per contract in `author_names` and replaced when the contract is processed again.
+Today Radica feeds, Freebird feeds and Asocial stores give their owner's profile name;
+authors who opted out (`#noindex`) give none. The build publishes them as one
+`AuthorNames` chunk (kind 8, sorted by key), referenced by the manifest's optional `names`
+field: an author named by several contracts gets the first contract's name (by id), none
+come from blocked contracts or for blocked authors, and names are cut to 64 chars. The UI
+loads every trusted index's names once a search or the reader is shown (the first index
+naming an author wins) and shows an unnamed author as the start of their key; the full
+key stays in the tooltip.
+
 ## 7. Seeds
 
 Every contract id found in the source trees, in `seeds.toml`:
@@ -1661,6 +1675,10 @@ delegate keeps up to 20 searches (newest first, a repeat moves to the front), ex
 and imported with the settings, shown under the empty search field with a note that it
 stays on the user's node. Delegate rebuilds carry data over from earlier generations as
 River does (§6 "Settings", "Search history").
+
+**Author names (2026-12-06, user decisions).** Results and the reader show authors'
+display names, from a names table published with the index (not fetched live from the
+authors' own contracts); every extractor can add names to it (§6 "Author names").
 
 ## 12. Index v6 (as implemented, user decision 2026-11-30)
 

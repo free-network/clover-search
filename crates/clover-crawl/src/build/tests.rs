@@ -148,6 +148,7 @@ pub(crate) fn crawl() -> Crawl {
                 title: None,
                 aliases: &[],
                 code_links: &[],
+                names: &[],
                 app_code: &[],
                 app_reads: &[],
                 render_blob: None,
@@ -187,7 +188,11 @@ pub(crate) fn crawl() -> Crawl {
          INSERT INTO sources VALUES ('A', 'https://github.com/high/a', 'known', 'high');
          INSERT INTO aliases VALUES ('A', 'bob/search', 'B');
          INSERT INTO aliases VALUES ('A', 'alice/search', 'B');
-         INSERT INTO aliases VALUES ('A', 'alice/search', 'C');",
+         INSERT INTO aliases VALUES ('A', 'alice/search', 'C');
+         INSERT INTO author_names VALUES ('B', 'k1', 'Kay');
+         INSERT INTO author_names VALUES ('D', 'k1', 'Other Kay');
+         INSERT INTO author_names VALUES ('C', 'k2', 'From a blocked contract');
+         INSERT INTO author_names VALUES ('A', 'spammer', 'Blocked author');",
     )
     .unwrap();
     c
@@ -332,6 +337,7 @@ fn add_contract(c: &Crawl, id: &str, kind: &str, docs: &[Doc]) -> Vec<u32> {
             title: None,
             aliases: &[],
             code_links: &[],
+            names: &[],
             app_code: &[],
             app_reads: &[],
             render_blob: None,
@@ -374,6 +380,7 @@ fn build_then_query_locally() {
         "dictionary",
         "top-sites",
         "graph",
+        "names",
     ] {
         assert_eq!(report.chunks[kind].count, 1, "{kind}");
     }
@@ -398,6 +405,9 @@ fn build_then_query_locally() {
         .collect();
     assert_eq!(named, [("B", "A"), ("D", "A")]);
     assert!(g.nodes[0].rank > g.nodes[1].rank, "A is linked to");
+    // Author names: the first contract's, none from blocked contracts or for blocked authors.
+    let n: clover_index::AuthorNames = chunk(&c, &manifest(&c).names.unwrap());
+    assert_eq!(n.names, [("k1".to_string(), "Kay".to_string())]);
     assert_eq!(report.chunks["tier"].count, 0);
     // Every chunk file is named by its content's hash.
     let m = manifest(&c);

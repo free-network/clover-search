@@ -295,6 +295,7 @@ pub fn App() -> Element {
     let complete_engine = engines.get(&PUBLISHER_VK);
     let top_engines = engines.clone();
     let graph_engines = engines.clone();
+    let names_engines = engines.clone();
 
     let mut results = use_resource(move || {
         let engines = engines.clone();
@@ -427,6 +428,31 @@ pub fn App() -> Element {
             Some(g.map(|g| g.map(Rc::new)))
         }
     });
+
+    // Authors' names (DESIGN §6 "Author names"), every index's, once results or the reader
+    // show authors (from the session cache after the first time).
+    let wants_names = use_memo(move || !query.read().trim().is_empty() || reading.read().is_some());
+    let names = use_resource(move || {
+        let engines = names_engines.clone();
+        let wanted = wants_names();
+        let publishers = trust.read().all();
+        async move {
+            if !wanted {
+                return Rc::new(HashMap::new());
+            }
+            let indexes: Vec<(Publisher, SharedEngine)> = publishers
+                .into_iter()
+                .map(|p| (p.clone(), engines.get(&p.vk)))
+                .collect();
+            let refs: Vec<_> = indexes.iter().map(|(p, e)| (p.clone(), &**e)).collect();
+            let (names, errors) = multi::names_all(&refs).await;
+            for e in errors {
+                web_sys::console::warn_1(&format!("author names: {e}; showing keys").into());
+            }
+            Rc::new(names)
+        }
+    });
+    use_context_provider(|| Names(names));
 
     // The page shown (tips, top sites or the search) stays.
     let save_trust = save_setting.clone();
@@ -1527,6 +1553,29 @@ fn object_url(bytes: &[u8], mime: &str) -> Result<String, String> {
     web_sys::Url::create_object_url_with_blob(&blob).map_err(|e| format!("{e:?}"))
 }
 
+/// Authors' names by key, from the indexes (DESIGN §6 "Author names").
+#[derive(Clone, Copy)]
+pub(crate) struct Names(Resource<Rc<HashMap<String, String>>>);
+
+impl Names {
+    /// `author`'s name, else the start of their key.
+    fn label(&self, author: &str) -> String {
+        match self.0.read().as_ref().and_then(|n| n.get(author)) {
+            Some(name) => name.clone(),
+            None => author_key_label(author),
+        }
+    }
+}
+
+/// An unnamed author: the start of their key.
+fn author_key_label(author: &str) -> String {
+    if author.chars().count() > 12 {
+        format!("{}…", author.chars().take(8).collect::<String>())
+    } else {
+        author.to_owned()
+    }
+}
+
 /// An image result's or post's preview: its BlurHash, blurred, until the user clicks to
 /// fetch the image from their node (nothing is fetched before; NSFW ones too).
 // ponytail: blob URLs are never revoked; a page holds few, add revoking on drop if not.
@@ -1645,7 +1694,9 @@ fn ResultItem(
     let h = &hit.hit;
     let inputs = h.ranked.inputs;
     let kind = inputs.kind.name();
-    let author = h.meta.as_ref().and_then(|m| m.author.clone());
+    let names = use_context::<Names>();
+    let author_key = h.meta.as_ref().and_then(|m| m.author.clone());
+    let author = author_key.as_deref().map(|a| names.label(a));
     let title = if !h.title().trim().is_empty() {
         h.title().to_owned()
     } else if let Some(author) = &author {
@@ -1738,8 +1789,8 @@ fn ResultItem(
                     if h.ranked.inputs.nsfw {
                         span { class: "badge nsfw", title: "Marked not safe for work by its author", "NSFW" }
                     }
-                    if let Some(author) = &author {
-                        span { "by {author}" }
+                    if let (Some(author), Some(key)) = (&author, &author_key) {
+                        span { title: "{key}", "by {author}" }
                     }
                     if let Some(when) = when {
                         span { "· {when}" }
@@ -1942,6 +1993,7 @@ fn ReaderDoc(
     page: Option<(String, String)>,
 ) -> Element {
     let title = highlight(&doc.title, &terms);
+    let names = use_context::<Names>();
     let preview = doc.preview.clone().map(|contract| Preview {
         contract,
         mime: String::new(),
@@ -2006,7 +2058,7 @@ fn ReaderDoc(
                     span { class: "badge nsfw", "NSFW" }
                 }
                 if let Some(a) = &doc.author {
-                    span { "by {a}" }
+                    span { title: "{a}", "by {names.label(a)}" }
                 }
                 if let Some(w) = when {
                     span { "· {w}" }

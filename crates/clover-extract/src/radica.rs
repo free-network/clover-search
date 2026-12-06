@@ -27,7 +27,7 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 
 use super::links::LinkSet;
-use super::{Discovered, Doc, DocKind, Extracted};
+use super::{AuthorName, Discovered, Doc, DocKind, Extracted};
 
 /// The Radica web app; profiles and posts link into it.
 pub const WEBAPP_ID: &str = "Ex88TLL48HQPA6CuYQuhc2zKFjcEdUeHbreNBrfVL2Sw";
@@ -521,6 +521,13 @@ pub fn extract_feed_edited(
         docs,
         ..links.into_extracted()
     };
+    if !noindex {
+        out.names.extend(
+            s.profile
+                .as_ref()
+                .and_then(|p| AuthorName::of(&pk, &p.display_name)),
+        );
+    }
     for id in media {
         if !out.discovered.iter().any(|d| d.id == id) {
             out.discovered.push(Discovered {
@@ -619,6 +626,12 @@ mod tests {
         assert_eq!(p1, format!("freenet:{WEBAPP_ID}/#post=p1&author={ALICE}"));
         assert_eq!(ex.docs[1].title, "Alice");
         assert_eq!(ex.docs[2].author.as_deref(), Some(BOB));
+        assert_eq!(
+            ex.names,
+            AuthorName::of(ALICE, "Alice")
+                .into_iter()
+                .collect::<Vec<_>>()
+        );
         let found: Vec<&str> = ex.discovered.iter().map(|d| d.id.as_str()).collect();
         assert!(found.contains(&"9y6dAXDaEwWqQN2K7DrLk2HKLNumkymZXgMGqKoUCBYm"));
         assert!(found.contains(&feed_id(BOB).unwrap().as_str()));

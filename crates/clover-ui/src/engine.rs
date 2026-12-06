@@ -19,7 +19,7 @@ use std::future::Future;
 use std::rc::Rc;
 
 use clover_index::{
-    ChunkHash, ChunkKind, DocMeta, EXPAND_TOP, FORMAT_VERSION, HeadChunk, LinkGraph,
+    AuthorNames, ChunkHash, ChunkKind, DocMeta, EXPAND_TOP, FORMAT_VERSION, HeadChunk, LinkGraph,
     MANIFEST_SHARD, MAX_COMPLETIONS, Manifest, ManifestError, PAGE_SIZE, PassageBlock, Query,
     RangeChunk, RankedHit, TOKENIZER_VERSION, TierChunk, TopSites, completions, decode,
     decode_manifest, decode_with_dict, expand, expansion_prefix, known_types, parse_query,
@@ -234,6 +234,7 @@ struct Cache {
     passages: Lru,
     top_sites: HashMap<ChunkHash, TopSites>,
     graph: HashMap<ChunkHash, Rc<LinkGraph>>,
+    names: HashMap<ChunkHash, Rc<AuthorNames>>,
 }
 
 pub struct Engine<F> {
@@ -270,6 +271,7 @@ impl<F: Fetch> Engine<F> {
                 passages: Lru::new(passage_budget),
                 top_sites: HashMap::new(),
                 graph: HashMap::new(),
+                names: HashMap::new(),
             }),
         }
     }
@@ -549,6 +551,21 @@ impl<F: Fetch> Engine<F> {
         let g = Rc::new(loaded?);
         self.cache.borrow_mut().graph.insert(h, g.clone());
         Ok(Some(g))
+    }
+
+    /// The index's author names (DESIGN §6 "Author names"); `None` if the index was built
+    /// before they existed.
+    pub async fn names(&self) -> Result<Option<Rc<AuthorNames>>, SearchError> {
+        let manifest = self.manifest_or_load(&mut |_| {}).await?;
+        let Some(h) = manifest.names else {
+            return Ok(None);
+        };
+        if let Some(n) = self.cache.borrow().names.get(&h) {
+            return Ok(Some(n.clone()));
+        }
+        let n = Rc::new(self.load::<AuthorNames>(h, ChunkKind::Names).await?);
+        self.cache.borrow_mut().names.insert(h, n.clone());
+        Ok(Some(n))
     }
 
     /// Every type the index knows (kinds, then its apps), for `type:` autocomplete.

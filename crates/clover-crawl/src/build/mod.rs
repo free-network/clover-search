@@ -34,12 +34,12 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use clover_index::{
-    BUILTIN_APPS, BlockDoc, BlockRef, BucketRef, ChunkHash, ChunkKind, Display, DocInputs, DocKind,
-    DocMeta, FORMAT_VERSION, GraphNode, LinkGraph, MANIFEST_SHARD, Manifest, Media, NSFW,
-    PassageBlock, Posting, Preview, RangeRef, ReadRef, TOKENIZER_VERSION, TYPE_TERM_PREFIX,
-    TopSite, TopSites, Weights, app_slug, bucket_of, cut_ranges, cut_words, encode,
-    encode_with_dict, layout_bucket, quantize_pagerank, split_passages, teaser, to_cbor, tokenize,
-    train_dictionary, type_term,
+    AuthorNames, BUILTIN_APPS, BlockDoc, BlockRef, BucketRef, ChunkHash, ChunkKind, Display,
+    DocInputs, DocKind, DocMeta, FORMAT_VERSION, GraphNode, LinkGraph, MANIFEST_SHARD, Manifest,
+    Media, NSFW, PassageBlock, Posting, Preview, RangeRef, ReadRef, TOKENIZER_VERSION,
+    TYPE_TERM_PREFIX, TopSite, TopSites, Weights, app_slug, bucket_of, cut_ranges, cut_words,
+    encode, encode_with_dict, layout_bucket, quantize_pagerank, split_passages, teaser, to_cbor,
+    tokenize, train_dictionary, type_term,
 };
 use rayon::prelude::*;
 use rusqlite::{Connection, OptionalExtension};
@@ -168,6 +168,8 @@ struct StoreData {
     sources: HashMap<String, String>,
     /// contract id → alias names, sorted.
     aliases: HashMap<String, Vec<String>>,
+    /// Authors' display names.
+    names: AuthorNames,
     /// contract id → its source app's `type:` name, for every processed contract; `None`
     /// for contracts without one (an app-owned contract whose app is gone, or kinds
     /// that give no docs).
@@ -283,13 +285,14 @@ fn load_store(crawl_db: &Path, processed_db: &Path) -> Result<StoreData> {
         let rows = stmt.query_map([], |r| r.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     };
-    let blocked_contracts =
+    let blocked_contracts: HashSet<String> =
         strings("SELECT contract_id FROM blocklist WHERE contract_id IS NOT NULL")?
             .into_iter()
             .collect();
-    let blocked_authors = strings("SELECT author FROM blocklist WHERE author IS NOT NULL")?
-        .into_iter()
-        .collect();
+    let blocked_authors: HashSet<String> =
+        strings("SELECT author FROM blocklist WHERE author IS NOT NULL")?
+            .into_iter()
+            .collect();
     let contracts = strings("SELECT id FROM contracts ORDER BY id")?;
     let mut stmt = conn.prepare("SELECT src_contract, dst_contract FROM edges")?;
     let edges = stmt
@@ -338,6 +341,31 @@ fn load_store(crawl_db: &Path, processed_db: &Path) -> Result<StoreData> {
         aliases.entry(target).or_default().push(name);
     }
 
+    // An author several contracts name gets the first contract's name; none from blocked
+    // contracts or for blocked authors.
+    let mut names: Vec<(String, String)> = Vec::new();
+    let mut stmt = conn.prepare(
+        "SELECT author, name, contract_id FROM author_names ORDER BY author, contract_id",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (author, name, contract) = row?;
+        if blocked_contracts.contains(&contract)
+            || blocked_authors.contains(&author)
+            || names.last().is_some_and(|(a, _)| *a == author)
+        {
+            continue;
+        }
+        let name: String = name.chars().take(MAX_NAME_CHARS).collect();
+        names.push((author, name));
+    }
+
     let apps = load_apps(&conn)?;
 
     Ok(StoreData {
@@ -356,8 +384,12 @@ fn load_store(crawl_db: &Path, processed_db: &Path) -> Result<StoreData> {
         edges,
         sources,
         aliases,
+        names: AuthorNames { names },
     })
 }
+
+/// Longer names are cut: a name labels, it does not hold text.
+const MAX_NAME_CHARS: usize = 64;
 
 /// The source app of a contract classified as `kind` (`processed.kind`, the names in
 /// `crate::classify`): `Ok(None)` for kinds that give no docs and are no app, an error
@@ -511,6 +543,7 @@ struct Corpus {
     excluded: Excluded,
     top_sites: Vec<TopSite>,
     graph: LinkGraph,
+    names: AuthorNames,
 }
 
 /// Every processed contract that is not blocked, and the links between them.
@@ -911,6 +944,7 @@ fn read_corpus(searcher: &Searcher, schema: &Schema, store: &StoreData) -> Resul
         excluded,
         top_sites,
         graph,
+        names: store.names.clone(),
     })
 }
 
@@ -1196,6 +1230,15 @@ pub fn build(state: &BuildState, opts: &Options) -> Result<Report> {
 
     let graph = (!corpus.graph.nodes.is_empty())
         .then(|| Chunk::new(ChunkKind::Graph, encode(&corpus.graph)));
+    let names = (!corpus.names.names.is_empty())
+        .then(|| Chunk::new(ChunkKind::Names, encode(&corpus.names)));
+    if let Some(n) = &names {
+        ensure!(
+            n.state.len() <= MAX_CHUNK_BYTES,
+            "the author names are {} bytes, more than {MAX_CHUNK_BYTES}",
+            n.state.len()
+        );
+    }
     if let Some(g) = &graph {
         ensure!(
             g.state.len() <= MAX_CHUNK_BYTES,
@@ -1263,6 +1306,7 @@ pub fn build(state: &BuildState, opts: &Options) -> Result<Report> {
         dictionary: dictionary.hash,
         top_sites: top_sites.as_ref().map(|c| c.hash),
         graph: graph.as_ref().map(|c| c.hash),
+        names: names.as_ref().map(|c| c.hash),
     };
     manifest
         .check()
@@ -1277,6 +1321,7 @@ pub fn build(state: &BuildState, opts: &Options) -> Result<Report> {
     let mut all: Vec<&Chunk> = vec![&dictionary];
     all.extend(&top_sites);
     all.extend(&graph);
+    all.extend(&names);
     for (head, tiers) in &buckets {
         all.push(head);
         all.extend(tiers);

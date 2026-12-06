@@ -19,7 +19,7 @@ use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use rusqlite_migration::{M, Migrations};
 
-use crate::extract::{Alias, AppCode, Discovered};
+use crate::extract::{Alias, AppCode, AuthorName, Discovered};
 
 static CRAWL_MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
     Migrations::new(vec![
@@ -221,6 +221,15 @@ static PROCESSED_MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
         ),
         // What a doc is when no previewed file says it (`Doc::media`, a `Media` name).
         M::up("ALTER TABLE docs ADD COLUMN media TEXT;"),
+        // Authors' display names as each contract gives them (DESIGN.md §6 "Author names").
+        M::up(
+            "CREATE TABLE author_names (
+                contract_id TEXT NOT NULL,
+                author TEXT NOT NULL,
+                name TEXT NOT NULL,
+                PRIMARY KEY (contract_id, author)
+             ) WITHOUT ROWID;",
+        ),
     ])
 });
 
@@ -383,6 +392,8 @@ pub struct ProcessedOutcome<'a> {
     pub title: Option<&'a str>,
     pub aliases: &'a [Alias],
     pub code_links: &'a [String],
+    /// Authors' display names the contract gives.
+    pub names: &'a [AuthorName],
     pub app_code: &'a [AppCode],
     /// Contracts this site's app read while rendered (websites only).
     pub app_reads: &'a [String],
@@ -957,6 +968,14 @@ impl Store {
             let mut ins = tx.prepare_cached("INSERT OR IGNORE INTO code_links VALUES (?1, ?2)")?;
             for url in f.code_links {
                 ins.execute(params![f.id, url])?;
+            }
+        }
+        tx.execute("DELETE FROM author_names WHERE contract_id = ?1", [f.id])?;
+        {
+            let mut ins =
+                tx.prepare_cached("INSERT OR REPLACE INTO author_names VALUES (?1, ?2, ?3)")?;
+            for n in f.names {
+                ins.execute(params![f.id, n.author, n.name])?;
             }
         }
         tx.execute("DELETE FROM app_code WHERE site_id = ?1", [f.id])?;
@@ -1753,6 +1772,7 @@ mod tests {
             title: None,
             aliases: &[],
             code_links: &[],
+            names: &[],
             app_code: &[],
             app_reads: &[],
             render_blob: None,

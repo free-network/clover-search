@@ -184,6 +184,29 @@ pub async fn graph_all<F: Fetch>(
     }
 }
 
+/// Every index's author names, fetched in parallel (DESIGN §6 "Author names"): author key →
+/// name, the first index in trust order naming an author wins. An index that fails (its
+/// error is returned) or has none adds nothing: its authors show as keys.
+pub async fn names_all<F: Fetch>(
+    indexes: &[(Publisher, &Engine<F>)],
+) -> (HashMap<String, String>, Vec<SearchError>) {
+    let results = join_all(indexes.iter().map(|(_, engine)| engine.names())).await;
+    let mut out = HashMap::new();
+    let mut errors = Vec::new();
+    for r in results {
+        match r {
+            Ok(Some(n)) => {
+                for (k, v) in &n.names {
+                    out.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+            }
+            Ok(None) => {}
+            Err(e) => errors.push(e),
+        }
+    }
+    (out, errors)
+}
+
 fn merge_graphs<'a>(graphs: impl Iterator<Item = &'a LinkGraph>) -> LinkGraph {
     let mut nodes: std::collections::BTreeMap<String, GraphNode> = Default::default();
     let mut links = std::collections::BTreeSet::new();

@@ -81,11 +81,11 @@ pub const FREENAMES_ZONE_VERSION: u32 = 1;
 /// `freebird::extract_directory`. Bump when this extractor's output changes.
 pub const FREEBIRD_DIRECTORY_VERSION: u32 = 1;
 /// `freebird::extract_feed`. Bump when this extractor's output changes.
-pub const FREEBIRD_FEED_VERSION: u32 = 1;
+pub const FREEBIRD_FEED_VERSION: u32 = 2;
 /// `freebird::extract_inbox`. Bump when this extractor's output changes.
 pub const FREEBIRD_INBOX_VERSION: u32 = 1;
 /// `radica::extract_feed`. Bump when this extractor's output changes.
-pub const RADICA_FEED_VERSION: u32 = 6;
+pub const RADICA_FEED_VERSION: u32 = 7;
 /// `radica::extract_log`. Bump when this extractor's output changes.
 pub const RADICA_LOG_VERSION: u32 = 1;
 /// Radica post images: no docs. Bump when this extractor's output changes.
@@ -103,7 +103,7 @@ pub const PIXIE_SEALED_VERSION: u32 = 1;
 /// `pixie::extract_album`. Bump when this extractor's output changes.
 pub const PIXIE_ALBUM_VERSION: u32 = 1;
 /// `extract/asocial.rs`. Bump when this extractor's output changes.
-pub const ASOCIAL_STORE_VERSION: u32 = 1;
+pub const ASOCIAL_STORE_VERSION: u32 = 2;
 /// `river::extract_room`. Bump when this extractor's output changes.
 pub const RIVER_ROOM_VERSION: u32 = 1;
 /// `atlas::read_index` and `Crawler::atlas_index`. Bump when this extractor's output

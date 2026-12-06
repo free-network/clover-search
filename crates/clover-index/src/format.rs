@@ -117,10 +117,12 @@ pub enum ChunkKind {
     TopSites = 6,
     /// The [`LinkGraph`].
     Graph = 7,
+    /// The [`AuthorNames`].
+    Names = 8,
 }
 
 impl ChunkKind {
-    pub const ALL: [ChunkKind; 7] = [
+    pub const ALL: [ChunkKind; 8] = [
         ChunkKind::Head,
         ChunkKind::Tier,
         ChunkKind::Passages,
@@ -128,6 +130,7 @@ impl ChunkKind {
         ChunkKind::Dictionary,
         ChunkKind::TopSites,
         ChunkKind::Graph,
+        ChunkKind::Names,
     ];
 
     pub fn byte(self) -> u8 {
@@ -147,6 +150,7 @@ impl ChunkKind {
             ChunkKind::Dictionary => "dictionary",
             ChunkKind::TopSites => "top-sites",
             ChunkKind::Graph => "graph",
+            ChunkKind::Names => "names",
         }
     }
 }
@@ -191,6 +195,27 @@ pub struct Manifest {
     /// The [`LinkGraph`] chunk; absent in older builds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub graph: Option<ChunkHash>,
+    /// The [`AuthorNames`] chunk; absent in older builds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub names: Option<ChunkHash>,
+}
+
+/// Authors' display names (DESIGN.md §6 "Author names"), as the crawled contracts give
+/// them: results and the reader show these instead of keys.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AuthorNames {
+    /// `(author key, name)`, sorted by key, each key once.
+    pub names: Vec<(String, String)>,
+}
+
+impl AuthorNames {
+    /// `author`'s name.
+    pub fn get(&self, author: &str) -> Option<&str> {
+        self.names
+            .binary_search_by(|(k, _)| k.as_str().cmp(author))
+            .ok()
+            .map(|i| self.names[i].1.as_str())
+    }
 }
 
 /// Which crawled contract links to which (DESIGN.md §6 "Link graph"): every processed
@@ -334,6 +359,7 @@ impl Manifest {
         out.push((self.dictionary, ChunkKind::Dictionary));
         out.extend(self.top_sites.map(|h| (h, ChunkKind::TopSites)));
         out.extend(self.graph.map(|h| (h, ChunkKind::Graph)));
+        out.extend(self.names.map(|h| (h, ChunkKind::Names)));
         for b in &self.buckets {
             out.push((b.head, ChunkKind::Head));
             out.extend(b.tiers.iter().map(|&t| (t, ChunkKind::Tier)));
@@ -1231,6 +1257,7 @@ pub(crate) mod tests {
             dictionary: h(9),
             top_sites: None,
             graph: None,
+            names: None,
         }
     }
 
@@ -1257,6 +1284,14 @@ pub(crate) mod tests {
         with.graph = Some(h(11));
         assert_eq!(decode_manifest(&encode(&with)).unwrap(), with);
         assert_eq!(with.chunks()[2], (h(11), ChunkKind::Graph));
+        with.names = Some(h(12));
+        assert_eq!(decode_manifest(&encode(&with)).unwrap(), with);
+        assert_eq!(with.chunks()[3], (h(12), ChunkKind::Names));
+        let names = AuthorNames {
+            names: vec![("a1".into(), "Alice".into()), ("b2".into(), "Bob".into())],
+        };
+        assert_eq!(names.get("b2"), Some("Bob"));
+        assert_eq!(names.get("c3"), None);
         #[derive(Deserialize)]
         struct Older {
             generation: u64,

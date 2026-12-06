@@ -1512,6 +1512,7 @@ impl<'a> Crawler<'a> {
             title,
             aliases: &extracted.aliases,
             code_links: &extracted.code_links,
+            names: &extracted.names,
             app_code: &extracted.app_code,
             app_reads: &extracted.app_reads,
             render_blob: a.render_blob,

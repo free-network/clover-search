@@ -33,7 +33,7 @@ use freenet_stdlib::prelude::{ContractKey, Parameters};
 use serde::{Deserialize, Serialize};
 
 use super::links::LinkSet;
-use super::{Discovered, Doc, DocKind, Extracted};
+use super::{AuthorName, Discovered, Doc, DocKind, Extracted};
 
 /// The Freebird web app; peeps and profiles link into it.
 pub const WEBAPP_ID: &str = "8nXH9SDHE28yPVbudRJDnf3mJi1AFZeV9EYGsqeya1Nv";
@@ -576,6 +576,10 @@ pub fn extract_feed(
         docs,
         ..links.into_extracted()
     };
+    if !noindex {
+        out.names
+            .extend(profile.and_then(|p| AuthorName::of(&b58(author), &p.name)));
+    }
     add_ids(&mut out, feed_id, feed_and_inbox_ids(&follows));
     add_ids(&mut out, feed_id, replied.iter().flat_map(feed_ids));
     let mut authors: BTreeSet<Author> = follows.into_iter().collect();
@@ -872,6 +876,12 @@ pub mod tests {
 
             let (out, authors) = extract_feed(feed_id, &a, &state).unwrap();
             assert_eq!(authors, [vk(8), vk(9)]);
+            assert_eq!(
+                out.names,
+                AuthorName::of(&b58(&a), "Ada")
+                    .into_iter()
+                    .collect::<Vec<_>>()
+            );
             let kinds: Vec<_> = out.docs.iter().map(|d| (d.kind, d.text.as_str())).collect();
             assert_eq!(
                 kinds,
@@ -928,6 +938,7 @@ pub mod tests {
         let (out, _) = extract_feed(&feed_ids(&a)[1], &a, &state).unwrap();
         assert_eq!(out.docs.len(), 2);
         assert!(out.docs.iter().all(|d| d.noindex));
+        assert!(out.names.is_empty(), "an opted-out author's name stays out");
 
         // A profile signed under the wrong scheme is ignored: the key stands in for the name.
         let state = feed(
@@ -940,6 +951,7 @@ pub mod tests {
         let (out, _) = extract_feed(&feed_ids(&a)[1], &a, &state).unwrap();
         assert_eq!(out.docs.len(), 1);
         assert_eq!(out.docs[0].author, Some(b58(&a)));
+        assert!(out.names.is_empty(), "no verified profile, no name");
 
         // The feed id must belong to the author.
         assert!(extract_feed(&feed_ids(&vk(8))[0], &a, &state).is_err());
