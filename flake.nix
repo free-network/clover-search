@@ -62,7 +62,9 @@
           doCheck = false;
           nativeBuildInputs = [ pkgs.pkg-config ];
           # zstd-sys, lzma-sys and libsqlite3-sys link the system libraries when pkg-config finds them.
-          buildInputs = [ pkgs.zstd pkgs.xz pkgs.sqlite ];
+          # aws-lc-sys (rustls' provider, via swiftide/reqwest and sentry): nixpkgs sets
+          # AWS_LC_SYS_USE_SYSTEM=1, so it links this.
+          buildInputs = [ pkgs.zstd pkgs.xz pkgs.sqlite pkgs.aws-lc ];
           meta.mainProgram = "clover-search";
         };
       in
