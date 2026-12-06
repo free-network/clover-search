@@ -395,7 +395,13 @@ fn build_then_query_locally() {
         .collect();
     assert_eq!(sites, [("B", "freenet:B/", 1)]);
     // The link graph: every processed contract but the blocked C, and their links.
-    let g: clover_index::LinkGraph = chunk(&c, &manifest(&c).graph.unwrap());
+    let m = manifest(&c);
+    assert!(m.graph.is_none());
+    let g = clover_index::LinkGraph::join(
+        m.graph_parts
+            .iter()
+            .map(|h| chunk::<clover_index::LinkGraph>(&c, h)),
+    );
     let ids: Vec<&str> = g.nodes.iter().map(|n| n.id.as_str()).collect();
     assert_eq!(ids, ["A", "B", "D"]);
     let named: Vec<(&str, &str)> = g

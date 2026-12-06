@@ -233,7 +233,8 @@ struct Cache {
     dictionary: HashMap<ChunkHash, Rc<Vec<u8>>>,
     passages: Lru,
     top_sites: HashMap<ChunkHash, TopSites>,
-    graph: HashMap<ChunkHash, Rc<LinkGraph>>,
+    /// By its chunks.
+    graph: HashMap<Vec<ChunkHash>, Rc<LinkGraph>>,
     names: HashMap<ChunkHash, Rc<AuthorNames>>,
 }
 
@@ -539,17 +540,28 @@ impl<F: Fetch> Engine<F> {
         mut progress: impl FnMut(Stage),
     ) -> Result<Option<Rc<LinkGraph>>, SearchError> {
         let manifest = self.manifest_or_load(&mut progress).await?;
-        let Some(h) = manifest.graph else {
+        // Older builds wrote it in one chunk.
+        let hashes: Vec<ChunkHash> = manifest
+            .graph
+            .into_iter()
+            .chain(manifest.graph_parts)
+            .collect();
+        if hashes.is_empty() {
             return Ok(None);
-        };
-        if let Some(g) = self.cache.borrow().graph.get(&h) {
+        }
+        if let Some(g) = self.cache.borrow().graph.get(&hashes) {
             return Ok(Some(g.clone()));
         }
         progress(Stage::Graph);
-        let loaded = self.load::<LinkGraph>(h, ChunkKind::Graph).await;
+        let loaded = try_join_all(
+            hashes
+                .iter()
+                .map(|&h| self.load::<LinkGraph>(h, ChunkKind::Graph)),
+        )
+        .await;
         progress(Stage::Fetched);
-        let g = Rc::new(loaded?);
-        self.cache.borrow_mut().graph.insert(h, g.clone());
+        let g = Rc::new(LinkGraph::join(loaded?));
+        self.cache.borrow_mut().graph.insert(hashes, g.clone());
         Ok(Some(g))
     }
 

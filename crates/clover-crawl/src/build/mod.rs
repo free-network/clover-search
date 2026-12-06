@@ -546,6 +546,24 @@ struct Corpus {
     names: AuthorNames,
 }
 
+/// The link graph in as few chunks as fit (none when it is empty).
+fn graph_chunks(g: &LinkGraph) -> Result<Vec<Chunk>> {
+    if g.nodes.is_empty() {
+        return Ok(vec![]);
+    }
+    for n in 1..=g.nodes.len() {
+        let parts: Vec<Chunk> = g
+            .split(n)
+            .iter()
+            .map(|p| Chunk::new(ChunkKind::Graph, encode(p)))
+            .collect();
+        if parts.iter().all(|c| c.state.len() <= MAX_CHUNK_BYTES) {
+            return Ok(parts);
+        }
+    }
+    bail!("a single contract's links are more than {MAX_CHUNK_BYTES} bytes")
+}
+
 /// Every processed contract that is not blocked, and the links between them.
 fn link_graph(store: &StoreData, pagerank: &HashMap<String, f32>) -> LinkGraph {
     let mut ids: Vec<&String> = store
@@ -1228,8 +1246,7 @@ pub fn build(state: &BuildState, opts: &Options) -> Result<Report> {
         )
     });
 
-    let graph = (!corpus.graph.nodes.is_empty())
-        .then(|| Chunk::new(ChunkKind::Graph, encode(&corpus.graph)));
+    let graph = graph_chunks(&corpus.graph)?;
     let names = (!corpus.names.names.is_empty())
         .then(|| Chunk::new(ChunkKind::Names, encode(&corpus.names)));
     if let Some(n) = &names {
@@ -1237,13 +1254,6 @@ pub fn build(state: &BuildState, opts: &Options) -> Result<Report> {
             n.state.len() <= MAX_CHUNK_BYTES,
             "the author names are {} bytes, more than {MAX_CHUNK_BYTES}",
             n.state.len()
-        );
-    }
-    if let Some(g) = &graph {
-        ensure!(
-            g.state.len() <= MAX_CHUNK_BYTES,
-            "the link graph is {} bytes, more than {MAX_CHUNK_BYTES}",
-            g.state.len()
         );
     }
 
@@ -1305,7 +1315,8 @@ pub fn build(state: &BuildState, opts: &Options) -> Result<Report> {
             .collect(),
         dictionary: dictionary.hash,
         top_sites: top_sites.as_ref().map(|c| c.hash),
-        graph: graph.as_ref().map(|c| c.hash),
+        graph: None,
+        graph_parts: graph.iter().map(|c| c.hash).collect(),
         names: names.as_ref().map(|c| c.hash),
     };
     manifest

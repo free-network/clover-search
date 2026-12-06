@@ -244,6 +244,7 @@ pub fn mini_build(docs: &[MiniDoc], n_buckets: u32, block_docs: usize, built_at:
         dictionary,
         top_sites: None,
         graph: None,
+        graph_parts: Vec::new(),
         names: None,
     };
     manifest.check().expect("mini manifest");

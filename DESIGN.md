@@ -1090,8 +1090,12 @@ built before top sites existed.
 
 ### Link graph
 
-The build publishes the crawl's link graph as one `LinkGraph` chunk (kind 7), referenced
-by the manifest's optional `graph` field: every processed contract that is not blocked
+The build publishes the crawl's link graph as `LinkGraph` chunks (kind 7), listed in
+order by the manifest's `graph_parts` (builds before 2026-12-06 wrote one chunk, the
+optional `graph` field): as few as fit the chunk limit, each holding consecutive nodes and
+the links from them, with the whole graph's node indexes, so the UI puts them back
+together by concatenating (user decision 2026-12-06: at ~17k contracts and ~112k links
+it outgrew one chunk). It holds every processed contract that is not blocked
 (id, its main doc's title, its kind, its PageRank) and the links between them
 (`edges`, deduplicated, no self-links). Contracts only seen as links, never fetched, are
 left out (user decision 2026-12-02); the current crawl gives ~1.5k nodes and ~5.4k links,
@@ -1679,6 +1683,9 @@ River does (§6 "Settings", "Search history").
 **Author names (2026-12-06, user decisions).** Results and the reader show authors'
 display names, from a names table published with the index (not fetched live from the
 authors' own contracts); every extractor can add names to it (§6 "Author names").
+
+**Link graph in chunks (2026-12-06, user decision).** The link graph outgrew one chunk;
+it is cut into as many as fit and still holds every crawled contract (§6 "Link graph").
 
 ## 12. Index v6 (as implemented, user decision 2026-11-30)
 

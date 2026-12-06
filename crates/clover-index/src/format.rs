@@ -192,9 +192,13 @@ pub struct Manifest {
     /// the field).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top_sites: Option<ChunkHash>,
-    /// The [`LinkGraph`] chunk; absent in older builds.
+    /// The [`LinkGraph`] in one chunk, as builds before [`Manifest::graph_parts`] wrote it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub graph: Option<ChunkHash>,
+    /// The [`LinkGraph`] cut into chunks ([`LinkGraph::split`]), in order; empty in older
+    /// builds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub graph_parts: Vec<ChunkHash>,
     /// The [`AuthorNames`] chunk; absent in older builds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub names: Option<ChunkHash>,
@@ -241,6 +245,43 @@ pub struct GraphNode {
 }
 
 impl LinkGraph {
+    /// The graph cut into `n` parts (at least one) of consecutive nodes, each with the
+    /// links from its nodes; edges keep the whole graph's node indexes, so [`Self::join`]
+    /// puts the parts back together.
+    pub fn split(&self, n: usize) -> Vec<LinkGraph> {
+        let per = self.nodes.len().div_ceil(n.max(1)).max(1);
+        let mut edges = self.edges.as_slice();
+        let mut parts: Vec<LinkGraph> = self
+            .nodes
+            .chunks(per)
+            .enumerate()
+            .map(|(i, nodes)| {
+                let end = ((i + 1) * per) as u32;
+                let cut = edges.partition_point(|e| e.0 < end);
+                let (mine, rest) = edges.split_at(cut);
+                edges = rest;
+                LinkGraph {
+                    nodes: nodes.to_vec(),
+                    edges: mine.to_vec(),
+                }
+            })
+            .collect();
+        if parts.is_empty() {
+            parts.push(self.clone());
+        }
+        parts
+    }
+
+    /// The parts of [`Self::split`], in order, as one graph.
+    pub fn join(parts: impl IntoIterator<Item = LinkGraph>) -> LinkGraph {
+        let mut out = LinkGraph::default();
+        for p in parts {
+            out.nodes.extend(p.nodes);
+            out.edges.extend(p.edges);
+        }
+        out
+    }
+
     /// The node with contract id `id`.
     pub fn find(&self, id: &str) -> Option<u32> {
         self.nodes
@@ -359,6 +400,7 @@ impl Manifest {
         out.push((self.dictionary, ChunkKind::Dictionary));
         out.extend(self.top_sites.map(|h| (h, ChunkKind::TopSites)));
         out.extend(self.graph.map(|h| (h, ChunkKind::Graph)));
+        out.extend(self.graph_parts.iter().map(|&h| (h, ChunkKind::Graph)));
         out.extend(self.names.map(|h| (h, ChunkKind::Names)));
         for b in &self.buckets {
             out.push((b.head, ChunkKind::Head));
@@ -1257,6 +1299,7 @@ pub(crate) mod tests {
             dictionary: h(9),
             top_sites: None,
             graph: None,
+            graph_parts: Vec::new(),
             names: None,
         }
     }
@@ -1594,6 +1637,29 @@ pub(crate) mod tests {
         assert!(bm25_tf(2.0, 100.0, 100.0) > bm25_tf(1.0, 100.0, 100.0));
         assert!(bm25_tf(1000.0, 100.0, 100.0) < BM25_K1 + 1.0);
         assert!(proxy(1, 10) > proxy(1, 1000));
+    }
+
+    #[test]
+    fn graph_splits_and_joins() {
+        let node = |id: &str| GraphNode {
+            id: id.into(),
+            title: String::new(),
+            kind: "website".into(),
+            rank: 0.0,
+        };
+        let g = LinkGraph {
+            nodes: ["a", "b", "c", "d", "e"].map(node).to_vec(),
+            edges: vec![(0, 4), (1, 0), (2, 3), (3, 1), (4, 2)],
+        };
+        for n in 1..=6 {
+            let parts = g.split(n);
+            assert!(parts.len() <= n.max(1), "{n}");
+            assert_eq!(LinkGraph::join(parts), g, "{n}");
+        }
+        let parts = g.split(2);
+        assert_eq!(parts[1].nodes.len(), 2);
+        assert_eq!(parts[1].edges, [(3, 1), (4, 2)]);
+        assert_eq!(LinkGraph::default().split(3), [LinkGraph::default()]);
     }
 
     #[test]
