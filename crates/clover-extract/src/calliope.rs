@@ -318,7 +318,11 @@ pub fn extract_board(id: &str, slug: &str, state: &[u8]) -> anyhow::Result<Extra
         }
         boards.iter().map(|b| board_id(&b.slug)).collect()
     } else {
-        let s = board_state(state)?;
+        let mut s = board_state(state)?;
+        // A board may list a thread more than once: keep its latest bump.
+        s.threads.sort_by_key(|e| std::cmp::Reverse(e.bump));
+        let mut seen = std::collections::HashSet::new();
+        s.threads.retain(|e| seen.insert(e.nonce));
         for e in &s.threads {
             let thread = thread_id(slug, &e.nonce);
             if routable(slug) {
@@ -529,6 +533,18 @@ mod tests {
         );
         assert!(ex.docs[3].nsfw);
         assert!(ex.discovered.iter().any(|d| d.id == board_id("lewd")));
+    }
+
+    #[test]
+    fn a_thread_listed_twice_is_one_doc() {
+        let st = board(vec![
+            entry(9, 1, "Old title", "old"),
+            entry(8, 2, "Other", "x"),
+            entry(9, 5, "New title", "new"),
+        ]);
+        let ex = extract_board("B", "videogames", &st).unwrap();
+        let titles: Vec<&str> = ex.docs.iter().map(|d| d.title.as_str()).collect();
+        assert_eq!(titles, ["New title", "Other"]);
     }
 
     #[test]

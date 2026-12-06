@@ -91,7 +91,7 @@ pub const RADICA_LOG_VERSION: u32 = 1;
 /// Radica post images: no docs. Bump when this extractor's output changes.
 pub const RADICA_MEDIA_VERSION: u32 = 1;
 /// `calliope::extract_board` and its NSFW marking. Bump when this extractor's output changes.
-pub const CALLIOPE_BOARD_VERSION: u32 = 1;
+pub const CALLIOPE_BOARD_VERSION: u32 = 2;
 /// `calliope::extract_thread` and its NSFW marking. Bump when this extractor's output changes.
 pub const CALLIOPE_THREAD_VERSION: u32 = 1;
 /// Calliope images: nothing. Bump when this extractor's output changes.
