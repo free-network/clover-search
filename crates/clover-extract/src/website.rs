@@ -352,6 +352,7 @@ fn page(
     let html = Html::parse_document(&String::from_utf8_lossy(bytes));
     let (mut title, mut h1, mut description) = (None, None, None);
     let mut noindex = false;
+    let mut refresh = None;
     let mut body = String::new();
 
     for node in html.tree.root().descendants() {
@@ -377,6 +378,11 @@ fn page(
                             noindex |= content
                                 .split(',')
                                 .any(|d| d.trim().eq_ignore_ascii_case("noindex"));
+                        } else if el
+                            .attr("http-equiv")
+                            .is_some_and(|h| h.eq_ignore_ascii_case("refresh"))
+                        {
+                            refresh = refresh_target(content);
                         }
                     }
                     _ => {}
@@ -407,7 +413,46 @@ fn page(
         .unwrap_or_else(|| path.to_owned());
     let description = description.unwrap_or_default();
     let text = normalize(&format!("{description} {body}"));
-    (doc(contract_id, path, title, text, noindex), description)
+    let mut d = doc(contract_id, path, title, text, noindex);
+    // A redirect page is an alias of its target: found by its own title, it links there.
+    if let Some(link) = refresh.and_then(|t| redirect_link(contract_id, path, &t)) {
+        d.link = link;
+    }
+    (d, description)
+}
+
+/// The URL of a `<meta http-equiv="refresh" content="0; url=…">`.
+fn refresh_target(content: &str) -> Option<String> {
+    let (_, rest) = content.split_once(';')?;
+    let rest = rest.trim();
+    let url = rest
+        .get(..4)
+        .filter(|k| k.eq_ignore_ascii_case("url="))
+        .map_or(rest, |_| &rest[4..]);
+    let url = url.trim().trim_matches(|c| c == '\'' || c == '"');
+    (!url.is_empty()).then(|| url.to_owned())
+}
+
+/// The `freenet:<id>/<path>` link a redirect from page `path` of `contract_id` to
+/// `target` goes to; `None` for one leaving Freenet.
+fn redirect_link(contract_id: &str, path: &str, target: &str) -> Option<String> {
+    for prefix in ["/v1/contract/web/", "/v2/contract/web/"] {
+        if let Some(i) = target.find(prefix) {
+            let rest = &target[i + prefix.len()..];
+            let (id, page) = rest.split_once('/').unwrap_or((rest, ""));
+            return links::is_contract_id(id).then(|| format!("freenet:{id}/{page}"));
+        }
+    }
+    if target.contains(':') || target.starts_with('/') {
+        return None;
+    }
+    let dir = path.rsplit_once('/').map_or("", |(d, _)| d);
+    let page = if dir.is_empty() {
+        target.to_owned()
+    } else {
+        format!("{dir}/{target}")
+    };
+    Some(format!("freenet:{contract_id}/{page}"))
 }
 
 /// Prefix of the `item_key` of a rendered view that is not a static page.
@@ -565,6 +610,46 @@ pub mod tests {
     const FREENET_ORG: &str = "E4m5WbaC4cdbpDjL82WfYUnrM9iMnfaaN8Tsn7UHPMjZ";
     const BLOG: &str = "CaK7kGohya2cLhoXQTLgBsrjDVLZKszD6ktexjRSaXCf";
     const ATLAS: &str = "771DvtPMwt2PumPyrFvsz7fpvU1gogcmb5qtS1yYEEH9";
+
+    #[test]
+    fn redirect_pages_link_to_their_target() {
+        let state = container(&[
+            (
+                "a/old.html",
+                format!(
+                    r#"<html><head><meta http-equiv="Refresh" content="0; URL='/v1/contract/web/{BLOG}/x.html#Sec'"><title>Old name</title></head><body><a href="/v1/contract/web/{BLOG}/x.html#Sec">Old name</a></body></html>"#
+                ),
+            ),
+            (
+                "a/rel.html",
+                r#"<html><head><meta http-equiv="refresh" content="0;url=new.html#Top"></head><body>Moved</body></html>"#.into(),
+            ),
+            (
+                "out.html",
+                r#"<meta http-equiv="refresh" content="0; url=https://example.com/">"#.into(),
+            ),
+        ]);
+        let out = extract(OWN, &state, None).unwrap();
+        let link = |k: &str| {
+            out.docs
+                .iter()
+                .find(|d| d.item_key == k)
+                .unwrap()
+                .link
+                .clone()
+        };
+        assert_eq!(link("a/old.html"), format!("freenet:{BLOG}/x.html#Sec"));
+        assert_eq!(link("a/rel.html"), format!("freenet:{OWN}/a/new.html#Top"));
+        assert_eq!(link("out.html"), format!("freenet:{OWN}/out.html"));
+        assert_eq!(
+            out.docs
+                .iter()
+                .find(|d| d.item_key == "a/old.html")
+                .unwrap()
+                .title,
+            "Old name"
+        );
+    }
 
     fn container(files: &[(&str, String)]) -> Vec<u8> {
         let files: Vec<_> = files

@@ -71,7 +71,7 @@ pub const ATLAS_POINTER_VERSION: u32 = 1;
 /// output changes.
 pub const DELTA_POINTER_VERSION: u32 = 1;
 /// `extract/website.rs`. Bump when this extractor's output changes.
-pub const WEBSITE_VERSION: u32 = 3;
+pub const WEBSITE_VERSION: u32 = 4;
 /// `extract/generic.rs` (app-owned contracts). Bump when this extractor's output changes.
 pub const APP_OWNED_VERSION: u32 = 1;
 /// `freenames::extract_registry`. Bump when this extractor's output changes.
