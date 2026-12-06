@@ -534,21 +534,48 @@ async fn seed(node: &NodeArgs, build_db: &Path, grace: Duration, refresh: Durati
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            // chromiumoxide warns about every CDP event of a newer Chromium it can't parse.
-            EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new("info,chromiumoxide::handler=error")),
-        )
-        .init();
-    // `.env` (gitignored) may hold GITHUB_TOKEN; real environment variables win.
+fn main() -> Result<()> {
+    // `.env` (gitignored) may hold GITHUB_TOKEN and SENTRY_DSN; real environment variables win.
     if let Err(e) = dotenvy::dotenv()
         && !e.not_found()
     {
         return Err(anyhow::Error::new(e).context("reading .env"));
     }
+    // Before the runtime starts, so its threads inherit the hub. Reads SENTRY_DSN and
+    // SENTRY_ENVIRONMENT; without SENTRY_DSN nothing is sent.
+    let _sentry = sentry::init(sentry::ClientOptions {
+        release: sentry::release_name!(),
+        traces_sample_rate: if cfg!(debug_assertions) { 1.0 } else { 0.1 },
+        enable_logs: true,
+        ..Default::default()
+    });
+    {
+        use sentry::integrations::tracing::{ErrorLayer, LogLayer, SpanLayer};
+        use tracing_subscriber::filter::LevelFilter;
+        use tracing_subscriber::prelude::*;
+        tracing_subscriber::registry()
+            // chromiumoxide warns about every CDP event of a newer Chromium it can't parse.
+            .with(
+                EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| EnvFilter::new("info,chromiumoxide::handler=error,swiftide_agents=error")),
+            )
+            .with(tracing_subscriber::fmt::layer())
+            .with(SpanLayer::new().with_filter(LevelFilter::INFO))
+            .with(LogLayer::new().with_filter(LevelFilter::INFO))
+            .with(ErrorLayer::new().with_filter(LevelFilter::ERROR))
+            .init();
+    }
+    let result = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run());
+    if let Err(e) = &result {
+        sentry::integrations::anyhow::capture_anyhow(e);
+    }
+    result
+}
+
+async fn run() -> Result<()> {
     let cli = Cli::parse();
     match &cli.command {
         Command::Sources { command } => sources_command(&cli, command).await?,
