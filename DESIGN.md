@@ -137,7 +137,14 @@ then docs judged by an older `LLM_VERSION`, which keep their old answer until th
 `--once` run waits for unjudged docs only. Docs of blocked contracts and authors are
 not sent, nor `#noindex` ones (never indexed). A failed request backs off per doc like
 a failed fetch (`backoff(failures)`), keeping any older answer; 10 failures in a row
-pause judging for 15 minutes.
+pause judging for 15 minutes. Within each of those groups, every contract's first 3 docs go
+first, so a huge site (a 20,000-page Wikipedia mirror) can't take the whole budget,
+then higher contract PageRank (over the processed link graph, recomputed hourly). Spending
+is capped (`--llm-usd-per-hour`, default 0.50, 0: off): each response's token usage is
+priced by the model's list prices (cache hits, misses, output; double in DeepSeek's peak
+hours) into `crawl.sqlite` table `llm_spend`, and judging waits while the last hour's
+total is at the limit. Judgments in flight are counted when they end, so it can overshoot
+by up to `--llm-concurrency` judgments. A model without known prices needs the limit off.
 
 **Pointers.** At the start of every run the crawler GETs River's
 `river.room-contract` pointer, Atlas's `atlas.index-contract` pointer and
@@ -1769,6 +1776,11 @@ nothing outside it. Summaries are in English; titles ≤ 120 chars, descriptions
 tags of ≤ 20 chars. An `LLM_VERSION` bump re-judges gradually. Retries back off like
 fetches. A UI setting swaps in the LLM's title and description; tags show as badges.
 Format v7.
+
+**LLM spend limit and queue order (2026-12-07, user decision).** At most $0.50 per
+sliding hour on LLM requests, priced from each response's token usage and kept in a
+table so it survives restarts. The queue gives every contract its first docs before more
+of any one, ordered by PageRank.
 
 ## 12. Index v6 (as implemented, user decision 2026-11-30)
 

@@ -50,6 +50,10 @@ const LLM_IDLE_CHECK: Duration = Duration::from_secs(60);
 const LLM_FAILURES_TO_PAUSE: u32 = 10;
 /// …for this long.
 const LLM_PAUSE: Duration = Duration::from_secs(15 * 60);
+/// The sliding window of [`Options::llm_usd_per_hour`], in seconds.
+const SPEND_WINDOW: i64 = 3600;
+/// How often the contract PageRank that orders the LLM queue is recomputed.
+const LLM_RERANK: Duration = Duration::from_secs(3600);
 
 static REGISTRY_ID: LazyLock<String> = LazyLock::new(freenames::registry_id);
 
@@ -153,6 +157,8 @@ pub struct Options {
     pub llm_concurrency: usize,
     /// Send at most this many docs to the LLM.
     pub max_judgments: Option<usize>,
+    /// LLM spending limit in USD over any hour (by the model's list prices); 0: none.
+    pub llm_usd_per_hour: f64,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -389,8 +395,19 @@ pub(crate) async fn crawl_with<F: Fetcher>(
     // Set when a fetch found the node unreachable: start nothing new, let the fetches in
     // flight finish, then wait for the node.
     let mut outage: Option<anyhow::Error> = None;
+    if let Some(model) = &opts.llm
+        && opts.llm_usd_per_hour > 0.0
+        && model.prices.is_none()
+    {
+        bail!(
+            "no prices known for LLM model {:?}, so the spend limit cannot be kept; \
+             turn it off with --llm-usd-per-hour 0",
+            model.model
+        );
+    }
     let mut judge = Judging {
         left: opts.max_judgments,
+        usd_per_hour: opts.llm_usd_per_hour,
         ..Default::default()
     };
     let mut judging = FuturesUnordered::new();
@@ -435,8 +452,8 @@ pub(crate) async fn crawl_with<F: Fetcher>(
                     break;
                 };
                 judging.push(async move {
-                    let result = model.judge(&text, contract).await;
-                    (hash, result)
+                    let (result, usd) = model.judge(&text, contract).await;
+                    (hash, result, usd)
                 });
             }
         }
@@ -453,7 +470,8 @@ pub(crate) async fn crawl_with<F: Fetcher>(
         };
         let (due, result) = match event {
             Event::Fetched(x) => x,
-            Event::Judged((hash, result)) => {
+            Event::Judged((hash, result, usd)) => {
+                c.store.record_llm_spend(unix_now(), usd)?;
                 c.judged(&mut judge, &hash, result)?;
                 continue;
             }
@@ -516,11 +534,20 @@ pub(crate) struct Judging {
     rechecked: bool,
     /// Docs that may still be sent ([`Options::max_judgments`]).
     left: Option<usize>,
+    /// [`Options::llm_usd_per_hour`].
+    usd_per_hour: f64,
+    /// Nothing sent before this: the last hour's spending reached the limit.
+    over_budget_until: Option<Instant>,
+    /// When the queue's contract PageRank was last computed.
+    ranked_at: Option<Instant>,
 }
 
 impl Judging {
     fn paused(&self) -> bool {
-        self.left == Some(0) || self.paused_until.is_some_and(|t| Instant::now() < t)
+        let now = Instant::now();
+        self.left == Some(0)
+            || self.paused_until.is_some_and(|t| now < t)
+            || self.over_budget_until.is_some_and(|t| now < t)
     }
 
     /// When judging may start again.
@@ -528,6 +555,7 @@ impl Judging {
         let now = Instant::now();
         self.paused_until
             .unwrap_or(now)
+            .max(self.over_budget_until.unwrap_or(now))
             .max(self.next_query.unwrap_or(now))
     }
 
@@ -1669,16 +1697,40 @@ impl Crawler<'_> {
         if j.paused() {
             return Ok(None);
         }
+        // ponytail: spending is counted when a judgment ends, so the requests in flight
+        // can overshoot the limit by up to `--llm-concurrency` judgments.
+        if j.usd_per_hour > 0.0 {
+            let now = unix_now();
+            let free_at = self
+                .store
+                .llm_spend_below_at(now, SPEND_WINDOW, j.usd_per_hour)?;
+            if free_at > now {
+                info!(
+                    spent_usd = self.store.llm_spent_since(now - SPEND_WINDOW)?,
+                    limit_usd = j.usd_per_hour,
+                    resume_in_s = free_at - now,
+                    "LLM spend limit reached; judging waits"
+                );
+                j.over_budget_until =
+                    Some(Instant::now() + Duration::from_secs((free_at - now) as u64));
+                return Ok(None);
+            }
+        }
         loop {
             if j.queue.is_empty() {
+                if j.ranked_at.is_none_or(|t| t.elapsed() >= LLM_RERANK) {
+                    let n = self.store.set_llm_ranks()?;
+                    debug!(contracts = n, "LLM queue ranked by PageRank");
+                    j.ranked_at = Some(Instant::now());
+                }
                 if j.next_query.is_some_and(|t| Instant::now() < t) {
                     return Ok(None);
                 }
                 // The docs just processed are committed: let the reader see them.
                 self.index.reload()?;
-                let due = self
-                    .store
-                    .llm_due(unix_now(), LLM_VERSION, stale, LLM_BATCH + j.busy.len())?;
+                let due =
+                    self.store
+                        .llm_due(unix_now(), LLM_VERSION, stale, LLM_BATCH + j.busy.len())?;
                 j.queue = due
                     .into_iter()
                     .filter(|(h, _, _)| !j.busy.contains(h))
@@ -1948,6 +2000,7 @@ mod tests {
             llm: None,
             llm_concurrency: 1,
             max_judgments: None,
+            llm_usd_per_hour: 0.0,
         }
     }
 
@@ -2066,7 +2119,12 @@ mod tests {
         // Merged into the doc: its tags are searchable.
         let hits = c.index.query("gardening", 5).unwrap();
         assert_eq!(hits.len(), 1);
-        assert!(c.store.llm_due(unix_now(), LLM_VERSION, true, 10).unwrap().is_empty());
+        assert!(
+            c.store
+                .llm_due(unix_now(), LLM_VERSION, true, 10)
+                .unwrap()
+                .is_empty()
+        );
 
         // Failures back off per doc, and enough in a row pause judging.
         for n in 0..LLM_FAILURES_TO_PAUSE {
@@ -2097,6 +2155,7 @@ mod tests {
             llm: None,
             llm_concurrency: 1,
             max_judgments: None,
+            llm_usd_per_hour: 0.0,
         };
         let stats = crawl(&mut e.store, &e.index, &e.blobs, &node, &opts)
             .await

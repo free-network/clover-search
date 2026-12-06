@@ -126,6 +126,9 @@ enum Command {
         /// Send at most this many docs to the LLM this run.
         #[arg(long)]
         max_judgments: Option<usize>,
+        /// LLM spending limit in USD over any hour, by the model's list prices (0: none).
+        #[arg(long, default_value_t = 0.5)]
+        llm_usd_per_hour: f64,
     },
     /// Manage seeds.
     Seeds {
@@ -554,10 +557,9 @@ fn main() -> Result<()> {
         use tracing_subscriber::prelude::*;
         tracing_subscriber::registry()
             // chromiumoxide warns about every CDP event of a newer Chromium it can't parse.
-            .with(
-                EnvFilter::try_from_default_env()
-                    .unwrap_or_else(|_| EnvFilter::new("info,chromiumoxide::handler=error,swiftide_agents=error")),
-            )
+            .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                EnvFilter::new("info,chromiumoxide::handler=error,swiftide_agents=error")
+            }))
             .with(tracing_subscriber::fmt::layer())
             .with(SpanLayer::new().with_filter(LevelFilter::INFO))
             .with(LogLayer::new().with_filter(LevelFilter::INFO))
@@ -586,6 +588,7 @@ async fn run() -> Result<()> {
             no_llm,
             llm_concurrency,
             max_judgments,
+            llm_usd_per_hour,
         } => {
             let llm = if *no_llm {
                 None
@@ -607,6 +610,7 @@ async fn run() -> Result<()> {
                 llm,
                 llm_concurrency: (*llm_concurrency).max(1),
                 max_judgments: *max_judgments,
+                llm_usd_per_hour: *llm_usd_per_hour,
             };
             let stats = crawl::crawl(&mut store, &index, &blobs, &node.connect(), &opts).await?;
             println!("{stats:?}");

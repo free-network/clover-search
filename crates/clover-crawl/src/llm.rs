@@ -6,8 +6,8 @@
 //! answer (JSON) in the crawl database; processing merges it with the doc, and the build
 //! turns it into points ([`Judgment::score`]), so weights change without new calls.
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use schemars::{JsonSchema, schema_for};
@@ -138,6 +138,12 @@ impl Judgment {
     }
 }
 
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
 /// What the model sees of a doc.
 #[derive(Debug, Clone)]
 pub struct DocText {
@@ -243,7 +249,11 @@ impl ListFiles {
         _: &dyn AgentContext,
         offset: &str,
     ) -> Result<ToolOutput, ToolError> {
-        let lines = self.0.files.iter().map(|(p, n, _)| format!("{p} ({n} bytes)"));
+        let lines = self
+            .0
+            .files
+            .iter()
+            .map(|(p, n, _)| format!("{p} ({n} bytes)"));
         Ok(listing("files", offset, lines))
     }
 }
@@ -277,6 +287,56 @@ impl ReadFile {
 pub struct Llm {
     client: OpenAI,
     pub model: String,
+    /// The model's list prices; `None` for a model [`prices`] doesn't know.
+    pub prices: Option<Prices>,
+}
+
+/// List prices in USD per 1M tokens, off-peak; [`peak`] hours cost double.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Prices {
+    pub input_cache_hit: f64,
+    pub input_cache_miss: f64,
+    pub output: f64,
+}
+
+/// DeepSeek's prices (api-docs.deepseek.com/quick_start/pricing, 2026-12).
+pub fn prices(model: &str) -> Option<Prices> {
+    let (input_cache_hit, input_cache_miss, output) = match model {
+        "deepseek-flash" | "deepseek-v4-flash" => (0.003, 0.15, 0.6),
+        "deepseek-v4-pro" => (0.022, 0.66, 1.98),
+        _ => return None,
+    };
+    Some(Prices {
+        input_cache_hit,
+        input_cache_miss,
+        output,
+    })
+}
+
+/// DeepSeek's peak hours: 01-04 and 06-10 UTC, Monday to Friday. Chinese public
+/// holidays are off-peak there; counting them as peak overestimates, never under.
+pub fn peak(unix: i64) -> bool {
+    // 1970-01-01 was a Thursday: day 0 is weekday 3 counting from Monday.
+    let weekday = (unix.div_euclid(86_400) + 3).rem_euclid(7);
+    let hour = unix.rem_euclid(86_400) / 3600;
+    weekday < 5 && matches!(hour, 1..=3 | 6..=9)
+}
+
+impl Prices {
+    /// USD for one response's `usage`, at `unix` time.
+    pub fn cost(&self, usage: &swiftide::chat_completion::Usage, unix: i64) -> f64 {
+        let cached = usage
+            .normalized()
+            .details
+            .and_then(|d| d.input.cached_tokens)
+            .unwrap_or(0)
+            .min(usage.prompt_tokens);
+        let usd = (f64::from(cached) * self.input_cache_hit
+            + f64::from(usage.prompt_tokens - cached) * self.input_cache_miss
+            + f64::from(usage.completion_tokens) * self.output)
+            / 1e6;
+        if peak(unix) { 2.0 * usd } else { usd }
+    }
 }
 
 impl Llm {
@@ -303,11 +363,29 @@ impl Llm {
             )
             .build()
             .context("configuring the LLM client")?;
-        Ok(Some(Self { client, model }))
+        let prices = prices(&model);
+        Ok(Some(Self {
+            client,
+            model,
+            prices,
+        }))
     }
 
-    /// Summarize and judge `doc`, with tools reading its `contract`.
-    pub async fn judge(&self, doc: &DocText, contract: Arc<Contract>) -> Result<Judgment> {
+    /// Summarize and judge `doc`, with tools reading its `contract`. Also returns what it
+    /// cost in USD (by [`Self::prices`], 0 without), failed or not.
+    pub async fn judge(&self, doc: &DocText, contract: Arc<Contract>) -> (Result<Judgment>, f64) {
+        let spent = Arc::new(Mutex::new(0.0));
+        let result = self.judge_counting(doc, contract, spent.clone()).await;
+        let usd = *spent.lock().expect("not poisoned");
+        (result, usd)
+    }
+
+    async fn judge_counting(
+        &self,
+        doc: &DocText,
+        contract: Arc<Contract>,
+        spent: Arc<Mutex<f64>>,
+    ) -> Result<Judgment> {
         let mut tools: Vec<Box<dyn swiftide::chat_completion::Tool>> = vec![
             ListPages(contract.clone()).boxed(),
             ReadPage(contract.clone()).boxed(),
@@ -317,10 +395,17 @@ impl Llm {
             tools.push(ListFiles(contract.clone()).boxed());
             tools.push(ReadFile(contract.clone()).boxed());
         }
+        let prices = self.prices;
         let mut agent = Agent::builder()
             .llm(&self.client)
             .system_prompt(SYSTEM)
             .without_default_stop_tool()
+            .after_completion(move |_, response| {
+                if let (Some(p), Some(u)) = (prices, &response.usage) {
+                    *spent.lock().expect("not poisoned") += p.cost(u, unix_now());
+                }
+                Box::pin(async { Ok(()) })
+            })
             .tools(tools)
             .limit(MAX_STEPS)
             .build()
@@ -329,9 +414,7 @@ impl Llm {
             .await
             .context("LLM request timed out")??;
         match agent.stop_reason() {
-            Some(StopReason::RequestedByTool(_, Some(args))) => {
-                Ok(parse_answer(args)?.clean())
-            }
+            Some(StopReason::RequestedByTool(_, Some(args))) => Ok(parse_answer(args)?.clean()),
             other => bail!("the LLM stopped without a judgment: {other:?}"),
         }
     }
@@ -412,6 +495,31 @@ mod tests {
     }
 
     #[test]
+    fn cost_counts_cache_hits_and_peak_hours() {
+        let p = prices("deepseek-flash").unwrap();
+        let usage = |cached| swiftide::chat_completion::Usage {
+            prompt_tokens: 1_000_000,
+            completion_tokens: 1_000_000,
+            total_tokens: 2_000_000,
+            details: Some(swiftide::chat_completion::UsageDetails {
+                prompt_tokens_details: Some(
+                    serde_json::from_value(serde_json::json!({ "cached_tokens": cached })).unwrap(),
+                ),
+                ..Default::default()
+            }),
+        };
+        // 2026-12-06 is a Sunday: off-peak all day.
+        let sunday = 1_796_515_200 + 2 * 3600;
+        assert!((p.cost(&usage(0), sunday) - 0.75).abs() < 1e-9);
+        assert!((p.cost(&usage(1_000_000), sunday) - 0.603).abs() < 1e-9);
+        // Monday 02:00 UTC is peak; 05:00 and 10:00 are not.
+        let monday = 1_796_515_200 + 86_400;
+        assert!(peak(monday + 2 * 3600) && !peak(monday + 5 * 3600) && !peak(monday + 10 * 3600));
+        assert!((p.cost(&usage(0), monday + 2 * 3600) - 1.5).abs() < 1e-9);
+        assert!(prices("gpt-x").is_none());
+    }
+
+    #[test]
     fn prompt_cuts_long_text() {
         let d = DocText {
             kind: "page".into(),
@@ -432,7 +540,11 @@ mod tests {
         let llm = Llm::from_env().unwrap().expect("DEEPSEEK_API_KEY");
         let contract = Arc::new(Contract {
             pages: vec![
-                ("index.html".into(), "Tulips".into(), "Mein Garten im Herbst.".into()),
+                (
+                    "index.html".into(),
+                    "Tulips".into(),
+                    "Mein Garten im Herbst.".into(),
+                ),
                 (
                     "about.html".into(),
                     "Über mich".into(),
@@ -441,7 +553,7 @@ mod tests {
             ],
             files: vec![("index.html".into(), 60, b"<h1>Tulpen</h1>".to_vec())],
         });
-        let j = llm
+        let (j, usd) = llm
             .judge(
                 &DocText {
                     kind: "page".into(),
@@ -453,9 +565,10 @@ mod tests {
                 },
                 contract,
             )
-            .await
-            .unwrap();
-        println!("{j:#?} score {}", j.score());
+            .await;
+        let j = j.unwrap();
+        println!("{j:#?} score {} cost ${usd:.6}", j.score());
+        assert!(usd > 0.0 && usd < 0.01, "cost {usd}");
         assert!(j.readable && !j.spam);
     }
 }

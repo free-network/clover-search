@@ -21,6 +21,12 @@ use rusqlite_migration::{M, Migrations};
 
 use crate::extract::{Alias, AppCode, AuthorName, Discovered};
 
+/// [`Store::llm_due`] first takes this many docs of every contract, then the rest.
+pub const LLM_FIRST_PER_CONTRACT: i64 = 3;
+/// Contract PageRank for [`Store::llm_due`]; connection-local, so no migration.
+const LLM_RANK_TABLE: &str =
+    "CREATE TEMP TABLE IF NOT EXISTS llm_rank (contract_id TEXT PRIMARY KEY, rank REAL NOT NULL)";
+
 static CRAWL_MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
     Migrations::new(vec![
         M::up(
@@ -119,6 +125,14 @@ static CRAWL_MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
             failures INTEGER NOT NULL DEFAULT 0,
             next_try INTEGER NOT NULL DEFAULT 0
         ) WITHOUT ROWID;",
+        ),
+        // What LLM requests cost, for the hourly spend limit (`crawl::Judging`).
+        M::up(
+            "CREATE TABLE llm_spend (
+            at INTEGER NOT NULL,
+            usd REAL NOT NULL
+        );
+        CREATE INDEX llm_spend_at ON llm_spend (at);",
         ),
     ])
 });
@@ -1200,9 +1214,11 @@ impl Store {
     pub fn author_blocked(&self, author: &str) -> Result<bool> {
         Ok(self
             .conn
-            .query_row("SELECT 1 FROM blocklist WHERE author = ?1", [author], |_| {
-                Ok(())
-            })
+            .query_row(
+                "SELECT 1 FROM blocklist WHERE author = ?1",
+                [author],
+                |_| Ok(()),
+            )
             .optional()?
             .is_some())
     }
@@ -1220,9 +1236,11 @@ impl Store {
     }
 
     /// Up to `limit` content hashes due for an LLM judgment at `now`, each with one doc
-    /// having it and that doc's contract: never judged first, then (with `stale`) ones judged by a version older
-    /// than `version`, then failed ones whose back-off is over. Docs of blocked contracts
-    /// are left out.
+    /// having it and that doc's contract: never judged first, then (with `stale`) ones
+    /// judged by a version older than `version`, then failed ones whose back-off is over.
+    /// Within each, every contract's first [`LLM_FIRST_PER_CONTRACT`] go first, so one huge
+    /// site can't take the budget, and then higher PageRank ([`Self::set_llm_ranks`]).
+    /// Docs of blocked contracts are left out.
     pub fn llm_due(
         &self,
         now: i64,
@@ -1230,26 +1248,112 @@ impl Store {
         stale: bool,
         limit: usize,
     ) -> Result<Vec<(String, u64, String)>> {
+        self.conn.execute_batch(LLM_RANK_TABLE)?;
         let mut stmt = self.conn.prepare_cached(
-            "SELECT d.hash, MIN(d.doc_id), MIN(d.contract_id) FROM docs d
-             LEFT JOIN llm l ON l.hash = d.hash
-             WHERE d.contract_id NOT IN
-                   (SELECT contract_id FROM blocklist WHERE contract_id IS NOT NULL)
-               AND (l.hash IS NULL
-                    OR (l.next_try <= ?1
-                        AND (l.result IS NULL OR (?3 AND l.version < ?2))))
-             GROUP BY d.hash
-             ORDER BY MAX(l.hash IS NOT NULL), MAX(l.result IS NULL), MIN(d.doc_id)
+            "WITH due AS (
+               SELECT d.hash, MIN(d.doc_id) AS doc_id, MIN(d.contract_id) AS contract_id,
+                      MAX(l.hash IS NOT NULL) AS seen, MAX(l.result IS NULL) AS failed
+               FROM docs d
+               LEFT JOIN llm l ON l.hash = d.hash
+               WHERE d.contract_id NOT IN
+                     (SELECT contract_id FROM blocklist WHERE contract_id IS NOT NULL)
+                 AND (l.hash IS NULL
+                      OR (l.next_try <= ?1
+                          AND (l.result IS NULL OR (?3 AND l.version < ?2))))
+               GROUP BY d.hash),
+             ranked AS (
+               SELECT due.*, COALESCE(r.rank, 0) AS rank,
+                      ROW_NUMBER() OVER (PARTITION BY seen, failed, due.contract_id
+                                         ORDER BY doc_id) AS nth
+               FROM due LEFT JOIN temp.llm_rank r ON r.contract_id = due.contract_id)
+             SELECT hash, doc_id, contract_id FROM ranked
+             ORDER BY seen, failed, nth > ?5, rank DESC, nth, doc_id
              LIMIT ?4",
         )?;
-        let rows = stmt.query_map(params![now, version, stale, limit as i64], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)? as u64,
-                r.get::<_, String>(2)?,
-            ))
-        })?;
+        let rows = stmt.query_map(
+            params![now, version, stale, limit as i64, LLM_FIRST_PER_CONTRACT],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)? as u64,
+                    r.get::<_, String>(2)?,
+                ))
+            },
+        )?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Rank contracts for [`Self::llm_due`] by PageRank over the processed link graph
+    /// (connection-local, recomputed by the caller now and then).
+    pub fn set_llm_ranks(&mut self) -> Result<usize> {
+        let contracts: Vec<String> = self
+            .conn
+            .prepare("SELECT contract_id FROM processed")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let edges: Vec<(String, String)> = self
+            .conn
+            .prepare("SELECT src_contract, dst_contract FROM edges")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let ranks = crate::build::pagerank::pagerank(
+            contracts.iter().map(String::as_str),
+            edges.iter().map(|(s, d)| (s.as_str(), d.as_str())),
+        );
+        self.conn.execute_batch(LLM_RANK_TABLE)?;
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM temp.llm_rank", [])?;
+        {
+            let mut ins = tx.prepare("INSERT INTO temp.llm_rank VALUES (?1, ?2)")?;
+            for (c, r) in &ranks {
+                ins.execute(params![c, f64::from(*r)])?;
+            }
+        }
+        tx.commit()?;
+        Ok(ranks.len())
+    }
+
+    /// Record `usd` spent on LLM requests at `at`; forgets spending older than a day.
+    pub fn record_llm_spend(&self, at: i64, usd: f64) -> Result<()> {
+        if usd > 0.0 {
+            self.conn.execute(
+                "INSERT INTO llm_spend (at, usd) VALUES (?1, ?2)",
+                params![at, usd],
+            )?;
+        }
+        self.conn
+            .execute("DELETE FROM llm_spend WHERE at < ?1", [at - 86_400])?;
+        Ok(())
+    }
+
+    /// USD spent on LLM requests since `since`.
+    pub fn llm_spent_since(&self, since: i64) -> Result<f64> {
+        Ok(self.conn.query_row(
+            "SELECT COALESCE(SUM(usd), 0) FROM llm_spend WHERE at >= ?1",
+            [since],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// When the spending in the `window` seconds before then drops below `limit` USD, as
+    /// spending at `now` stands (`now` if it already is below).
+    pub fn llm_spend_below_at(&self, now: i64, window: i64, limit: f64) -> Result<i64> {
+        let mut spent = self.llm_spent_since(now - window)?;
+        if spent < limit {
+            return Ok(now);
+        }
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT at, usd FROM llm_spend WHERE at >= ?1 ORDER BY at")?;
+        let mut rows = stmt.query([now - window])?;
+        while let Some(r) = rows.next()? {
+            let (at, usd): (i64, f64) = (r.get(0)?, r.get(1)?);
+            spent -= usd;
+            if spent < limit {
+                return Ok(at + window);
+            }
+        }
+        Ok(now + window)
     }
 
     /// Doc ids with content hash `hash`.
@@ -1931,14 +2035,19 @@ mod tests {
     #[test]
     fn record_render_waits_for_a_concurrent_writer() {
         let dir = tempfile::tempdir().unwrap();
-        let (crawl, processed) = (dir.path().join("crawl.sqlite"), dir.path().join("processed.sqlite"));
+        let (crawl, processed) = (
+            dir.path().join("crawl.sqlite"),
+            dir.path().join("processed.sqlite"),
+        );
         let mut store = Store::open(&crawl, &processed).unwrap();
         store.record_render("a", "b1", "s1", 1, 2).unwrap();
         let other = Connection::open(&crawl).unwrap();
         other.execute_batch("BEGIN IMMEDIATE").unwrap();
         let writer = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(300));
-            other.execute("UPDATE renders SET failures = 0", []).unwrap();
+            other
+                .execute("UPDATE renders SET failures = 0", [])
+                .unwrap();
             other.execute_batch("COMMIT").unwrap();
         });
         // Reads while the other connection holds the write lock, then commits after it.
@@ -2061,7 +2170,12 @@ mod tests {
         s.record_processed(&processed(
             "A",
             "S",
-            &[row(1, "stale"), row(2, "new"), row(3, "new"), row(4, "failed")],
+            &[
+                row(1, "stale"),
+                row(2, "new"),
+                row(3, "new"),
+                row(4, "failed"),
+            ],
         ))
         .unwrap();
         s.record_processed(&processed("B", "S", &[row(5, "blocked")]))
@@ -2095,6 +2209,62 @@ mod tests {
         s.record_llm("stale", 2, 30, "{\"x\":1}").unwrap();
         assert!(hashes(1000, true).iter().all(|(h, _)| h != "stale"));
         assert_eq!(s.llm_result("failed").unwrap(), None);
+    }
+
+    #[test]
+    fn llm_queue_spreads_over_contracts_by_pagerank() {
+        let mut s = Store::open_in_memory().unwrap();
+        let row = |doc_id: u64| DocRow {
+            doc_id,
+            item_key: format!("/{doc_id}"),
+            kind: "page".into(),
+            hash: format!("h{doc_id}"),
+            nsfw: false,
+            preview: None,
+            media: None,
+        };
+        // W: a big site; S: a small one that L links to, so it ranks higher.
+        s.record_processed(&processed(
+            "W",
+            "S1",
+            &(10..16).map(row).collect::<Vec<_>>(),
+        ))
+        .unwrap();
+        s.record_processed(&processed("S", "S2", &[row(20), row(21)]))
+            .unwrap();
+        let links = [discovered("S", false)];
+        s.record_processed(&ProcessedOutcome {
+            links: &links,
+            ..processed("L", "S3", &[])
+        })
+        .unwrap();
+        let order = |s: &Store| -> Vec<u64> {
+            s.llm_due(0, 1, false, 10)
+                .unwrap()
+                .into_iter()
+                .map(|(_, d, _)| d)
+                .collect()
+        };
+        // Unranked: round-robin over the first 3 of each contract, then the rest.
+        assert_eq!(order(&s), [10, 20, 11, 21, 12, 13, 14, 15]);
+        assert_eq!(s.set_llm_ranks().unwrap(), 3);
+        assert_eq!(order(&s), [20, 21, 10, 11, 12, 13, 14, 15]);
+    }
+
+    #[test]
+    fn llm_spend_window() {
+        let s = Store::open_in_memory().unwrap();
+        s.record_llm_spend(1000, 0.2).unwrap();
+        s.record_llm_spend(2000, 0.3).unwrap();
+        s.record_llm_spend(3000, 0.1).unwrap();
+        assert!((s.llm_spent_since(3600 + 1000 - 3600).unwrap() - 0.6).abs() < 1e-9);
+        // 0.6 spent in the hour before 3500: below 0.5 once the 1000 entry leaves it.
+        assert_eq!(s.llm_spend_below_at(3500, 3600, 0.5).unwrap(), 4600);
+        assert_eq!(s.llm_spend_below_at(3500, 3600, 0.35).unwrap(), 5600);
+        assert_eq!(s.llm_spend_below_at(3500, 3600, 1.0).unwrap(), 3500);
+        // A day later the old spending is forgotten.
+        s.record_llm_spend(100_000, 0.0).unwrap();
+        assert_eq!(s.llm_spent_since(0).unwrap(), 0.0);
     }
 
     #[test]
