@@ -116,6 +116,24 @@ is replaced and no other contract references it.
 field) makes the old index unreadable; `TextIndex::open` fails and says so.
 Rebuild with `clover-search reprocess --force`, offline.
 
+**LLM judgments.** The crawl sends every indexed doc to an LLM (`llm.rs`: swiftide's
+structured prompt against an OpenAI-compatible endpoint, by default DeepSeek's
+`deepseek-flash`; `DEEPSEEK_API_KEY` in `.env`, optionally `LLM_BASE_URL`,
+`LLM_MODEL`). The model is shown the doc's kind, link, title and its first 6000
+chars of text (after processing, so a website's rendered text too) and answers a
+`Judgment`: an English title (≤ 120 chars), description (≤ 1200 chars) and up to 10
+tags (≤ 20 chars), and the relevancy criteria of §4, plus `nsfw`. The answer is crawl
+data: `crawl.sqlite` table `llm`, keyed by the doc's content hash (identical docs share
+one), with the `LLM_VERSION` it was made by. Processing merges it into the doc's text
+index entry (stored `llm`, searchable `tags`), and an answer arriving during the crawl
+rewrites the docs with that hash in place. Judging runs beside fetching
+(`--llm-concurrency`, default 16; `--max-judgments`; `--no-llm`): unjudged docs first,
+then docs judged by an older `LLM_VERSION`, which keep their old answer until then; a
+`--once` run waits for unjudged docs only. Docs of blocked contracts and authors are
+not sent, nor `#noindex` ones (never indexed). A failed request backs off per doc like
+a failed fetch (`backoff(failures)`), keeping any older answer; 10 failures in a row
+pause judging for 15 minutes.
+
 **Pointers.** At the start of every run the crawler GETs River's
 `river.room-contract` pointer, Atlas's `atlas.index-contract` pointer and
 Delta's `delta.site-contract` pointer (their states are stored like any other
@@ -477,8 +495,25 @@ are not followed; a comment the page owner hid is not indexed.
 * **PageRank** over the contract graph `edges`, 20 iterations of power
   iteration in plain Rust.
 * **Freshness** decay for peeps.
+* **Static quality** (format v7, user decision 2026-12-06): half the doc's
+  contract's PageRank percentile, half its LLM relevancy (§3 "LLM judgments"; an
+  unjudged doc counts 50), quantized linearly to 256 levels. Relevancy points, from
+  the model's raw answer at build time (so they can be reweighed without new calls):
 
-Final score: `bm25 · (1 + α·pagerank) · freshness(kind, ts)`, all of it at
+  | Criterion | LLM answers | Points |
+  |---|---|---|
+  | `readable`: content a human can read | bool | 20 |
+  | `substance` | none / thin / moderate / rich | 0 / 7 / 14 / 20 |
+  | `original`: not boilerplate, template, copy or test | bool | 15 |
+  | `spam`: spam, scam, SEO filler, machine junk | bool | 15 when false |
+  | `complete`: not a stub, placeholder or error page | bool | 10 |
+  | `coherence` | poor / ok / good | 0 / 5 / 10 |
+  | `hub`: a useful directory of other content | bool | 10 |
+
+  The model's `nsfw` flags a doc NSFW like its source's flag does. Its tags are a
+  searchable field weighted like titles (2).
+
+Final score: `bm25 · (1 + α·quality) · freshness(kind, ts)`, all of it at
 query time, with the weights read from the manifest. That way the weights can
 be tuned without rebuilding, and freshness is always current.
 
@@ -1121,6 +1156,13 @@ loads every trusted index's names once a search or the reader is shown (the firs
 naming an author wins) and shows an unnamed author as the start of their key; the full
 key stays in the tooltip.
 
+### LLM summaries
+
+The settings' "Show titles and descriptions written by an LLM" (setting `llm`) shows a
+result's LLM title (inline in tier A as `Display::llm_title`) and description
+(`DocMeta::llm`, in its passage block) in place of its own title and snippet. The LLM's
+tags are always shown, as badges.
+
 ## 7. Seeds
 
 Every contract id found in the source trees, in `seeds.toml`:
@@ -1686,6 +1728,15 @@ authors' own contracts); every extractor can add names to it (§6 "Author names"
 
 **Link graph in chunks (2026-12-06, user decision).** The link graph outgrew one chunk;
 it is cut into as many as fit and still holds every crawled contract (§6 "Link graph").
+
+**LLM judgments (2026-12-06, user decisions).** Every indexed doc is summarized and judged
+by an LLM during the crawl, through swiftide's structured prompt (DeepSeek
+`deepseek-flash`). The raw answer is crawl data; processing merges it, the build scores
+it. Static quality is half PageRank percentile, half LLM relevancy; tags are ranked
+like titles. Summaries are in English; titles ≤ 120 chars, descriptions ≤ 1200, ≤ 10
+tags of ≤ 20 chars. An `LLM_VERSION` bump re-judges gradually. Retries back off like
+fetches. A UI setting swaps in the LLM's title and description; tags show as badges.
+Format v7.
 
 ## 12. Index v6 (as implemented, user decision 2026-11-30)
 
