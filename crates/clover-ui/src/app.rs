@@ -161,11 +161,14 @@ pub fn App() -> Element {
     // Settings kept on the node by the settings delegate (DESIGN §6 "Settings"): the
     // reader beside the results, and a line about saving / loading them.
     let mut side = use_signal(|| false);
+    // Results show the LLM's titles and descriptions (DESIGN §6 "LLM summaries").
+    let mut llm_summaries = use_context_provider(|| LlmSummaries(Signal::new(false))).0;
     let mut settings_note = use_signal(|| None::<String>);
     let settings_node = engines.node.clone();
     // Apply stored settings: the URL's `idx=` / `nsfw=1` win unless `replace`.
     let mut apply_settings = move |entries: &clover_settings::Entries, replace: bool| {
         side.set(entries.get(settings::SIDE).map(String::as_str) == Some("1"));
+        llm_summaries.set(entries.get(settings::LLM).map(String::as_str) == Some("1"));
         let h = current_hash().unwrap_or_default();
         let new = settings::apply_to_hash(&h, entries, replace);
         if new != h {
@@ -712,7 +715,8 @@ pub fn App() -> Element {
     } else {
         format!("{q} — clover-search")
     };
-    let (save_nsfw, save_side) = (save_setting.clone(), save_setting.clone());
+    let (save_nsfw, save_side, save_llm) =
+        (save_setting.clone(), save_setting.clone(), save_setting.clone());
     let (export_node, import_node) = (settings_node.clone(), settings_node.clone());
     // The results (or the search's progress), also beside the reader.
     let results_view = rsx! {
@@ -961,6 +965,11 @@ pub fn App() -> Element {
                     on_side: move |on: bool| {
                         side.set(on);
                         save_side(settings::SIDE, if on { "1" } else { "0" }.into());
+                    },
+                    llm: llm_summaries(),
+                    on_llm: move |on: bool| {
+                        llm_summaries.set(on);
+                        save_llm(settings::LLM, if on { "1" } else { "0" }.into());
                     },
                     note: settings_note(),
                     on_export: move |_| {
@@ -1554,6 +1563,10 @@ fn object_url(bytes: &[u8], mime: &str) -> Result<String, String> {
 }
 
 /// Authors' names by key, from the indexes (DESIGN §6 "Author names").
+/// Whether results show the LLM's titles and descriptions.
+#[derive(Clone, Copy)]
+pub(crate) struct LlmSummaries(Signal<bool>);
+
 #[derive(Clone, Copy)]
 pub(crate) struct Names(Resource<Rc<HashMap<String, String>>>);
 
@@ -1697,7 +1710,16 @@ fn ResultItem(
     let names = use_context::<Names>();
     let author_key = h.meta.as_ref().and_then(|m| m.author.clone());
     let author = author_key.as_deref().map(|a| names.label(a));
-    let title = if !h.title().trim().is_empty() {
+    let llm_on = use_context::<LlmSummaries>().0();
+    let summary = h.meta.as_ref().and_then(|m| m.llm.as_ref());
+    let llm_title = summary
+        .map(|s| s.title.as_str())
+        .or_else(|| h.ranked.display.as_ref()?.llm_title.as_deref())
+        .filter(|t| llm_on && !t.trim().is_empty());
+    let tags = summary.map(|s| s.tags.clone()).unwrap_or_default();
+    let title = if let Some(t) = llm_title {
+        t.to_owned()
+    } else if !h.title().trim().is_empty() {
         h.title().to_owned()
     } else if let Some(author) = &author {
         format!("{} by {author}", capitalized(kind))
@@ -1712,6 +1734,10 @@ fn ResultItem(
     // match (the whole passage on "expand"); before, the teaser from wave 1.
     let mut expanded = use_signal(|| false);
     let (snippet, cut): (Vec<(String, bool)>, bool) = match (&h.passage, &h.ranked.display) {
+        _ if llm_on && summary.is_some_and(|s| !s.description.is_empty()) => (
+            highlight(&summary.expect("checked").description, &words),
+            false,
+        ),
         (Some(p), _) => {
             let runs = highlight(p, &words);
             if expanded() {
@@ -1788,6 +1814,9 @@ fn ResultItem(
                     span { class: "badge kind kind-{kind}", "{kind}" }
                     if h.ranked.inputs.nsfw {
                         span { class: "badge nsfw", title: "Marked not safe for work by its author", "NSFW" }
+                    }
+                    for tag in tags.iter() {
+                        span { key: "tag-{tag}", class: "badge tag", title: "Tag (by an LLM)", "{tag}" }
                     }
                     if let (Some(author), Some(key)) = (&author, &author_key) {
                         span { title: "{key}", "by {author}" }
@@ -2279,6 +2308,8 @@ fn Settings(
     on_close: EventHandler<MouseEvent>,
     side: bool,
     on_side: EventHandler<bool>,
+    llm: bool,
+    on_llm: EventHandler<bool>,
     note: Option<String>,
     on_export: EventHandler<MouseEvent>,
     on_import: EventHandler<String>,
@@ -2323,6 +2354,14 @@ fn Settings(
                     onchange: move |e: FormEvent| on_side.call(e.checked()),
                 }
                 " Reader side by side with the results"
+            }
+            label { class: "llm-setting",
+                input {
+                    r#type: "checkbox",
+                    checked: llm,
+                    onchange: move |e: FormEvent| on_llm.call(e.checked()),
+                }
+                " Show titles and descriptions written by an LLM"
             }
             div { class: "settings-io",
                 span { class: "hint", "Settings are saved on your Freenet node. " }

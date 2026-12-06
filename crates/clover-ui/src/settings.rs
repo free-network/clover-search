@@ -18,6 +18,8 @@ pub const IDX: &str = "idx";
 pub const NSFW: &str = "nsfw";
 /// The reader beside the results, on wide windows: `"1"` or `"0"`.
 pub const SIDE: &str = "side";
+/// Show the LLM's titles and descriptions in results: `"1"` or `"0"`.
+pub const LLM: &str = "llm";
 
 /// Earlier generations of the delegate, newest first: (code hash, key), base58. When
 /// the current delegate holds nothing, the UI copies the newest one that holds
