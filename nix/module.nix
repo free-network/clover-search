@@ -142,9 +142,11 @@ in
       default = null;
       example = "/etc/clover-search/env";
       description = ''
-        EnvironmentFile= with `GITHUB_TOKEN=...`, read by systemd (may be root-only; an
-        absolute path, never copied to the Nix store). When set, `sources search` runs
-        on `sourcesSearch.schedule`.
+        EnvironmentFile= of the crawler and of `sources search`, read by systemd (may be
+        root-only; an absolute path, never copied to the Nix store): `GITHUB_TOKEN=...`
+        for `sources search`, `DEEPSEEK_API_KEY=...` (and optionally `LLM_BASE_URL`,
+        `LLM_MODEL`) for the crawler's LLM judgments. When set, `sources search` runs on
+        `sourcesSearch.schedule`.
       '';
     };
 
@@ -190,6 +192,9 @@ in
         ExecStart = cli "crawl" "--seeds ${cfg.seedsFile} ${nodeFlag}";
         Restart = "on-failure";
         RestartSec = "60s";
+      } // lib.optionalAttrs (cfg.environmentFile != null) {
+        # DEEPSEEK_API_KEY for the LLM judgments (without it they are off).
+        EnvironmentFile = cfg.environmentFile;
       };
     };
 

@@ -111,6 +111,7 @@
               grep -q 'ExecStart=.*crawl --seeds /nix/store/.*-seeds.toml' $out/clover-search-crawl.service
               grep -q 'LoadCredential=signing-key:/etc/clover-search/publisher.key' $out/clover-search-publish.service
               grep -q 'Conflicts=clover-search-crawl.service' $out/clover-search-sources.service
+              grep -q 'EnvironmentFile=/etc/clover-search/env' $out/clover-search-crawl.service
               grep -q 'ExecStart=.*seed --grace 1d --refresh 10m' $out/clover-search-seed.service
               ! grep -q 'republish' $out/clover-search-publish.service
               grep -q 'SENTRY_DSN=https://k@o1.ingest.sentry.io/1' $out/clover-search-crawl.service
