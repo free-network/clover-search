@@ -1156,6 +1156,19 @@ impl Store {
     }
 
     /// The latest good render blob of `id`.
+    /// The blob of the contract's latest state.
+    pub fn state_blob_of(&self, id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT state_blob FROM contracts WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
     pub fn author_blocked(&self, author: &str) -> Result<bool> {
         Ok(self
             .conn
@@ -1179,7 +1192,7 @@ impl Store {
     }
 
     /// Up to `limit` content hashes due for an LLM judgment at `now`, each with one doc
-    /// having it: never judged first, then (with `stale`) ones judged by a version older
+    /// having it and that doc's contract: never judged first, then (with `stale`) ones judged by a version older
     /// than `version`, then failed ones whose back-off is over. Docs of blocked contracts
     /// are left out.
     pub fn llm_due(
@@ -1188,9 +1201,9 @@ impl Store {
         version: u32,
         stale: bool,
         limit: usize,
-    ) -> Result<Vec<(String, u64)>> {
+    ) -> Result<Vec<(String, u64, String)>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT d.hash, MIN(d.doc_id) FROM docs d
+            "SELECT d.hash, MIN(d.doc_id), MIN(d.contract_id) FROM docs d
              LEFT JOIN llm l ON l.hash = d.hash
              WHERE d.contract_id NOT IN
                    (SELECT contract_id FROM blocklist WHERE contract_id IS NOT NULL)
@@ -1202,7 +1215,11 @@ impl Store {
              LIMIT ?4",
         )?;
         let rows = stmt.query_map(params![now, version, stale, limit as i64], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)? as u64,
+                r.get::<_, String>(2)?,
+            ))
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -1989,7 +2006,13 @@ mod tests {
         s.record_llm("stale", 1, 10, "{}").unwrap();
         let backoff = |f: u32| 100 * (i64::from(f) + 1);
         assert_eq!(s.record_llm_failure("failed", 2, 10, backoff).unwrap(), 1);
-        let hashes = |now, stale| -> Vec<(String, u64)> { s.llm_due(now, 2, stale, 10).unwrap() };
+        let hashes = |now, stale| -> Vec<(String, u64)> {
+            s.llm_due(now, 2, stale, 10)
+                .unwrap()
+                .into_iter()
+                .map(|(h, d, _)| (h, d))
+                .collect()
+        };
         // Unjudged first (once, by its first doc); failed only after its back-off; stale
         // only when asked for.
         assert_eq!(hashes(50, true), [("new".into(), 2), ("stale".into(), 1)]);

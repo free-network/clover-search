@@ -56,8 +56,9 @@ zstd = "0.14"
 infer = "0.22.0"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 blurhash = "0.2.3"
-swiftide = { version = "0.34.1", default-features = false, features = ["openai"] }
+swiftide = { version = "0.34.1", default-features = false, features = ["openai", "swiftide-agents", "macros"] }
 schemars = "1.2.3"
+async-trait = "0.1.92"
 
 [dev-dependencies]
 clover-extract = { workspace = true, features = ["media", "test-util"] }

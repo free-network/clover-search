@@ -3,7 +3,7 @@
 //! `clover-search reprocess` ([`crate::reprocess`]), which runs it over the stored bytes.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -431,11 +431,11 @@ pub(crate) async fn crawl_with<F: Fetcher>(
             // version are re-judged while it fetches anyway.
             let stale = !opts.once || !in_flight.is_empty();
             while judging.len() < opts.llm_concurrency {
-                let Some((hash, text)) = c.next_to_judge(&mut judge, stale)? else {
+                let Some((hash, text, contract)) = c.next_to_judge(&mut judge, stale)? else {
                     break;
                 };
                 judging.push(async move {
-                    let result = model.judge(&text).await;
+                    let result = model.judge(&text, contract).await;
                     (hash, result)
                 });
             }
@@ -501,8 +501,10 @@ pub(crate) async fn crawl_with<F: Fetcher>(
 /// The crawl's LLM queue and retry state.
 #[derive(Default)]
 pub(crate) struct Judging {
-    /// `(content hash, a doc with it)`, from [`Store::llm_due`].
-    queue: VecDeque<(String, u64)>,
+    /// `(content hash, a doc with it, its contract)`, from [`Store::llm_due`].
+    queue: VecDeque<(String, u64, String)>,
+    /// What the judge's tools read, per contract; dropped with each new queue.
+    contracts: HashMap<String, Arc<llm::Contract>>,
     /// Hashes being judged.
     busy: HashSet<String>,
     /// No query for more before this (the last one found none).
@@ -1663,7 +1665,7 @@ impl Crawler<'_> {
         &mut self,
         j: &mut Judging,
         stale: bool,
-    ) -> Result<Option<(String, llm::DocText)>> {
+    ) -> Result<Option<(String, llm::DocText, Arc<llm::Contract>)>> {
         if j.paused() {
             return Ok(None);
         }
@@ -1679,15 +1681,16 @@ impl Crawler<'_> {
                     .llm_due(unix_now(), LLM_VERSION, stale, LLM_BATCH + j.busy.len())?;
                 j.queue = due
                     .into_iter()
-                    .filter(|(h, _)| !j.busy.contains(h))
+                    .filter(|(h, _, _)| !j.busy.contains(h))
                     .collect();
+                j.contracts.clear();
                 if j.queue.is_empty() {
                     j.next_query = Some(Instant::now() + LLM_IDLE_CHECK);
                     return Ok(None);
                 }
                 j.rechecked = false;
             }
-            let (hash, doc_id) = j.queue.pop_front().expect("not empty");
+            let (hash, doc_id, contract_id) = j.queue.pop_front().expect("not empty");
             if j.busy.contains(&hash) {
                 continue;
             }
@@ -1699,7 +1702,15 @@ impl Crawler<'_> {
                 Some((text, _)) => {
                     j.busy.insert(hash.clone());
                     j.left = j.left.map(|n| n - 1);
-                    return Ok(Some((hash, text)));
+                    let contract = match j.contracts.get(&contract_id) {
+                        Some(c) => c.clone(),
+                        None => {
+                            let c = Arc::new(self.contract_snapshot(&contract_id)?);
+                            j.contracts.insert(contract_id, c.clone());
+                            c
+                        }
+                    };
+                    return Ok(Some((hash, text, contract)));
                 }
             };
             // Not sent; looked at again once the back-off is over.
@@ -1707,6 +1718,28 @@ impl Crawler<'_> {
             self.store
                 .record_llm_failure(&hash, LLM_VERSION, unix_now(), |_| DROPPED_RETRY)?;
         }
+    }
+
+    /// What the judge's tools may read of contract `id`: its indexed docs, and a website's
+    /// files.
+    fn contract_snapshot(&self, id: &str) -> Result<llm::Contract> {
+        let mut pages = Vec::new();
+        for row in self.store.docs_of(id)? {
+            if let Some((t, _)) = self.index.doc_text(row.doc_id)? {
+                let text = t.text.chars().take(llm::TOOL_TEXT).collect();
+                pages.push((row.item_key, t.title, text));
+            }
+        }
+        let mut files = Vec::new();
+        if self.store.kind(id)?.as_deref() == Some(Kind::Website.name())
+            && let Some(blob) = self.store.state_blob_of(id)?
+        {
+            match website::file_heads(&self.blobs.get(&blob)?, llm::TOOL_TEXT) {
+                Ok(f) => files = f,
+                Err(e) => warn!(%id, "website files for the LLM: {e:#}"),
+            }
+        }
+        Ok(llm::Contract { pages, files })
     }
 
     /// Record the LLM's answer for `hash` and merge it into its docs, or back off.
@@ -2006,8 +2039,11 @@ mod tests {
         apply(&mut e, &a, Kind::Website, "S1", &extracted);
         let mut c = Crawler::new(&mut e.store, &e.index, &e.blobs).unwrap();
         let mut j = Judging::default();
-        let (hash, text) = c.next_to_judge(&mut j, false).unwrap().expect("a doc");
+        let (hash, text, contract) = c.next_to_judge(&mut j, false).unwrap().expect("a doc");
         assert!(text.text.contains("tulips"), "{text:?}");
+        // The tools see the doc's contract: its docs.
+        assert_eq!(contract.pages.len(), 1);
+        assert_eq!(contract.pages[0].0, "index.html");
         assert!(j.busy.contains(&hash));
         let answer = llm::Judgment {
             title: "Tulips".into(),

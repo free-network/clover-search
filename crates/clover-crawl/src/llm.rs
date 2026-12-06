@@ -1,20 +1,29 @@
 //! LLM summaries and relevancy (DESIGN §3 "LLM judgments"): every indexed doc is sent once
 //! (per content hash and [`LLM_VERSION`]) to an OpenAI-compatible endpoint (DeepSeek by
-//! default) through swiftide's structured prompt. The crawl keeps the model's raw answer
-//! ([`Judgment`] as JSON) in the crawl database; processing merges it with the doc, and the
-//! build turns it into points ([`Judgment::score`]), so weights change without new calls.
+//! default) as a swiftide agent. Its tools read the doc's own contract only ([`Contract`]:
+//! its other docs, a web container's files), so a judgment depends on nothing else; it
+//! answers through a stop tool whose arguments are a [`Judgment`]. The crawl keeps that raw
+//! answer (JSON) in the crawl database; processing merges it with the doc, and the build
+//! turns it into points ([`Judgment::score`]), so weights change without new calls.
 
+use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
-use schemars::JsonSchema;
+use anyhow::{Context, Result, bail};
+use schemars::{JsonSchema, schema_for};
 use serde::{Deserialize, Serialize};
+use swiftide::Tool;
+use swiftide::agents::Agent;
+use swiftide::agents::StopReason;
+use swiftide::agents::tools::control::StopWithArgs;
+use swiftide::chat_completion::errors::ToolError;
+use swiftide::chat_completion::{Tool as _, ToolOutput};
 use swiftide::integrations::openai::{OpenAI, Options};
-use swiftide::traits::StructuredPrompt;
+use swiftide::traits::AgentContext;
 
 /// Bump when the prompt or [`Judgment`] changes: docs judged by an older version keep
 /// their judgment and are re-judged gradually, after every unjudged doc.
-pub const LLM_VERSION: u32 = 1;
+pub const LLM_VERSION: u32 = 2;
 
 pub const DEFAULT_BASE_URL: &str = "https://api.deepseek.com";
 pub const DEFAULT_MODEL: &str = "deepseek-flash";
@@ -24,7 +33,13 @@ const MAX_TITLE_CHARS: usize = 120;
 const MAX_DESCRIPTION_CHARS: usize = 1200;
 const MAX_TAGS: usize = 10;
 const MAX_TAG_CHARS: usize = 20;
-const TIMEOUT: Duration = Duration::from_secs(180);
+const TIMEOUT: Duration = Duration::from_secs(300);
+/// Model turns per judgment (each tool call is one).
+const MAX_STEPS: usize = 8;
+/// Entries per page of a listing tool.
+const LIST_PAGE: usize = 100;
+/// Characters of another page, or bytes of a file, a tool returns.
+pub const TOOL_TEXT: usize = 4000;
 
 /// How much real information a doc holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -132,7 +147,25 @@ pub struct DocText {
     pub text: String,
 }
 
-fn prompt(d: &DocText) -> String {
+/// What the judge's tools may read: the judged doc's contract, nothing else.
+#[derive(Debug, Default)]
+pub struct Contract {
+    /// Its docs: item key, title, and text cut to [`TOOL_TEXT`] chars.
+    pub pages: Vec<(String, String, String)>,
+    /// A web container's files: path, size, and first [`TOOL_TEXT`] bytes. Empty for
+    /// other contracts.
+    pub files: Vec<(String, u64, Vec<u8>)>,
+}
+
+const SYSTEM: &str = "You review one document found on Freenet, a peer-to-peer network, \
+for a search engine: summarize it and judge how useful it is to a human searcher. Answer \
+in English whatever the document's language. You may look at the rest of the contract the \
+document comes from (its other pages, and a website's files) when that helps you judge it, \
+for example to tell a template or a copy from original content; most documents need no \
+tools. Judge the document itself, not the rest of the contract. When done, call `stop` \
+with your judgment as its arguments.";
+
+fn prompt(d: &DocText, c: &Contract) -> String {
     let text: String = d.text.chars().take(MAX_TEXT_CHARS).collect();
     let cut = if d.text.chars().count() > MAX_TEXT_CHARS {
         " (cut)"
@@ -140,14 +173,103 @@ fn prompt(d: &DocText) -> String {
         ""
     };
     format!(
-        "You review one document found on Freenet, a peer-to-peer network, for a search \
-         engine. Summarize it and judge how useful it is to a human searcher. Answer in \
-         English whatever the document's language, and judge only what is given below.\n\n\
-         Kind: {kind}\nLink: {link}\nTitle: {title}\nText{cut}:\n<<<\n{text}\n>>>",
+        "Kind: {kind}\nLink: {link}\nTitle: {title}\nIts contract has {pages} documents \
+         and {files} files.\nText{cut}:\n<<<\n{text}\n>>>",
         kind = d.kind,
         link = d.link,
         title = d.title,
+        pages = c.pages.len(),
+        files = c.files.len(),
     )
+}
+
+/// Entries `offset..offset + LIST_PAGE` of `items`, one per line, with a header.
+fn listing(what: &str, offset: &str, items: impl ExactSizeIterator<Item = String>) -> ToolOutput {
+    let n = items.len();
+    let from = offset.trim().parse::<usize>().unwrap_or(0).min(n);
+    let to = (from + LIST_PAGE).min(n);
+    let mut out = format!("{n} {what}; {from}..{to}:\n");
+    for line in items.skip(from).take(to - from) {
+        out.push_str(&line);
+        out.push('\n');
+    }
+    ToolOutput::text(out)
+}
+
+#[derive(Clone, Tool)]
+#[tool(
+    description = "Lists the other documents of the same contract: item key and title, 100 at a time.",
+    param(name = "offset", description = "Index of the first entry, e.g. \"0\"")
+)]
+struct ListPages(Arc<Contract>);
+
+impl ListPages {
+    async fn list_pages(
+        &self,
+        _: &dyn AgentContext,
+        offset: &str,
+    ) -> Result<ToolOutput, ToolError> {
+        let lines = self.0.pages.iter().map(|(k, t, _)| format!("{k} — {t}"));
+        Ok(listing("documents", offset, lines))
+    }
+}
+
+#[derive(Clone, Tool)]
+#[tool(
+    description = "Reads another document of the same contract by its item key (title and the start of its text).",
+    param(name = "item", description = "The item key, as list_pages gives it")
+)]
+struct ReadPage(Arc<Contract>);
+
+impl ReadPage {
+    async fn read_page(&self, _: &dyn AgentContext, item: &str) -> Result<ToolOutput, ToolError> {
+        Ok(match self.0.pages.iter().find(|(k, _, _)| k == item) {
+            Some((_, title, text)) => ToolOutput::text(format!("Title: {title}\n{text}")),
+            None => ToolOutput::fail(format!("no document {item:?} in this contract")),
+        })
+    }
+}
+
+#[derive(Clone, Tool)]
+#[tool(
+    description = "Lists the files of this website's archive: path and size, 100 at a time.",
+    param(name = "offset", description = "Index of the first entry, e.g. \"0\"")
+)]
+struct ListFiles(Arc<Contract>);
+
+impl ListFiles {
+    async fn list_files(
+        &self,
+        _: &dyn AgentContext,
+        offset: &str,
+    ) -> Result<ToolOutput, ToolError> {
+        let lines = self.0.files.iter().map(|(p, n, _)| format!("{p} ({n} bytes)"));
+        Ok(listing("files", offset, lines))
+    }
+}
+
+#[derive(Clone, Tool)]
+#[tool(
+    description = "Reads the start of a file in this website's archive (text; binary files are described).",
+    param(name = "path", description = "The path, as list_files gives it")
+)]
+struct ReadFile(Arc<Contract>);
+
+impl ReadFile {
+    async fn read_file(&self, _: &dyn AgentContext, path: &str) -> Result<ToolOutput, ToolError> {
+        Ok(match self.0.files.iter().find(|(p, _, _)| p == path) {
+            Some((_, size, head)) => match std::str::from_utf8(head) {
+                // A cut may split the last char: allow a few invalid bytes at the end.
+                Ok(t) => ToolOutput::text(format!("{size} bytes:\n{t}")),
+                Err(e) if e.valid_up_to() + 4 >= head.len() => ToolOutput::text(format!(
+                    "{size} bytes:\n{}",
+                    String::from_utf8_lossy(&head[..e.valid_up_to()])
+                )),
+                Err(_) => ToolOutput::text(format!("a binary file of {size} bytes")),
+            },
+            None => ToolOutput::fail(format!("no file {path:?} in this website")),
+        })
+    }
 }
 
 /// The model endpoint.
@@ -184,13 +306,36 @@ impl Llm {
         Ok(Some(Self { client, model }))
     }
 
-    /// Summarize and judge `doc`.
-    pub async fn judge(&self, doc: &DocText) -> Result<Judgment> {
-        let answer: Judgment =
-            tokio::time::timeout(TIMEOUT, self.client.structured_prompt(prompt(doc).into()))
-                .await
-                .context("LLM request timed out")??;
-        Ok(answer.clean())
+    /// Summarize and judge `doc`, with tools reading its `contract`.
+    pub async fn judge(&self, doc: &DocText, contract: Arc<Contract>) -> Result<Judgment> {
+        let mut tools: Vec<Box<dyn swiftide::chat_completion::Tool>> = vec![
+            ListPages(contract.clone()).boxed(),
+            ReadPage(contract.clone()).boxed(),
+            StopWithArgs::with_parameters_schema(schema_for!(Judgment)).boxed(),
+        ];
+        if !contract.files.is_empty() {
+            tools.push(ListFiles(contract.clone()).boxed());
+            tools.push(ReadFile(contract.clone()).boxed());
+        }
+        let mut agent = Agent::builder()
+            .llm(&self.client)
+            .system_prompt(SYSTEM)
+            .without_default_stop_tool()
+            .tools(tools)
+            .limit(MAX_STEPS)
+            .build()
+            .context("building the LLM agent")?;
+        tokio::time::timeout(TIMEOUT, agent.query(prompt(doc, &contract)))
+            .await
+            .context("LLM request timed out")??;
+        match agent.stop_reason() {
+            Some(StopReason::RequestedByTool(_, Some(args))) => {
+                let answer: Judgment = serde_json::from_value(args.clone())
+                    .context("the LLM's answer does not match the judgment")?;
+                Ok(answer.clean())
+            }
+            other => bail!("the LLM stopped without a judgment: {other:?}"),
+        }
     }
 }
 
@@ -252,7 +397,7 @@ mod tests {
             link: "freenet:x/".into(),
             text: "é".repeat(MAX_TEXT_CHARS + 5),
         };
-        let p = prompt(&d);
+        let p = prompt(&d, &Contract::default());
         assert!(p.contains("Text (cut):"));
         assert_eq!(p.matches('é').count(), MAX_TEXT_CHARS);
     }
@@ -263,15 +408,29 @@ mod tests {
     async fn live_judgment() {
         let _ = dotenvy::dotenv();
         let llm = Llm::from_env().unwrap().expect("DEEPSEEK_API_KEY");
+        let contract = Arc::new(Contract {
+            pages: vec![
+                ("index.html".into(), "Tulips".into(), "Mein Garten im Herbst.".into()),
+                (
+                    "about.html".into(),
+                    "Über mich".into(),
+                    "Ich gärtnere seit 20 Jahren in Graz.".into(),
+                ),
+            ],
+            files: vec![("index.html".into(), 60, b"<h1>Tulpen</h1>".to_vec())],
+        });
         let j = llm
-            .judge(&DocText {
-                kind: "page".into(),
-                title: "Tulips".into(),
-                link: "freenet:x/index.html".into(),
-                text: "Mein Garten im Herbst: wie man Tulpenzwiebeln pflanzt, wie tief, \
-                       und wann sie blühen."
-                    .into(),
-            })
+            .judge(
+                &DocText {
+                    kind: "page".into(),
+                    title: "Tulips".into(),
+                    link: "freenet:x/index.html".into(),
+                    text: "Mein Garten im Herbst: wie man Tulpenzwiebeln pflanzt, wie tief, \
+                           und wann sie blühen."
+                        .into(),
+                },
+                contract,
+            )
             .await
             .unwrap();
         println!("{j:#?} score {}", j.score());

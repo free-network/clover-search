@@ -77,6 +77,36 @@ pub fn read_file(state: &[u8], path: &str) -> anyhow::Result<Option<Vec<u8>>> {
     Ok(None)
 }
 
+/// Every regular file in a web container's archive: its path, size and first `head` bytes.
+pub fn file_heads(state: &[u8], head: usize) -> anyhow::Result<Vec<(String, u64, Vec<u8>)>> {
+    let web = web_bytes(state).context("state is not a web container")?;
+    let unpacked = Capped {
+        inner: lzma_rust2::XzReader::new(web, true),
+        left: MAX_UNPACKED,
+    };
+    let mut archive = tar::Archive::new(unpacked);
+    let mut out = Vec::new();
+    for entry in archive.entries().context("reading web archive")? {
+        let entry = entry.context("reading web archive")?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let path = entry
+            .path()?
+            .to_string_lossy()
+            .trim_start_matches("./")
+            .to_owned();
+        let size = entry.size();
+        let mut bytes = Vec::new();
+        entry
+            .take(head as u64)
+            .read_to_end(&mut bytes)
+            .context("reading web archive")?;
+        out.push((path, size, bytes));
+    }
+    Ok(out)
+}
+
 fn web_bytes(state: &[u8]) -> Option<&[u8]> {
     let (meta_len, rest) = read_len(state)?;
     if meta_len > MAX_METADATA_LEN {

@@ -122,7 +122,12 @@ structured prompt against an OpenAI-compatible endpoint, by default DeepSeek's
 `LLM_MODEL`). The model is shown the doc's kind, link, title and its first 6000
 chars of text (after processing, so a website's rendered text too) and answers a
 `Judgment`: an English title (≤ 120 chars), description (≤ 1200 chars) and up to 10
-tags (≤ 20 chars), and the relevancy criteria of §4, plus `nsfw`. The answer is crawl
+tags (≤ 20 chars), and the relevancy criteria of §4, plus `nsfw`. The model runs as a
+swiftide agent (at most 8 turns) and answers through a `stop` tool whose arguments are
+the `Judgment` schema. Its tools read only the doc's own contract, so a judgment depends
+on nothing else (user decision 2026-12-06): `list_pages` / `read_page` (the contract's
+other indexed docs, 4000 chars each) and, for websites, `list_files` / `read_file` (the
+web container's files, their first 4000 bytes). The answer is crawl
 data: `crawl.sqlite` table `llm`, keyed by the doc's content hash (identical docs share
 one), with the `LLM_VERSION` it was made by. Processing merges it into the doc's text
 index entry (stored `llm`, searchable `tags`), and an answer arriving during the crawl
@@ -1733,7 +1738,8 @@ it is cut into as many as fit and still holds every crawled contract (§6 "Link 
 by an LLM during the crawl, through swiftide's structured prompt (DeepSeek
 `deepseek-flash`). The raw answer is crawl data; processing merges it, the build scores
 it. Static quality is half PageRank percentile, half LLM relevancy; tags are ranked
-like titles. Summaries are in English; titles ≤ 120 chars, descriptions ≤ 1200, ≤ 10
+like titles. The judge may read the rest of the doc's own contract through tools, and
+nothing outside it. Summaries are in English; titles ≤ 120 chars, descriptions ≤ 1200, ≤ 10
 tags of ≤ 20 chars. An `LLM_VERSION` bump re-judges gradually. Retries back off like
 fetches. A UI setting swaps in the LLM's title and description; tags show as badges.
 Format v7.
