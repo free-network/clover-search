@@ -31,7 +31,7 @@ clover-extract = { path = "../clover-extract" }
 freenet-stdlib = { version = "0.12.2", features = ["net"] }
 js-sys = "=0.3.95"
 # Opt-in error reports, sealed to the relay and dropped into its Freenet inbox.
-sentry-relay = { git = "https://github.com/free-network/sentry-relay", rev = "ac81642c5bcd9dd92f1373d5603dafe78bc0cb9b", features = ["browser"] }
+sentry-relay = { git = "https://github.com/free-network/sentry-relay", rev = "2d306a11ff378121a0f121fd372940f63531869b", features = ["browser"] }
 wasm-bindgen = "=0.2.118"
 wasm-bindgen-futures = "=0.4.68"
 web-sys = { version = "=0.3.95", features = ["Blob", "BlobPropertyBag", "console", "DedicatedWorkerGlobalScope", "Document", "Element", "Event", "EventTarget", "HtmlElement", "Location", "MessageEvent", "Performance", "PerformanceEntry", "Url", "WebSocket", "Window", "Worker", "WorkerOptions", "WorkerType"] }

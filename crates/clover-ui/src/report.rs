@@ -1,11 +1,11 @@
 //! Opt-in error reports (DESIGN §6 "Error reports"), through sentry-relay's `browser`
 //! module: the node's sandbox keeps the UI from reaching Sentry, so panics and uncaught
 //! errors are sealed to the relay at `CLOVER_SENTRY_RELAY` and pushed into its inbox
-//! through our node connection. Nothing is captured until the user turns reports on.
+//! (the pointer is resolved through our node connection). Nothing is captured until the user turns reports on.
 
 use std::rc::Rc;
 
-use freenet_stdlib::prelude::{ContractInstanceId, ContractKey};
+use freenet_stdlib::prelude::ContractInstanceId;
 use sentry_relay::browser::{self, Options};
 use sentry_relay::event::App;
 
@@ -17,10 +17,6 @@ struct Relay(Rc<Node>);
 impl browser::Node for Relay {
     async fn get_state(&self, id: ContractInstanceId) -> Result<Vec<u8>, String> {
         self.0.get_state(id).await
-    }
-
-    async fn update(&self, key: ContractKey, delta: Vec<u8>) -> Result<(), String> {
-        self.0.update(key, delta).await
     }
 }
 
