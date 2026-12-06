@@ -6350,7 +6350,7 @@ dependencies = [
 [[package]]
 name = "sentry-relay"
 version = "0.1.0"
-source = "git+https://github.com/free-network/sentry-relay?rev=2d306a11ff378121a0f121fd372940f63531869b#2d306a11ff378121a0f121fd372940f63531869b"
+source = "git+https://github.com/free-network/sentry-relay?rev=03289466541ee831072385ce0db1636f8e23150e#03289466541ee831072385ce0db1636f8e23150e"
 dependencies = [
  "bincode",
  "blake3",
@@ -6372,7 +6372,7 @@ dependencies = [
 [[package]]
 name = "sentry-relay-inbox"
 version = "0.1.0"
-source = "git+https://github.com/free-network/sentry-relay?rev=2d306a11ff378121a0f121fd372940f63531869b#2d306a11ff378121a0f121fd372940f63531869b"
+source = "git+https://github.com/free-network/sentry-relay?rev=03289466541ee831072385ce0db1636f8e23150e#03289466541ee831072385ce0db1636f8e23150e"
 dependencies = [
  "blake3",
  "ciborium",

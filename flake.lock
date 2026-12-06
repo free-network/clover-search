@@ -172,11 +172,11 @@
         "rust-overlay": "rust-overlay_3"
       },
       "locked": {
-        "lastModified": 1796559579,
-        "narHash": "sha256-cDUBqFOEQEp0eu3AsZpE6LQVRm84XmGMwoup/wOl4B4=",
+        "lastModified": 1796561776,
+        "narHash": "sha256-gofVACT7/sLbWYwuVxayYh22FSzL3lmoPtLXaQ+qvt4=",
         "owner": "free-network",
         "repo": "sentry-relay",
-        "rev": "2d306a11ff378121a0f121fd372940f63531869b",
+        "rev": "03289466541ee831072385ce0db1636f8e23150e",
         "type": "github"
       },
       "original": {
