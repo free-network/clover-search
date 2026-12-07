@@ -179,9 +179,25 @@ async fn send(
             k
         }
     };
+    // A node refuses an UPDATE of a contract it doesn't hold yet (and starts fetching
+    // it): GET it first, then retry while it arrives. Retrying is safe: the inbox keeps
+    // reports by content hash, so a second push of the same report changes nothing.
+    let _ = node.get_state(*inbox.id()).await;
     let delta = address.push(&report.encode())?;
-    node.update(inbox, delta).await
+    let mut tries = 0;
+    loop {
+        match node.update(inbox, delta.clone()).await {
+            Err(e) if tries < UPDATE_RETRIES && e.contains("missing contract") => {
+                tries += 1;
+                crate::node::sleep(3_000).await;
+            }
+            done => return done,
+        }
+    }
 }
+
+/// UPDATE retries while our node fetches the inbox (about 5 s on a healthy network).
+const UPDATE_RETRIES: u32 = 5;
 
 /// The anonymous key, made and saved on first use.
 async fn anonymous_key(node: &Node) -> Result<[u8; 32], String> {
