@@ -1,3 +1,5 @@
+mod admin;
+
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -78,11 +80,11 @@ impl Cli {
     }
 }
 
-#[derive(Args)]
-struct NodeArgs {
+#[derive(Args, Clone)]
+pub(crate) struct NodeArgs {
     /// WebSocket API of our node.
     #[arg(long, default_value = node::DEFAULT_URL)]
-    node: String,
+    pub(crate) node: String,
     /// Parallel connections to the node.
     #[arg(long, default_value_t = 4)]
     concurrency: usize,
@@ -92,7 +94,7 @@ struct NodeArgs {
 }
 
 impl NodeArgs {
-    fn connect(&self) -> Node {
+    pub(crate) fn connect(&self) -> Node {
         Node::new(
             &self.node,
             self.concurrency,
@@ -255,6 +257,29 @@ enum Command {
     },
     /// Create a new signing key file for `clover-search publish`.
     Keygen { path: PathBuf },
+    /// Serve the reports admin UI and poll the reports inbox (DESIGN.md §14). Deploys
+    /// the inbox and its pointer on start.
+    Admin {
+        #[command(flatten)]
+        node: NodeArgs,
+        /// The reports inbox's secret (from `keygen`).
+        #[arg(long)]
+        key: PathBuf,
+        /// Where the UI listens; keep it local (Cloudflare Access fronts it).
+        #[arg(long, default_value = "127.0.0.1:6565")]
+        listen: std::net::SocketAddr,
+        /// The clover UI's path, which Viso sign-ins are bound to.
+        #[arg(long, default_value_t = format!("/v1/contract/web/{CLOVER_UI_SITE}/"))]
+        app_path: String,
+        /// Seconds between polls of the inbox.
+        #[arg(long, default_value_t = 60)]
+        interval: u64,
+    },
+    /// Print the reports inbox address the UI is built with (`CLOVER_REPORTS_ADDRESS`).
+    ReportsAddress {
+        /// The reports inbox's secret (from `keygen`).
+        key: PathBuf,
+    },
 }
 
 /// The clover-search UI's site contract (not rendered: see `render --skip`).
@@ -729,6 +754,35 @@ async fn run() -> Result<()> {
             )?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             println!("wrote {}", out.display());
+        }
+        Command::Admin {
+            node,
+            key,
+            listen,
+            app_path,
+            interval,
+        } => {
+            let seed = clover_crawl::publish::load_key(key)?.to_bytes();
+            let store = std::sync::Arc::new(std::sync::Mutex::new(open_store(&cli)?));
+            let llm = clover_crawl::llm::Llm::from_env()?;
+            let poll = admin::poll_forever(
+                store.clone(),
+                node.clone(),
+                seed,
+                app_path.clone(),
+                Duration::from_secs(*interval),
+                llm,
+            );
+            tokio::select! {
+                r = admin::serve(store, *listen) => r?,
+                r = poll => r?,
+            }
+        }
+        Command::ReportsAddress { key } => {
+            let seed = clover_crawl::publish::load_key(key)?.to_bytes();
+            let address =
+                clover_crawl::reports::owner_key(&seed).address(clover_crawl::reports::INBOX);
+            println!("{}", address.encode());
         }
         Command::Keygen { path } => {
             let vk = clover_crawl::publish::keygen(path)?;

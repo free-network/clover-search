@@ -306,6 +306,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
+name = "askama_escape"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3df27b8d5ddb458c5fb1bbc1ce172d4a38c614a97d550b0ac89003897fb01de4"
+
+[[package]]
 name = "asocial-achievement"
 version = "0.1.0"
 source = "git+https://gitlab.com/porky11/asocial?rev=44b6b92d6de2266e7b097d17e44fa6a378bedd7f#44b6b92d6de2266e7b097d17e44fa6a378bedd7f"
@@ -1172,6 +1178,7 @@ dependencies = [
  "rusqlite_migration",
  "schemars 1.2.3",
  "scraper",
+ "sealed-inbox",
  "serde",
  "serde_bytes",
  "serde_json",
@@ -1282,15 +1289,21 @@ name = "clover-search"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
  "clap",
  "clover-crawl",
  "clover-index",
  "clover-render",
+ "dioxus",
+ "dioxus-ssr",
  "dotenvy",
  "hex",
+ "sealed-inbox",
  "sentry",
+ "serde",
  "serde_json",
  "tokio",
+ "tracing",
  "tracing-subscriber",
 ]
 
@@ -2470,6 +2483,18 @@ dependencies = [
  "rustc-hash 2.1.3",
  "tracing",
  "warnings",
+]
+
+[[package]]
+name = "dioxus-ssr"
+version = "0.7.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4544ecf908962909de403bfdf94f771b036e9e1857e371cd3279841a15a892e6"
+dependencies = [
+ "askama_escape",
+ "dioxus-core",
+ "dioxus-core-types",
+ "rustc-hash 2.1.3",
 ]
 
 [[package]]
@@ -6362,6 +6387,35 @@ dependencies = [
  "html5ever",
  "precomputed-hash",
  "selectors",
+]
+
+[[package]]
+name = "sealed-inbox"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "bs58",
+ "ed25519-dalek 2.2.0",
+ "freenet-migrate",
+ "freenet-stdlib 0.12.2",
+ "getrandom 0.4.3",
+ "hpke",
+ "sealed-inbox-contract",
+ "serde_bytes",
+ "tokio",
+ "tokio-tungstenite",
+]
+
+[[package]]
+name = "sealed-inbox-contract"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "ciborium",
+ "ed25519-dalek 2.2.0",
+ "freenet-stdlib 0.12.2",
+ "serde",
+ "serde_bytes",
 ]
 
 [[package]]

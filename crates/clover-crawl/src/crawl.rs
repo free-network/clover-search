@@ -178,7 +178,7 @@ pub struct Stats {
     pub judge_failed: usize,
 }
 
-pub(crate) fn unix_now() -> i64 {
+pub fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("system clock before 1970")

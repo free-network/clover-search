@@ -4,6 +4,7 @@
 //! that fails a check is stored as rejected, with the reason.
 
 use std::future::Future;
+use std::sync::Mutex;
 
 use anyhow::Result;
 use clover_index::report::{MAX_NOTE, Report, Reporter, Target};
@@ -69,7 +70,7 @@ pub fn badges(persona: &[u8; 32], state: &[u8]) -> Vec<Badge> {
 /// which Viso delegations name; `persona_state` fetches a persona's Viso identity
 /// state. Returns the stored row (`None` if `id` was stored before).
 pub async fn receive<F, Fut>(
-    store: &Store,
+    store: &Mutex<Store>,
     id: &str,
     opened: Result<Vec<u8>, String>,
     now: i64,
@@ -81,11 +82,12 @@ where
     Fut: Future<Output = Result<Vec<u8>>>,
 {
     let row = check(store, id, opened, now, app_path, persona_state).await?;
-    Ok(store.insert_report(&row)?.then_some(row))
+    let new = store.lock().expect("not poisoned").insert_report(&row)?;
+    Ok(new.then_some(row))
 }
 
 async fn check<F, Fut>(
-    store: &Store,
+    store: &Mutex<Store>,
     id: &str,
     opened: Result<Vec<u8>, String>,
     now: i64,
@@ -188,13 +190,73 @@ where
         PER_DAY_UNVERIFIED
     };
     let reporter = row.reporter.clone().unwrap_or_default();
-    if store.reports_by(&reporter, now - 86_400)? >= cap {
+    let filed = store
+        .lock()
+        .expect("not poisoned")
+        .reports_by(&reporter, now - 86_400)?;
+    if filed >= cap {
         return Ok(refuse(
             row,
             format!("over the reporter's cap of {cap} a day"),
         ));
     }
     Ok(row)
+}
+
+/// The inbox owner's keys, from a `clover-search keygen` secret.
+pub fn owner_key(seed: &[u8; 32]) -> sealed_inbox::owner::OwnerKey {
+    sealed_inbox::owner::OwnerKey::from_seed(NAMESPACE, seed)
+}
+
+/// One round of the admin's poll: open, check and store every report in the inbox
+/// (`inbox`: a connection to our node), ask the LLM when moderation is on, then ack
+/// them all so they leave the inbox. `node` reads reporters' Viso identities. Returns
+/// the reports stored.
+pub async fn poll(
+    inbox: &mut sealed_inbox::node::Node,
+    key: &sealed_inbox::owner::OwnerKey,
+    store: &Mutex<Store>,
+    node: &crate::node::Node,
+    app_path: &str,
+    llm: Option<&crate::llm::Llm>,
+) -> Result<usize> {
+    let reports = inbox.fetch(key, INBOX).await.map_err(anyhow::Error::msg)?;
+    let mut handled = Vec::with_capacity(reports.len());
+    let mut stored = 0;
+    for (id, opened) in reports {
+        let hex: String = id.iter().map(|b| format!("{b:02x}")).collect();
+        let persona_state = |persona: [u8; 32]| async move {
+            let key = viso_contract_key(&persona)?;
+            let got = node.get(&key.id().to_string(), false).await?;
+            got.map(|f| f.state)
+                .ok_or_else(|| anyhow::anyhow!("no Viso identity contract for this persona"))
+        };
+        let now = crate::crawl::unix_now();
+        if let Some(row) = receive(store, &hex, opened, now, app_path, persona_state).await? {
+            tracing::info!(id = %hex, kind = ?row.kind, status = %row.status, verified = row.verified, "report received");
+            stored += 1;
+            let moderate = row.status == "pending"
+                && moderation::enabled(&store.lock().expect("not poisoned"))?;
+            if let (true, Some(llm)) = (moderate, llm) {
+                let answer = match moderation::moderate(llm, &row).await {
+                    Ok(v) => serde_json::to_string(&v)?,
+                    Err(e) => serde_json::json!({ "error": format!("{e:#}") }).to_string(),
+                };
+                store
+                    .lock()
+                    .expect("not poisoned")
+                    .set_report_llm(&row.id, &answer)?;
+            }
+        }
+        handled.push(id);
+    }
+    if !handled.is_empty() {
+        inbox
+            .ack(key, INBOX, handled)
+            .await
+            .map_err(anyhow::Error::msg)?;
+    }
+    Ok(stored)
 }
 
 /// LLM moderation of reports (DESIGN.md §14), off by default.
@@ -265,7 +327,7 @@ mod tests {
 
     #[tokio::test]
     async fn anonymous_reports_are_checked_and_capped() {
-        let store = Store::open_in_memory().unwrap();
+        let store = Mutex::new(Store::open_in_memory().unwrap());
         let sk = SigningKey::from_bytes(&[3; 32]);
         let r = receive(
             &store,
@@ -342,7 +404,7 @@ mod tests {
 
     #[tokio::test]
     async fn viso_reports_need_a_delegation_for_this_app() {
-        let store = Store::open_in_memory().unwrap();
+        let store = Mutex::new(Store::open_in_memory().unwrap());
         let persona = SigningKey::from_bytes(&[5; 32]);
         let body = body(Kind::Csam);
         let reporter = Reporter::Viso {
@@ -378,6 +440,57 @@ mod tests {
             r.reporter
         );
         assert!(r.reporter.unwrap().starts_with("viso:"));
+    }
+
+    /// Deploy an inbox under a throwaway key on the local node, push a report the way
+    /// the UI does, poll it into the store, and check the ack emptied the inbox.
+    #[tokio::test]
+    #[ignore = "needs a local Freenet node"]
+    async fn live_inbox_round_trip() {
+        let url = crate::node::DEFAULT_URL;
+        let mut seed = [0u8; 32];
+        getrandom::fill(&mut seed).unwrap();
+        let key = owner_key(&seed);
+        let mut inbox = sealed_inbox::node::Node::connect(url).await.unwrap();
+        inbox.deploy(&key, INBOX).await.unwrap();
+
+        let sk = SigningKey::from_bytes(&[9; 32]);
+        let address =
+            sealed_inbox::Address::parse(NAMESPACE, &key.address(INBOX).encode()).unwrap();
+        let mut client = sealed_inbox::node::Node::connect(url).await.unwrap();
+        client
+            .push(&address, &anonymous(&sk, body(Kind::Nsfw)))
+            .await
+            .unwrap();
+
+        let store = Mutex::new(Store::open_in_memory().unwrap());
+        let reader = crate::node::Node::new(url, 1, std::time::Duration::from_secs(30));
+        let mut stored = 0;
+        for _ in 0..10 {
+            stored += poll(&mut inbox, &key, &store, &reader, "/", None)
+                .await
+                .unwrap();
+            if stored > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
+        assert_eq!(stored, 1);
+        let rows = store.lock().unwrap().reports(None, 10).unwrap();
+        assert_eq!(
+            (rows[0].kind.as_deref(), rows[0].status.as_str()),
+            (Some("nsfw"), "pending")
+        );
+        // Acked: gone from the inbox.
+        let mut left = usize::MAX;
+        for _ in 0..10 {
+            left = inbox.inbox(&key, INBOX).await.unwrap().reports.len();
+            if left == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+        assert_eq!(left, 0);
     }
 
     #[test]

@@ -7,6 +7,8 @@ license = "AGPL-3.0-or-later"
 [dependencies]
 # Reports (DESIGN.md §14): Viso sign-in credentials, and reading a persona's badge from
 # its Viso identity contract. AGPL, like the crawler.
+# The reports inbox (freenet-shared). A path until freenet-shared is pushed, then a git rev.
+sealed-inbox = { path = "../../../freenet-shared/sealed-inbox", features = ["node"] }
 viso-auth = { git = "https://github.com/free-network/viso-auth", rev = "4ac3442" }
 viso-core = { git = "https://github.com/scobru/viso", rev = "02a85032243ce9224d7ae9557f14d7ba7111ac95", features = ["poh", "ghostkey"] }
 anyhow.workspace = true
