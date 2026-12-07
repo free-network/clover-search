@@ -1540,7 +1540,16 @@ impl<'a> Crawler<'a> {
             (self.versions.extractor)(a.kind.name())?,
         );
         let (store, index, writer) = (&mut *self.store, self.index, &mut self.writer);
-        let docs: Vec<&Doc> = extracted.docs.iter().filter(|d| !d.noindex).collect();
+        // Accepted reports (DESIGN.md §14) blacklist docs or force their NSFW flag.
+        let state = store.report_state(a.id)?;
+        let reported;
+        let all: &[Doc] = if state.is_empty() {
+            &extracted.docs
+        } else {
+            reported = apply_reports(&extracted.docs, &state);
+            &reported
+        };
+        let docs: Vec<&Doc> = all.iter().filter(|d| !d.noindex).collect();
         let keys: Vec<String> = docs.iter().map(|d| d.item_key.clone()).collect();
         let ids = store.assign_doc_ids(a.id, &keys)?;
         let previous: HashMap<String, (u64, String)> = store
@@ -1846,6 +1855,23 @@ impl Crawler<'_> {
     }
 }
 
+/// `docs` with the report state of their contract applied: per item key (`None`: every
+/// doc), `(blacklisted, forced_nsfw)`. A blacklisted doc is not indexed.
+fn apply_reports(docs: &[Doc], state: &[(Option<String>, bool, bool)]) -> Vec<Doc> {
+    docs.iter()
+        .cloned()
+        .map(|mut d| {
+            for (item, blacklisted, nsfw) in state {
+                if item.as_ref().is_none_or(|i| *i == d.item_key) {
+                    d.noindex |= blacklisted;
+                    d.nsfw |= nsfw;
+                }
+            }
+            d
+        })
+        .collect()
+}
+
 /// An extractor giving two docs one item key is a bug: they would share a doc id.
 fn unique_items(x: Extracted) -> Result<Extracted> {
     let mut seen = HashSet::new();
@@ -2090,6 +2116,78 @@ mod tests {
         assert_eq!((stats.fetched, stats.unchanged), (3 + POINTER_GETS, 3));
         let calls = node.calls.borrow();
         assert!(calls.iter().any(|(i, with_code)| *i == a && !with_code));
+    }
+
+    #[tokio::test]
+    async fn accepted_reports_apply_when_processed() {
+        let a = id(1);
+        let mut e = env();
+        e.store.add_seed(&a).unwrap();
+        let extracted = Extracted {
+            docs: vec![
+                doc("ok.html", "tulips in the garden", false),
+                doc("nsfw.html", "something adult", false),
+                doc("bad.html", "something abusive", false),
+            ],
+            ..Default::default()
+        };
+        apply(&mut e, &a, Kind::Website, "S1", &extracted);
+        assert_eq!(e.store.docs_of(&a).unwrap().len(), 3);
+        let report = |id: &str, kind: &str, item: &str| crate::store::ReportRow {
+            id: id.into(),
+            kind: Some(kind.into()),
+            target_contract: Some(a.clone()),
+            target_item: Some(item.into()),
+            status: "pending".into(),
+            ..Default::default()
+        };
+        assert!(
+            e.store
+                .insert_report(&report("r1", "nsfw", "nsfw.html"))
+                .unwrap()
+        );
+        assert!(
+            !e.store
+                .insert_report(&report("r1", "nsfw", "nsfw.html"))
+                .unwrap()
+        );
+        e.store
+            .insert_report(&report("r2", "csam", "bad.html"))
+            .unwrap();
+        e.store
+            .insert_report(&report("r3", "csam", "ok.html"))
+            .unwrap();
+        // Pending reports change nothing; accepted ones make the contract due again.
+        assert!(e.store.report_state(&a).unwrap().is_empty());
+        assert!(e.store.decide_report("r1", true, "admin", 5).unwrap());
+        assert!(e.store.decide_report("r2", true, "admin", 5).unwrap());
+        assert!(e.store.decide_report("r3", false, "admin", 5).unwrap());
+        assert!(!e.store.decide_report("nope", true, "admin", 5).unwrap());
+        assert_eq!(e.store.reports(Some("accepted"), 10).unwrap().len(), 2);
+
+        apply(&mut e, &a, Kind::Website, "S1", &extracted);
+        let docs: Vec<(String, bool)> = e
+            .store
+            .docs_of(&a)
+            .unwrap()
+            .into_iter()
+            .map(|d| (d.item_key, d.nsfw))
+            .collect();
+        assert_eq!(
+            docs,
+            [("ok.html".into(), false), ("nsfw.html".into(), true)]
+        );
+        assert!(e.index.query("abusive", 5).unwrap().is_empty());
+
+        // A contract-level report covers every doc.
+        let whole = crate::store::ReportRow {
+            target_item: None,
+            ..report("r4", "nsfw", "")
+        };
+        e.store.insert_report(&whole).unwrap();
+        e.store.decide_report("r4", true, "admin", 6).unwrap();
+        apply(&mut e, &a, Kind::Website, "S1", &extracted);
+        assert!(e.store.docs_of(&a).unwrap().iter().all(|d| d.nsfw));
     }
 
     #[tokio::test]

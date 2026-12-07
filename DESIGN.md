@@ -1266,6 +1266,8 @@ contracts, but the node doesn't implement it yet.)
 * The index is signed with our key, so we are its curator. A `blocklist`
   table (by contract or author) keeps spam and abuse out, and is applied at
   build time.
+* Users report content (§14): accepted reports force the NSFW flag or keep a
+  contract or doc out of the index.
 * Licensing: `freebird-core` is AGPL-3.0 and `river-core` is LGPL-3.0, so the
   crawler binary is AGPL-3.0. asocial's crates are MIT OR Apache-2.0. `clover-index` and `clover-ui` don't link
   either crate and can be licensed separately.
@@ -2023,3 +2025,64 @@ changed since its last render goes first; failures back off like fetches.
 The crawler re-extracts a website when its render blob differs from the one it last
 processed (`processed.render_blob`), from the stored state, like outdated processor
 versions.
+
+## 14. Reports (user decisions 2026-12-07)
+
+Searchers report content from the UI; an admin decides in a web UI on the
+server; decisions are crawl data and take effect when the target is processed.
+
+```
+clover-ui ── seal(report) ──► reports inbox ──► clover-search admin ── decide ──► crawl.sqlite
+  Viso or anonymous key     (sealed-inbox,      polls, opens, verifies,          reports, report_state
+  signs the report           X-Wing HPKE)       acks; web UI on :6565            → re-process target
+```
+
+**Kinds.** `nsfw` ("should be flagged NSFW"): accepted, the target gets a forced
+NSFW flag. `csam`: accepted, the target is blacklisted (never indexed, its
+contract kept out of builds). CSAM reports are only collected for now: no
+automatic action, and neither the admin UI nor the LLM ever loads the reported
+media (a scanner comes later).
+
+**Target.** A contract (`freenet:<id>` or a web link to it: the whole contract) or
+one doc of it (`<id>/<item key>`); the link the reporter gave is kept as `url`.
+
+**Reporter.** Signed, inside the sealed report:
+* **Viso**: the UI signs in like freewiki (an app key in the page, Viso signs
+  `wd1.<app key>.<nonce>` for the clover UI's `app_path`). The report carries the
+  persona key, the `wd1.` certificate and the app key's signature. The admin side
+  fetches the persona's Viso identity contract, takes its PoH or ghostkey badge
+  and checks the `viso-auth` `Credential` (so `viso-core`, AGPL and on another
+  freenet-stdlib, stays out of the UI). Checked: `verified`.
+* **Anonymous**: an Ed25519 key the UI makes and keeps in its node settings; the
+  report is signed but `verified` is false. Lower per-key cap; never auto-applied.
+
+Both may file either kind; the admin queue lists verified reports first.
+
+**Wire format** (`clover_index::report`, CBOR): `Report { kind, target, url,
+note, at, reporter }`, signed over `clover-search/report-v1` and the CBOR of
+everything but the signature.
+
+**Inbox.** freenet-shared's `sealed-inbox` (also sentry-relay's), namespace
+`clover-search`, name `reports`: X-Wing (X25519 + ML-KEM-768) HPKE to the admin
+key, pointer-resolved, cleaned up by the admin's signed acks. The UI is built with
+the inbox's address (`CLOVER_REPORTS_ADDRESS`); without it the UI offers no
+reports.
+
+**Admin** (`clover-search admin`): a Dioxus server-rendered web UI on
+127.0.0.1:6565 (Cloudflare Access in front, so no auth of its own) and a poll of
+the inbox every minute: open, check signature and credential, store, ack. Bad or
+unverifiable reports are stored as `rejected` with the reason, never dropped
+silently.
+
+**State.** `crawl.sqlite` table `reports` (one row per report: kind, target,
+reporter, verified, status `pending`/`accepted`/`rejected`, who decided, the
+moderation answer) and the view `report_state` (per contract or doc: `blacklisted`,
+`forced_nsfw`, from accepted reports). Processing applies it to every doc of a
+contract (a contract-level row) or one doc; the build adds contract-level
+blacklisted contracts to the blocklist. A decision re-schedules the target so the
+crawler re-processes it.
+
+**LLM moderation.** A toggle in the admin UI (stored in `crawl.sqlite`), off by
+default. When on, each new report would be judged through the DeepSeek
+connection; for now the moderation call is a stub that answers "not available",
+and every report waits for the admin.

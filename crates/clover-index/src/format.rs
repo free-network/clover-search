@@ -1634,8 +1634,8 @@ pub(crate) mod tests {
                 let s = bm25_tf(f32::from(p.tf), d.dl as f32, avgdl);
                 assert!(s <= ub + 1e-5, "{s} > {ub} at {avgdl}");
                 assert!(s <= b.tf_part(avgdl, Some(d.dl)) + 1e-5);
-                let q = (1.0 + dequantize_quality(d.quality))
-                    * freshness(d.kind, d.ts, 2_000_000, &w);
+                let q =
+                    (1.0 + dequantize_quality(d.quality)) * freshness(d.kind, d.ts, 2_000_000, &w);
                 assert!(q <= b.quality(&w, 2_000_000) + 1e-6);
                 // The whole contribution, with the impact bound (now after the build).
                 let iw = 1.7;

@@ -134,6 +134,43 @@ static CRAWL_MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
         );
         CREATE INDEX llm_spend_at ON llm_spend (at);",
         ),
+        // Content reports (DESIGN.md §14): what searchers reported and what was decided.
+        M::up(
+            "CREATE TABLE reports (
+            -- BLAKE3 (hex) of the sealed report as it sat in the inbox.
+            id TEXT PRIMARY KEY NOT NULL,
+            received_at INTEGER NOT NULL,
+            -- `nsfw` or `csam`; NULL when the report could not be read.
+            kind TEXT,
+            target_contract TEXT,
+            -- A doc's item key; NULL: the whole contract.
+            target_item TEXT,
+            url TEXT,
+            note TEXT NOT NULL DEFAULT '',
+            -- `viso:<persona>` or `anon:<key>` (base58).
+            reporter TEXT,
+            -- 1: a Viso credential that checked out.
+            verified INTEGER NOT NULL DEFAULT 0,
+            -- `pending`, `accepted` or `rejected`.
+            status TEXT NOT NULL DEFAULT 'pending',
+            decided_at INTEGER,
+            -- `admin`, `llm`, or `check` (refused when received: `reason` says why).
+            decided_by TEXT,
+            reason TEXT,
+            -- The LLM moderation answer (JSON), when there was one.
+            llm TEXT
+        ) WITHOUT ROWID;
+        CREATE INDEX reports_status ON reports (status, verified DESC, received_at);
+        CREATE INDEX reports_target ON reports (target_contract, target_item);
+        -- What accepted reports do to a contract (item_key NULL) or one doc.
+        CREATE VIEW report_state AS
+            SELECT target_contract AS contract_id, target_item AS item_key,
+                   MAX(kind = 'csam') AS blacklisted, MAX(kind = 'nsfw') AS forced_nsfw
+            FROM reports WHERE status = 'accepted'
+            GROUP BY target_contract, target_item;
+        -- Small operator settings (e.g. `llm_moderation`).
+        CREATE TABLE settings (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL) WITHOUT ROWID;",
+        ),
     ])
 });
 
@@ -2027,6 +2064,148 @@ impl Store {
             })
             .optional()?)
     }
+
+    /// Store a report as received; `false` if it was stored before (same id).
+    pub fn insert_report(&self, r: &ReportRow) -> Result<bool> {
+        Ok(self.conn.execute(
+            "INSERT OR IGNORE INTO reports (id, received_at, kind, target_contract, target_item,
+                url, note, reporter, verified, status, decided_at, decided_by, reason)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                r.id,
+                r.received_at,
+                r.kind,
+                r.target_contract,
+                r.target_item,
+                r.url,
+                r.note,
+                r.reporter,
+                r.verified,
+                r.status,
+                r.decided_at,
+                r.decided_by,
+                r.reason
+            ],
+        )? == 1)
+    }
+
+    /// Reports with `status` (all without), verified ones first, then oldest first.
+    pub fn reports(&self, status: Option<&str>, limit: usize) -> Result<Vec<ReportRow>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, received_at, kind, target_contract, target_item, url, note, reporter,
+                    verified, status, decided_at, decided_by, reason, llm
+             FROM reports WHERE ?1 IS NULL OR status = ?1
+             ORDER BY status = 'pending' DESC, verified DESC, received_at LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![status, limit as i64], |r| {
+            Ok(ReportRow {
+                id: r.get(0)?,
+                received_at: r.get(1)?,
+                kind: r.get(2)?,
+                target_contract: r.get(3)?,
+                target_item: r.get(4)?,
+                url: r.get(5)?,
+                note: r.get(6)?,
+                reporter: r.get(7)?,
+                verified: r.get(8)?,
+                status: r.get(9)?,
+                decided_at: r.get(10)?,
+                decided_by: r.get(11)?,
+                reason: r.get(12)?,
+                llm: r.get(13)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Reports `reporter` filed since `since` (any status).
+    pub fn reports_by(&self, reporter: &str, since: i64) -> Result<u32> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM reports WHERE reporter = ?1 AND received_at >= ?2",
+            params![reporter, since],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Accept or reject report `id` (`by`: `admin` or `llm`) and make its target due for
+    /// re-processing at `now`, so the decision takes effect. `false` if no such report.
+    pub fn decide_report(&mut self, id: &str, accept: bool, by: &str, now: i64) -> Result<bool> {
+        let target: Option<Option<String>> = self
+            .conn
+            .query_row(
+                "SELECT target_contract FROM reports WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(target) = target else {
+            return Ok(false);
+        };
+        self.conn.execute(
+            "UPDATE reports SET status = ?2, decided_at = ?3, decided_by = ?4 WHERE id = ?1",
+            params![id, if accept { "accepted" } else { "rejected" }, now, by],
+        )?;
+        if let Some(contract) = target {
+            self.redo(&[contract], now)?;
+        }
+        Ok(true)
+    }
+
+    /// Keep the LLM moderation answer for report `id`.
+    pub fn set_report_llm(&self, id: &str, json: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE reports SET llm = ?2 WHERE id = ?1",
+            params![id, json],
+        )?;
+        Ok(())
+    }
+
+    /// What accepted reports do to contract `id`: per item key (`None`: the whole
+    /// contract), `(blacklisted, forced_nsfw)`.
+    pub fn report_state(&self, id: &str) -> Result<Vec<(Option<String>, bool, bool)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT item_key, blacklisted, forced_nsfw FROM report_state WHERE contract_id = ?1",
+        )?;
+        let rows = stmt.query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn setting(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| {
+                r.get(0)
+            })
+            .optional()?)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+}
+
+/// A row of `reports` (DESIGN.md §14).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReportRow {
+    pub id: String,
+    pub received_at: i64,
+    pub kind: Option<String>,
+    pub target_contract: Option<String>,
+    pub target_item: Option<String>,
+    pub url: Option<String>,
+    pub note: String,
+    pub reporter: Option<String>,
+    pub verified: bool,
+    pub status: String,
+    pub decided_at: Option<i64>,
+    pub decided_by: Option<String>,
+    pub reason: Option<String>,
+    pub llm: Option<String>,
 }
 
 #[cfg(test)]

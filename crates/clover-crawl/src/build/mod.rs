@@ -297,7 +297,12 @@ fn load_store(crawl_db: &Path, processed_db: &Path) -> Result<StoreData> {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     };
     let blocked_contracts: HashSet<String> =
-        strings("SELECT contract_id FROM blocklist WHERE contract_id IS NOT NULL")?
+        // Contracts blacklisted by accepted reports (DESIGN.md §14) too: their docs are
+        // left out at processing, and this keeps them out as previews and links.
+        strings(
+            "SELECT contract_id FROM blocklist WHERE contract_id IS NOT NULL
+             UNION SELECT contract_id FROM report_state WHERE item_key IS NULL AND blacklisted",
+        )?
             .into_iter()
             .collect();
     let blocked_authors: HashSet<String> =
