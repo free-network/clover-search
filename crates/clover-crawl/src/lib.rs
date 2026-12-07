@@ -10,6 +10,7 @@ pub mod llm;
 pub mod node;
 pub mod publish;
 pub mod render;
+pub mod reports;
 pub mod reprocess;
 pub mod seed;
 pub mod seeds;

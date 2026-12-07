@@ -1,0 +1,390 @@
+//! Receiving content reports (DESIGN.md §14): each report opened from the inbox is
+//! checked (its signature, a Viso reporter's delegation and personhood badge, the
+//! reporter's daily cap) and stored as a `reports` row. Nothing is dropped: a report
+//! that fails a check is stored as rejected, with the reason.
+
+use std::future::Future;
+
+use anyhow::Result;
+use clover_index::report::{MAX_NOTE, Report, Reporter, Target};
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use freenet_stdlib::prelude::{ContractKey, Parameters};
+use viso_auth::{Badge, Cert, Credential};
+
+use crate::store::{ReportRow, Store};
+
+/// The reports inbox: sealed-inbox namespace and name.
+pub const NAMESPACE: &str = "clover-search";
+pub const INBOX: &str = "reports";
+/// Code hash of Viso's identity contract (as freewiki uses it).
+pub const VISO_IDENTITY_CODE_HASH: &str = "3DWnYfkZE9BZrAjNNpSWcYKk5wJ3bhSHWfrjksfEztkg";
+/// Reports per reporter and day: Viso personas with a badge, everyone else.
+const PER_DAY_VERIFIED: u32 = 20;
+const PER_DAY_UNVERIFIED: u32 = 5;
+/// `settings` key of the LLM moderation toggle (`on` / `off`).
+pub const LLM_MODERATION: &str = "llm_moderation";
+
+/// The key of `persona`'s Viso identity contract, which holds its badges.
+pub fn viso_contract_key(persona: &[u8; 32]) -> Result<ContractKey> {
+    let pubkey = VerifyingKey::from_bytes(persona)?;
+    let params = viso_core::to_cbor(&viso_core::state::IdentityParamsV1 { version: 1, pubkey })
+        .map_err(anyhow::Error::msg)?;
+    Ok(ContractKey::from_params(
+        VISO_IDENTITY_CODE_HASH,
+        Parameters::from(params),
+    )?)
+}
+
+/// The personhood badges in `persona`'s Viso identity state that its key signed.
+pub fn badges(persona: &[u8; 32], state: &[u8]) -> Vec<Badge> {
+    use viso_core::state::{IdentityStateV1, check_slot};
+    let (Ok(state), Ok(pk)) = (
+        viso_core::from_cbor::<IdentityStateV1>(state),
+        VerifyingKey::from_bytes(persona),
+    ) else {
+        return Vec::new();
+    };
+    if state.destroyed.is_some() {
+        return Vec::new();
+    }
+    let slot = |name: &str| {
+        state
+            .slots
+            .get(name)
+            .filter(|s| check_slot(s, name, &pk).is_ok() && !s.bytes.is_empty())
+            .map(|s| s.bytes.clone())
+    };
+    [
+        slot("poh:github").map(Badge::Poh),
+        slot("poh:google").map(Badge::Poh),
+        slot("ghostkey").map(Badge::Ghostkey),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// Check report `id` as opened from the inbox (`opened`: its plaintext, or why it did
+/// not open) and store it. `app_path` is the clover UI's (`/v1/contract/web/<id>/`),
+/// which Viso delegations name; `persona_state` fetches a persona's Viso identity
+/// state. Returns the stored row (`None` if `id` was stored before).
+pub async fn receive<F, Fut>(
+    store: &Store,
+    id: &str,
+    opened: Result<Vec<u8>, String>,
+    now: i64,
+    app_path: &str,
+    persona_state: F,
+) -> Result<Option<ReportRow>>
+where
+    F: FnOnce([u8; 32]) -> Fut,
+    Fut: Future<Output = Result<Vec<u8>>>,
+{
+    let row = check(store, id, opened, now, app_path, persona_state).await?;
+    Ok(store.insert_report(&row)?.then_some(row))
+}
+
+async fn check<F, Fut>(
+    store: &Store,
+    id: &str,
+    opened: Result<Vec<u8>, String>,
+    now: i64,
+    app_path: &str,
+    persona_state: F,
+) -> Result<ReportRow>
+where
+    F: FnOnce([u8; 32]) -> Fut,
+    Fut: Future<Output = Result<Vec<u8>>>,
+{
+    let mut row = ReportRow {
+        id: id.into(),
+        received_at: now,
+        status: "pending".into(),
+        ..Default::default()
+    };
+    let refuse = |mut row: ReportRow, reason: String| {
+        row.status = "rejected".into();
+        row.decided_at = Some(now);
+        row.decided_by = Some("check".into());
+        row.reason = Some(reason);
+        row
+    };
+    let report = match opened.and_then(|b| Report::decode(&b)) {
+        Ok(r) => r,
+        Err(e) => return Ok(refuse(row, e)),
+    };
+    let body = &report.body;
+    row.kind = Some(body.kind.name().into());
+    row.target_contract = Some(body.target.contract.clone());
+    row.target_item = body.target.item.clone();
+    row.url = Some(body.url.clone());
+    row.note = body.note.chars().take(MAX_NOTE).collect();
+
+    let target_ok = Target::parse(&body.target.contract)
+        .is_some_and(|t| t.contract == body.target.contract && t.item.is_none());
+    if !target_ok {
+        return Ok(refuse(row, "the target is not a contract id".into()));
+    }
+    let Ok(sig) = Signature::from_slice(&report.sig) else {
+        return Ok(refuse(row, "malformed signature".into()));
+    };
+    let message = Report::signed_message(body, &report.reporter);
+    let key = |b: &[u8]| -> Option<[u8; 32]> { b.try_into().ok() };
+
+    match &report.reporter {
+        Reporter::Anonymous { key: k } => {
+            let Some(k) = key(k) else {
+                return Ok(refuse(row, "malformed reporter key".into()));
+            };
+            row.reporter = Some(format!("anon:{}", bs58::encode(k).into_string()));
+            let signed =
+                VerifyingKey::from_bytes(&k).is_ok_and(|vk| vk.verify(&message, &sig).is_ok());
+            if !signed {
+                return Ok(refuse(row, "bad signature".into()));
+            }
+        }
+        Reporter::Viso { persona, cert } => {
+            let Some(persona) = key(persona) else {
+                return Ok(refuse(row, "malformed persona key".into()));
+            };
+            row.reporter = Some(format!("viso:{}", bs58::encode(persona).into_string()));
+            let cert = Cert {
+                base: cert.base.clone(),
+                challenge: cert.challenge.clone(),
+                ts: cert.ts,
+                sig: cert.sig.clone(),
+            };
+            let app_key = match viso_auth::owner_app_key(&persona, app_path, &cert) {
+                Ok(k) => k,
+                Err(e) => return Ok(refuse(row, format!("Viso delegation: {e}"))),
+            };
+            if app_key.verify(&message, &sig).is_err() {
+                return Ok(refuse(row, "bad signature".into()));
+            }
+            // Signed by the persona's app key; verified once a badge checks out.
+            match persona_state(persona).await {
+                Ok(state) => {
+                    row.verified = badges(&persona, &state).into_iter().any(|badge| {
+                        Credential {
+                            persona,
+                            cert: cert.clone(),
+                            badge,
+                        }
+                        .check(app_path)
+                        .is_ok()
+                    });
+                    if !row.verified {
+                        row.reason =
+                            Some("signed by a Viso persona without a personhood badge".into());
+                    }
+                }
+                Err(e) => row.reason = Some(format!("Viso identity not read: {e:#}")),
+            }
+        }
+    }
+    let cap = if row.verified {
+        PER_DAY_VERIFIED
+    } else {
+        PER_DAY_UNVERIFIED
+    };
+    let reporter = row.reporter.clone().unwrap_or_default();
+    if store.reports_by(&reporter, now - 86_400)? >= cap {
+        return Ok(refuse(
+            row,
+            format!("over the reporter's cap of {cap} a day"),
+        ));
+    }
+    Ok(row)
+}
+
+/// LLM moderation of reports (DESIGN.md §14), off by default.
+pub mod moderation {
+    use super::*;
+
+    pub fn enabled(store: &Store) -> Result<bool> {
+        Ok(store.setting(LLM_MODERATION)?.as_deref() == Some("on"))
+    }
+
+    pub fn set_enabled(store: &Store, on: bool) -> Result<()> {
+        store.set_setting(LLM_MODERATION, if on { "on" } else { "off" })
+    }
+
+    /// The model's view of a report: accept, reject, or leave it to the admin.
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub enum Verdict {
+        Accept { reason: String },
+        Reject { reason: String },
+        Undecided { reason: String },
+    }
+
+    /// Judge `row` with the LLM. Not built yet: always an error, so every report waits
+    /// for the admin. CSAM reports must never send the reported media to the model.
+    pub async fn moderate(_llm: &crate::llm::Llm, _row: &ReportRow) -> Result<Verdict> {
+        anyhow::bail!("LLM moderation of reports is not implemented yet")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clover_index::report::{Body, Kind};
+    use ed25519_dalek::{Signer, SigningKey};
+    use serde_bytes::ByteBuf;
+
+    const ID: &str = "GEt5QiY4GqeZXQeFjsH18R9vSnoU5efpqwHBf3HT2jZ5";
+
+    fn body(kind: Kind) -> Body {
+        Body {
+            kind,
+            target: Target {
+                contract: ID.into(),
+                item: Some("a.html".into()),
+            },
+            url: format!("freenet:{ID}/a.html"),
+            note: "adult images".into(),
+            at: 1,
+        }
+    }
+
+    fn anonymous(sk: &SigningKey, body: Body) -> Vec<u8> {
+        let reporter = Reporter::Anonymous {
+            key: ByteBuf::from(sk.verifying_key().to_bytes().to_vec()),
+        };
+        let sig = sk.sign(&Report::signed_message(&body, &reporter));
+        Report {
+            body,
+            reporter,
+            sig: ByteBuf::from(sig.to_bytes().to_vec()),
+        }
+        .encode()
+    }
+
+    async fn no_viso(_: [u8; 32]) -> Result<Vec<u8>> {
+        anyhow::bail!("no node")
+    }
+
+    #[tokio::test]
+    async fn anonymous_reports_are_checked_and_capped() {
+        let store = Store::open_in_memory().unwrap();
+        let sk = SigningKey::from_bytes(&[3; 32]);
+        let r = receive(
+            &store,
+            "r0",
+            Ok(anonymous(&sk, body(Kind::Nsfw))),
+            100,
+            "/",
+            no_viso,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(r.status, "pending");
+        assert!(!r.verified && r.reporter.unwrap().starts_with("anon:"));
+        assert_eq!(r.target_item.as_deref(), Some("a.html"));
+        // Stored once.
+        assert!(
+            receive(
+                &store,
+                "r0",
+                Ok(anonymous(&sk, body(Kind::Nsfw))),
+                100,
+                "/",
+                no_viso
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+
+        // A tampered report, junk, and one that did not open are rejected with a reason.
+        let mut bad = Report::decode(&anonymous(&sk, body(Kind::Nsfw))).unwrap();
+        bad.body.kind = Kind::Csam;
+        let r = receive(&store, "r1", Ok(bad.encode()), 100, "/", no_viso)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (r.status.as_str(), r.reason.as_deref()),
+            ("rejected", Some("bad signature"))
+        );
+        let r = receive(&store, "r2", Ok(b"junk".to_vec()), 100, "/", no_viso)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r.status, "rejected");
+        let r = receive(&store, "r3", Err("opening: x".into()), 100, "/", no_viso)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r.reason.as_deref(), Some("opening: x"));
+
+        // Five a day per anonymous key, counting the one rejected for its signature: r0,
+        // r1, r4, r5, r6.
+        for i in 4..8 {
+            let r = receive(
+                &store,
+                &format!("r{i}"),
+                Ok(anonymous(&sk, body(Kind::Nsfw))),
+                100,
+                "/",
+                no_viso,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                r.status,
+                if i < 7 { "pending" } else { "rejected" },
+                "report {i}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn viso_reports_need_a_delegation_for_this_app() {
+        let store = Store::open_in_memory().unwrap();
+        let persona = SigningKey::from_bytes(&[5; 32]);
+        let body = body(Kind::Csam);
+        let reporter = Reporter::Viso {
+            persona: ByteBuf::from(persona.verifying_key().to_bytes().to_vec()),
+            cert: clover_index::report::VisoCert {
+                base: "http://x/".into(),
+                challenge: "wd1.00.00".into(),
+                ts: 1,
+                sig: "00".into(),
+            },
+        };
+        let sig = persona.sign(&Report::signed_message(&body, &reporter));
+        let report = Report {
+            body,
+            reporter,
+            sig: ByteBuf::from(sig.to_bytes().to_vec()),
+        };
+        let r = receive(
+            &store,
+            "v0",
+            Ok(report.encode()),
+            100,
+            "/v1/contract/web/x/",
+            no_viso,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(r.status, "rejected");
+        assert!(
+            r.reason.unwrap().starts_with("Viso delegation"),
+            "{:?}",
+            r.reporter
+        );
+        assert!(r.reporter.unwrap().starts_with("viso:"));
+    }
+
+    #[test]
+    fn viso_contract_keys_are_derived() {
+        let k = viso_contract_key(&SigningKey::from_bytes(&[5; 32]).verifying_key().to_bytes())
+            .unwrap();
+        assert_eq!(k.code_hash().to_string(), VISO_IDENTITY_CODE_HASH);
+        assert!(badges(&[0; 32], b"junk").is_empty());
+    }
+}
