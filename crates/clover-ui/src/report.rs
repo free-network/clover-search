@@ -34,7 +34,7 @@ pub fn install(node: Rc<Node>) {
     let Some(text) = crate::config::SENTRY_RELAY else {
         return;
     };
-    match sentry_relay::Address::parse(text) {
+    match sentry_relay::address(text) {
         Ok(address) => browser::install(
             address,
             Rc::new(Relay(node)),

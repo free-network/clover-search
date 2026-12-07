@@ -6395,6 +6395,7 @@ dependencies = [
 [[package]]
 name = "sealed-inbox"
 version = "0.1.0"
+source = "git+https://github.com/free-network/freenet-shared?rev=a301027b1c46d78dc2bc180a9ef32e8df0180c87#a301027b1c46d78dc2bc180a9ef32e8df0180c87"
 dependencies = [
  "blake3",
  "bs58",
@@ -6412,6 +6413,7 @@ dependencies = [
 [[package]]
 name = "sealed-inbox-contract"
 version = "0.1.0"
+source = "git+https://github.com/free-network/freenet-shared?rev=a301027b1c46d78dc2bc180a9ef32e8df0180c87#a301027b1c46d78dc2bc180a9ef32e8df0180c87"
 dependencies = [
  "blake3",
  "ciborium",
@@ -6593,36 +6595,17 @@ dependencies = [
 [[package]]
 name = "sentry-relay"
 version = "0.1.0"
-source = "git+https://github.com/free-network/sentry-relay?rev=03289466541ee831072385ce0db1636f8e23150e#03289466541ee831072385ce0db1636f8e23150e"
+source = "git+https://github.com/free-network/sentry-relay?rev=814e33101bcfd5fa2310c37a7ddb6ae9f9d63faf#814e33101bcfd5fa2310c37a7ddb6ae9f9d63faf"
 dependencies = [
  "bincode",
- "blake3",
- "bs58",
- "ed25519-dalek 2.2.0",
- "freenet-migrate",
  "freenet-stdlib 0.12.2",
  "getrandom 0.4.3",
- "hpke",
  "js-sys",
- "sentry-relay-inbox",
- "serde_bytes",
+ "sealed-inbox",
  "serde_json",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
-]
-
-[[package]]
-name = "sentry-relay-inbox"
-version = "0.1.0"
-source = "git+https://github.com/free-network/sentry-relay?rev=03289466541ee831072385ce0db1636f8e23150e#03289466541ee831072385ce0db1636f8e23150e"
-dependencies = [
- "blake3",
- "ciborium",
- "ed25519-dalek 2.2.0",
- "freenet-stdlib 0.12.2",
- "serde",
- "serde_bytes",
 ]
 
 [[package]]

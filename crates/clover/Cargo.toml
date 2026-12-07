@@ -22,5 +22,5 @@ dioxus = { version = "=0.7.10", default-features = false, features = ["macro", "
 dioxus-ssr = "=0.7.10"
 serde = { workspace = true }
 tracing = "0.1"
-sealed-inbox = { path = "../../../freenet-shared/sealed-inbox", features = ["node"] }
+sealed-inbox = { git = "https://github.com/free-network/freenet-shared", rev = "a301027b1c46d78dc2bc180a9ef32e8df0180c87", features = ["node"] }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }

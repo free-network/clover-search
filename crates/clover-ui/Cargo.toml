@@ -18,9 +18,8 @@ clover-settings = { path = "../clover-settings" }
 # State parsing and signature check only (no `publisher`); version pinned by Cargo.lock.
 signed-shard-contract = { git = "https://github.com/free-network/freenet-shared", default-features = false }
 blurhash = "0.2.3"
-# Content reports (DESIGN §14): sealed into the reports inbox. A git rev once
-# freenet-shared is pushed.
-sealed-inbox = { path = "../../../freenet-shared/sealed-inbox" }
+# Content reports (DESIGN §14): sealed into the reports inbox.
+sealed-inbox = { git = "https://github.com/free-network/freenet-shared", rev = "a301027b1c46d78dc2bc180a9ef32e8df0180c87" }
 serde_bytes.workspace = true
 # The anonymous reporting key and Viso's app key.
 getrandom = "0.4"
@@ -38,7 +37,7 @@ freenet-stdlib = { version = "0.12.2", features = ["net"] }
 getrandom = { version = "0.4", features = ["wasm_js"] }
 js-sys = "=0.3.95"
 # Opt-in error reports, sealed to the relay and dropped into its Freenet inbox.
-sentry-relay = { git = "https://github.com/free-network/sentry-relay", rev = "03289466541ee831072385ce0db1636f8e23150e", features = ["browser"] }
+sentry-relay = { git = "https://github.com/free-network/sentry-relay", rev = "814e33101bcfd5fa2310c37a7ddb6ae9f9d63faf", features = ["browser"] }
 wasm-bindgen = "=0.2.118"
 wasm-bindgen-futures = "=0.4.68"
 web-sys = { version = "=0.3.95", features = ["Blob", "BlobPropertyBag", "console", "DedicatedWorkerGlobalScope", "Document", "Element", "Event", "EventTarget", "History", "HtmlElement", "Location", "MessageEvent", "Performance", "PerformanceEntry", "Url", "UrlSearchParams", "WebSocket", "Window", "Worker", "WorkerOptions", "WorkerType"] }
