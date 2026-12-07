@@ -2360,6 +2360,7 @@ fn Settings(
             label { class: "nsfw-setting",
                 input {
                     r#type: "checkbox",
+                    role: "switch",
                     checked: nsfw,
                     onchange: move |e: FormEvent| on_nsfw.call(e.checked()),
                 }
@@ -2369,6 +2370,7 @@ fn Settings(
             label { class: "side-setting",
                 input {
                     r#type: "checkbox",
+                    role: "switch",
                     checked: side,
                     onchange: move |e: FormEvent| on_side.call(e.checked()),
                 }
@@ -2377,6 +2379,7 @@ fn Settings(
             label { class: "llm-setting",
                 input {
                     r#type: "checkbox",
+                    role: "switch",
                     checked: llm,
                     onchange: move |e: FormEvent| on_llm.call(e.checked()),
                 }
@@ -2386,6 +2389,7 @@ fn Settings(
                 label { class: "reports-setting",
                     input {
                         r#type: "checkbox",
+                        role: "switch",
                         checked: on,
                         onchange: move |e: FormEvent| on_reports.call(e.checked()),
                     }

@@ -428,6 +428,53 @@ a.source:hover { text-decoration: underline; }
 .settings-head { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; }
 .settings h2 { margin: 0; font-size: 1.1rem; color: var(--red-strong); }
 .nsfw-setting { display: block; margin: 0.4rem 0; }
+/* Settings toggles: the native checkbox drawn as a switch: a rounded red base with a
+   white knob that slides right and shows a checkmark when on. Background layers rather
+   than ::before/::after, which not every browser draws on inputs. */
+.settings input[type="checkbox"] {
+  appearance: none;
+  -webkit-appearance: none;
+  box-sizing: border-box;
+  width: 2.6rem;
+  height: 1.5rem;
+  margin: 0 0.45rem 0 0;
+  padding: 2px;
+  vertical-align: -0.4rem;
+  border: 1px solid var(--card-border);
+  border-radius: 999px;
+  cursor: pointer;
+  background-color: var(--red-soft);
+  background-image:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3E%3Cpath d='M5.5 10.5l3 3 6-7' fill='none' stroke='%23a91f2b' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"),
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3E%3Ccircle cx='10' cy='10' r='10' fill='white'/%3E%3C/svg%3E");
+  background-origin: content-box;
+  background-repeat: no-repeat;
+  background-position: 0% 50%, 0% 50%;
+  /* Explicit lengths: `auto` would make the size jump instead of animating. */
+  --knob: calc(1.5rem - 6px);
+  background-size: 0 0, var(--knob) var(--knob);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.12);
+  transition: background-color 0.2s ease, background-position 0.2s ease,
+    background-size 0.2s ease, border-color 0.2s ease;
+}
+.settings input[type="checkbox"]:checked {
+  background-color: var(--red);
+  border-color: var(--red);
+  background-position: 100% 50%, 100% 50%;
+  background-size: var(--knob) var(--knob), var(--knob) var(--knob);
+}
+/* Wrapped label text lines up after the switch, not under it. */
+.settings label:has(> input[type="checkbox"]) { padding-left: 3.35rem; text-indent: -3.35rem; }
+.settings input[type="checkbox"]:hover { border-color: var(--red); }
+.settings input[type="checkbox"]:checked:hover { background-color: var(--red-strong); }
+@media (prefers-color-scheme: dark) {
+  /* The light red would leave the white knob without contrast. */
+  .settings input[type="checkbox"]:checked { background-color: var(--leaf); border-color: var(--leaf); }
+  .settings input[type="checkbox"]:checked:hover { background-color: var(--leaf-dark); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .settings input[type="checkbox"] { transition: none; }
+}
 .settings .hint { color: var(--muted); font-size: 0.88rem; margin: 0.3rem 0 0.6rem; }
 
 .link-button {
