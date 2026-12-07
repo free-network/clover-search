@@ -72,12 +72,17 @@ const FORMAT: &str = "clover-search settings";
 
 /// An export file: `{"clover-search settings": 1, "settings": {key: value},
 /// "history": [query, …]}`.
+/// Keys never written to an export file: secrets that sign reports as this user.
+pub const NOT_EXPORTED: &[&str] = &[REPORT_KEY, VISO, VISO_PENDING];
+
 pub fn export_file(entries: &Entries, history: &[String]) -> String {
     let mut doc = serde_json::Map::new();
     doc.insert(FORMAT.into(), 1.into());
+    let mut entries = entries.clone();
+    entries.retain(|k, _| !NOT_EXPORTED.contains(&k.as_str()));
     doc.insert(
         "settings".into(),
-        serde_json::to_value(entries).expect("strings"),
+        serde_json::to_value(&entries).expect("strings"),
     );
     doc.insert(
         "history".into(),
@@ -172,6 +177,10 @@ mod tests {
             .into();
         let h = vec!["cats".to_owned(), "dogs".to_owned()];
         assert_eq!(import_file(&export_file(&e, &h)).unwrap(), (e.clone(), h));
+        let mut secret = e.clone();
+        secret.insert(REPORT_KEY.into(), "00".into());
+        secret.insert(VISO.into(), "{}".into());
+        assert_eq!(import_file(&export_file(&secret, &[])).unwrap().0, e);
         let older = r#"{"clover-search settings": 1, "settings": {"side": "1"}}"#;
         assert!(import_file(older).unwrap().1.is_empty());
         assert!(import_file("{\"settings\": {}}").is_err());

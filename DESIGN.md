@@ -1099,7 +1099,7 @@ only on purpose, and a test pins the key. Settings move between nodes and delega
 versions by Export / Import (a JSON file) in the settings panel.
 
 Stored: `idx` (the trust list), `nsfw`, `side`; for content reports (§14) also
-`report-key`, `viso` and `viso-pending` (so an export file carries those secrets too). On load they are added to the URL hash
+`report-key`, `viso` and `viso-pending` (never written to an export file: they sign reports as this user). On load they are added to the URL hash
 where it has no `idx=` / `nsfw=1` of its own (a link's settings apply to its visit);
 they are saved only when the user changes a setting, never from a link.
 
