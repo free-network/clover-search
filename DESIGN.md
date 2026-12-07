@@ -1098,7 +1098,8 @@ wasm, so rebuilding is a new, empty delegate: `scripts/build-settings-delegate.s
 only on purpose, and a test pins the key. Settings move between nodes and delegate
 versions by Export / Import (a JSON file) in the settings panel.
 
-Stored: `idx` (the trust list), `nsfw`, `side`. On load they are added to the URL hash
+Stored: `idx` (the trust list), `nsfw`, `side`; for content reports (§14) also
+`report-key`, `viso` and `viso-pending` (so an export file carries those secrets too). On load they are added to the URL hash
 where it has no `idx=` / `nsfw=1` of its own (a link's settings apply to its visit);
 they are saved only when the user changes a setting, never from a link.
 
@@ -2067,6 +2068,21 @@ everything but the signature.
 key, pointer-resolved, cleaned up by the admin's signed acks. The UI is built with
 the inbox's address (`CLOVER_REPORTS_ADDRESS`); without it the UI offers no
 reports.
+
+**UI.** A "Report" action on every result, in the reader and in the footer ("Report
+content", for any link: a media file, a whole contract) opens a dialog: the link (any
+form `Target::parse` takes), the kind ("Should be flagged NSFW" / "Child sexual abuse
+material (CSAM)", with "Don't open or share the material…"), an optional note (≤
+`MAX_NOTE`) and who reports: the Viso persona if signed in, else the anonymous key
+(made with `getrandom` on the first report, kept as `report-key` in the settings
+delegate, shown only as a 4-byte fingerprint). "Sign in with Viso" keeps
+`viso-pending` (challenge, app secret, `base` = the UI's own URL, and the dialog's
+link) on the node and goes through the shell to Viso; on return (`?viso=ok&pk&sig&
+challenge&ts`) the UI checks the challenge and that `ts` is within 10 minutes, keeps
+`viso` (persona, app secret, certificate), drops the answer from its URL and reopens
+the dialog. The UI checks no Viso signature (that is the admin's). Sending: body,
+signature, `Report::encode`, `Address::push`, an UPDATE of the inbox (pointer resolved
+once per page load). The settings panel offers "Sign out" while signed in.
 
 **Admin** (`clover-search admin`): a Dioxus server-rendered web UI on
 127.0.0.1:6565 (Cloudflare Access in front, so no auth of its own) and a poll of

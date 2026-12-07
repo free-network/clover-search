@@ -8,6 +8,9 @@
 //! Optional: `CLOVER_SENTRY_RELAY`, the sentry-relay address (`<source>:<base58>`,
 //! from `sentry-relay address`) error reports go to when the user turns them on.
 //! Without it the UI offers no error reports.
+//! Optional: `CLOVER_REPORTS_ADDRESS`, the content reports inbox (`reports:<base58>`,
+//! from `clover-search reports-address`; DESIGN §14). Without it the UI offers no
+//! reporting.
 //!
 //! There is no default: a UI built against the wrong key or code would
 //! silently find nothing, so a wasm build without them fails. Native builds
@@ -29,6 +32,7 @@ fn main() {
         println!("cargo::rerun-if-env-changed={var}");
     }
     println!("cargo::rerun-if-env-changed=CLOVER_SENTRY_RELAY");
+    println!("cargo::rerun-if-env-changed=CLOVER_REPORTS_ADDRESS");
     let wasm = env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("wasm32");
     let values: Vec<Option<String>> = VARS.iter().map(|v| env::var(v).ok()).collect();
 
@@ -44,6 +48,8 @@ fn main() {
         }
         let relay = env::var("CLOVER_SENTRY_RELAY").ok().filter(|r| !r.trim().is_empty());
         code += &format!("pub const SENTRY_RELAY: Option<&str> = {:?};\n", relay.as_deref().map(str::trim));
+        let reports = env::var("CLOVER_REPORTS_ADDRESS").ok().filter(|r| !r.trim().is_empty());
+        code += &format!("pub const REPORTS_ADDRESS: Option<&str> = {:?};\n", reports.as_deref().map(str::trim));
         println!("cargo::rustc-cfg=clover_config");
     } else if wasm {
         let missing: Vec<&str> = VARS

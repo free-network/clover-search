@@ -799,3 +799,39 @@ footer a { color: var(--green); }
   font-size: 0.8rem;
 }
 .history-foot .link-button { font-size: 0.8rem; }
+
+/* ---- content reports (DESIGN §14): a dialog over a dimmed page ---- */
+.report-link { font-size: 0.82rem; color: var(--muted); padding: 0; }
+.report-link:hover { color: var(--red-strong); }
+.reader-top { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; }
+.report-backdrop { position: fixed; inset: 0; z-index: 90; background: rgba(20, 6, 8, 0.5); }
+.report-dialog {
+  position: fixed; z-index: 91; top: 8vh; left: 50%; transform: translateX(-50%);
+  width: min(34rem, calc(100vw - 2rem)); max-height: 84vh; overflow: auto;
+  margin: 0; background: var(--bg-white);
+}
+.report-dialog form { margin-top: 0.6rem; }
+.report-label { display: block; font-weight: 600; font-size: 0.92rem; margin: 0.7rem 0 0.3rem; }
+.report-field {
+  display: block; width: 100%; font: inherit; font-size: 0.9rem; color: var(--text);
+  background: var(--field); border: 1.5px solid var(--card-border); border-radius: 0.7rem;
+  padding: 0.45rem 0.8rem; resize: vertical;
+}
+input.report-field { border-radius: 999px; }
+.report-field.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.report-field:hover { border-color: var(--red); }
+.report-kind { border: 0; margin: 0; padding: 0; }
+.report-kind legend { padding: 0; }
+.report-kind label { display: flex; align-items: center; gap: 0.5rem; margin: 0.3rem 0; cursor: pointer; }
+.report-kind input { accent-color: var(--red); width: 1.05rem; height: 1.05rem; margin: 0; }
+.settings .hint.report-csam { margin: 0.1rem 0 0 1.55rem; }
+.report-who { margin-top: 0.8rem; padding-top: 0.6rem; border-top: 1px solid var(--card-border); font-size: 0.92rem; }
+.report-who p { margin: 0.2rem 0; }
+.report-who code, .report-identity code { font-size: 0.85em; }
+.report-sent { color: var(--green); font-weight: 600; margin: 0.6rem 0 0; }
+.report-actions { display: flex; justify-content: flex-end; margin-top: 0.9rem; }
+.report-actions .button:disabled { opacity: 0.6; cursor: progress; }
+.report-identity { font-size: 0.9rem; margin: 0.45rem 0; }
+@media (prefers-color-scheme: dark) {
+  .report-backdrop { background: rgba(0, 0, 0, 0.6); }
+}

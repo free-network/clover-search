@@ -31,6 +31,7 @@ use crate::node::Node;
 use crate::pager::page_items;
 use crate::preview;
 use crate::progress::Bar;
+use crate::report_dialog::{ReportButton, ReportDialog, ReportIdentity};
 use crate::rich;
 use crate::settings;
 use crate::suggest::{
@@ -107,6 +108,8 @@ pub fn App() -> Element {
     });
     // Error reports (DESIGN §6 "Error reports"): captured from now, sent once enabled.
     use_hook(|| crate::report::install(engines.node.clone()));
+    // Content reports (DESIGN §14): the dialog, and a Viso sign-in coming back.
+    crate::report_dialog::use_reports(engines.node.clone());
     // The shell's tab shows its own icon unless told ours.
     use_hook(|| to_shell("favicon", "href", FAVICON));
 
@@ -1130,6 +1133,7 @@ pub fn App() -> Element {
                 top_href: link::top_hash(idx_value.as_deref()),
                 on_top: open_top,
             }
+            ReportDialog {}
         }
     }
 }
@@ -1793,6 +1797,15 @@ fn ResultItem(
             (!id.is_empty()).then(|| id.to_owned())
         });
     let graph = contract.map(|c| (link::graph_hash(&c, idx.as_deref()), c));
+    // What a report names: the result's link, else its reader's doc.
+    let report_link = h
+        .link()
+        .filter(|l| clover_index::report::Target::parse(l).is_some())
+        .map(str::to_owned)
+        .or_else(|| {
+            let r = h.meta.as_ref()?.read.as_ref()?;
+            Some(format!("freenet:{}/{}", r.contract, r.item))
+        });
     let read = h.meta.as_ref().and_then(|m| m.read.clone()).map(|r| {
         let href = link::read_hash(&query, &r, idx.as_deref());
         (r, href)
@@ -1889,6 +1902,9 @@ fn ResultItem(
                             },
                             "Graph"
                         }
+                    }
+                    if let Some(link) = report_link {
+                        ReportButton { link }
                     }
                 }
             }
@@ -2018,7 +2034,10 @@ fn Reader(r: ReadRef, query: String, back: String, on_back: EventHandler<MouseEv
     };
     rsx! {
         article { class: "reader",
-            a { "data-freenet-no-intercept": "true", class: "reader-back", href: "{back}", onclick: move |e| on_back.call(e), "← Back to results" }
+            div { class: "reader-top",
+                a { "data-freenet-no-intercept": "true", class: "reader-back", href: "{back}", onclick: move |e| on_back.call(e), "← Back to results" }
+                ReportButton { link: format!("freenet:{}/{}", r.contract, r.item) }
+            }
             {body}
         }
     }
@@ -2396,6 +2415,7 @@ fn Settings(
                     " Send error reports (crashes and their messages, never your searches) to the clover-search developers"
                 }
             }
+            ReportIdentity {}
             div { class: "settings-io",
                 span { class: "hint", "Settings are saved on your Freenet node. " }
                 button { class: "link-button", r#type: "button", onclick: move |e| on_export.call(e), "Export" }
@@ -2583,6 +2603,10 @@ fn Footer(
                     target: "_blank",
                     rel: "noopener noreferrer",
                     "Source on GitHub"
+                }
+                if crate::report_dialog::available() {
+                    " · "
+                    ReportButton { link: String::new(), label: "Report content" }
                 }
             }
             p {
@@ -2899,7 +2923,7 @@ fn set_hash(hash: &str, nsfw: bool) {
 }
 
 /// Tell the node's shell (our parent frame, if any) `{__freenet_shell__, type, field}`.
-fn to_shell(kind: &str, field: &str, value: &str) {
+pub(crate) fn to_shell(kind: &str, field: &str, value: &str) {
     let Some(window) = web_sys::window() else {
         return;
     };

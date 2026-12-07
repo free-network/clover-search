@@ -6,6 +6,7 @@
 // Natively only the tests use the pure modules.
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
+mod content_report;
 mod engine;
 mod graph;
 mod link;
@@ -26,6 +27,8 @@ mod graph_view;
 mod node;
 #[cfg(target_arch = "wasm32")]
 mod report;
+#[cfg(target_arch = "wasm32")]
+mod report_dialog;
 #[cfg(target_arch = "wasm32")]
 mod rich;
 #[cfg(target_arch = "wasm32")]

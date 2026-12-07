@@ -22,6 +22,12 @@ pub const SIDE: &str = "side";
 pub const LLM: &str = "llm";
 /// Send error reports through sentry-relay (DESIGN §6 "Error reports"): `"1"` or `"0"`.
 pub const REPORTS: &str = "reports";
+/// The anonymous content-reporting key's secret, hex (DESIGN §14); made on first use.
+pub const REPORT_KEY: &str = "report-key";
+/// The Viso persona signed in for content reports: `content_report::Viso` as JSON.
+pub const VISO: &str = "viso";
+/// A Viso sign-in under way: `content_report::Pending` as JSON.
+pub const VISO_PENDING: &str = "viso-pending";
 
 /// Earlier generations of the delegate, newest first: (code hash, key), base58. When
 /// the current delegate holds nothing, the UI copies the newest one that holds

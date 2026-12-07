@@ -16,8 +16,9 @@ use freenet_stdlib::client_api::{
     ErrorKind, HostResponse, RequestError, WebApi,
 };
 use freenet_stdlib::prelude::{
-    ApplicationMessage, ContractInstanceId, DelegateContainer, DelegateKey, DelegateWasmAPIVersion,
-    InboundDelegateMsg, OutboundDelegateMsg, Parameters,
+    ApplicationMessage, ContractInstanceId, ContractKey, DelegateContainer, DelegateKey,
+    DelegateWasmAPIVersion, InboundDelegateMsg, OutboundDelegateMsg, Parameters, StateDelta,
+    UpdateData,
 };
 use futures::channel::oneshot;
 use futures::future::{Either, select};
@@ -67,6 +68,7 @@ impl Failure {
 type Reply = oneshot::Sender<Result<Got, Failure>>;
 type StatusFn = Box<dyn Fn(bool)>;
 type SettingReply = oneshot::Sender<Result<SettingResponse, String>>;
+type UpdateReply = oneshot::Sender<Result<(), String>>;
 
 static SETTINGS_KEY: LazyLock<DelegateKey> = LazyLock::new(crate::settings::delegate_key);
 static LEGACY_KEYS: LazyLock<Vec<DelegateKey>> = LazyLock::new(crate::settings::legacy_keys);
@@ -74,6 +76,8 @@ static LEGACY_KEYS: LazyLock<Vec<DelegateKey>> = LazyLock::new(crate::settings::
 #[derive(Default)]
 struct Shared {
     pending: RefCell<HashMap<ContractInstanceId, Vec<Reply>>>,
+    /// UPDATEs waiting for the node's answer.
+    updates: RefCell<HashMap<ContractInstanceId, Vec<UpdateReply>>>,
     /// The connection the callbacks may act for; bumped on every connect.
     current: Cell<u64>,
     /// The current connection failed or closed: reconnect (in the background, and
@@ -117,7 +121,18 @@ impl Shared {
                 }));
             }
         }
+        for (_, replies) in self.updates.borrow_mut().drain() {
+            for reply in replies {
+                let _ = reply.send(Err(reason.to_owned()));
+            }
+        }
         self.fail_settings(reason);
+    }
+
+    fn answer_update(&self, id: &ContractInstanceId, result: Result<(), String>) {
+        for reply in self.updates.borrow_mut().remove(id).unwrap_or_default() {
+            let _ = reply.send(result.clone());
+        }
     }
 
     /// Fail every settings request waiting (and the delegate's registration).
@@ -162,6 +177,9 @@ impl Shared {
                     &instance_id,
                     Err(Failure::transient("not found on the network")),
                 ),
+            Ok(HostResponse::ContractResponse(ContractResponse::UpdateResponse {
+                key, ..
+            })) => self.answer_update(key.id(), Ok(())),
             Ok(HostResponse::DelegateResponse { key, values })
                 if key == *SETTINGS_KEY || LEGACY_KEYS.contains(&key) =>
             {
@@ -186,6 +204,10 @@ impl Shared {
                     key,
                     cause,
                 })) => self.answer(key.id(), Err(Failure::transient(cause.to_string()))),
+                ErrorKind::RequestError(RequestError::ContractError(ContractError::Update {
+                    key,
+                    cause,
+                })) => self.answer_update(key.id(), Err(format!("the node refused it: {cause}"))),
                 // Only settings talk to delegates (a legacy one may be gone).
                 ErrorKind::RequestError(RequestError::DelegateError(d)) => {
                     self.fail_settings(&format!("the node reported: {d}"))
@@ -268,6 +290,38 @@ impl Node {
     /// GET `id`'s state.
     pub async fn get_state(&self, id: ContractInstanceId) -> Result<Vec<u8>, String> {
         Ok(self.request(id, false).await?.state)
+    }
+
+    /// UPDATE `key` with `delta`, once: a report must not be sent twice by a retry.
+    pub async fn update(&self, key: ContractKey, delta: Vec<u8>) -> Result<(), String> {
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut api = self.api.lock().await;
+            self.ensure_connected(&mut api).await?;
+            let id = *key.id();
+            self.shared
+                .updates
+                .borrow_mut()
+                .entry(id)
+                .or_default()
+                .push(tx);
+            let request = ClientRequest::ContractOp(ContractRequest::Update {
+                key,
+                data: UpdateData::Delta(StateDelta::from(delta)),
+            });
+            if let Err(e) = self.send(&mut api, request).await {
+                self.shared.updates.borrow_mut().remove(&id);
+                return Err(e);
+            }
+        }
+        match select(rx, Box::pin(sleep(GET_TIMEOUT_MS))).await {
+            Either::Left((Ok(result), _)) => result,
+            Either::Left((Err(_), _)) => Err("the request was dropped".into()),
+            Either::Right(_) => Err(format!(
+                "no answer from the node within {} s",
+                GET_TIMEOUT_MS / 1000
+            )),
+        }
     }
 
     /// Ask the settings delegate (DESIGN §6 "Settings"), registering it with the node
