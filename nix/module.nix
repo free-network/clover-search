@@ -150,6 +150,24 @@ in
       '';
     };
 
+    admin = {
+      enable = mkEnableOption "the reports admin UI and inbox poll (`clover-search admin`, DESIGN.md §14)";
+      keyFile = mkOption {
+        type = types.str;
+        example = "/etc/clover-search/reports.key";
+        description = ''
+          The reports inbox's secret, from `clover-search keygen`. Read by systemd
+          (LoadCredential=), so it stays root-only and never enters the Nix store.
+          `clover-search reports-address <key>` prints the address the UI is built with.
+        '';
+      };
+      listen = mkOption {
+        type = types.str;
+        default = "127.0.0.1:6565";
+        description = "Where the admin UI listens. It has no login: keep it local and put Cloudflare Access (or similar) in front.";
+      };
+    };
+
     sourcesSearch = {
       schedule = mkOption {
         type = types.str;
@@ -167,8 +185,9 @@ in
   config = mkIf cfg.enable {
     assertions = [{
       assertion = !lib.hasPrefix builtins.storeDir cfg.signingKeyFile
-        && (cfg.environmentFile == null || !lib.hasPrefix builtins.storeDir cfg.environmentFile);
-      message = "services.clover-search: signingKeyFile and environmentFile must not be in the Nix store.";
+        && (cfg.environmentFile == null || !lib.hasPrefix builtins.storeDir cfg.environmentFile)
+        && (!cfg.admin.enable || !lib.hasPrefix builtins.storeDir cfg.admin.keyFile);
+      message = "services.clover-search: signingKeyFile, environmentFile and admin.keyFile must not be in the Nix store.";
     }];
 
     users.users = mkIf (cfg.user == "clover-search") {
@@ -194,6 +213,22 @@ in
         RestartSec = "60s";
       } // lib.optionalAttrs (cfg.environmentFile != null) {
         # DEEPSEEK_API_KEY for the LLM judgments (without it they are off).
+        EnvironmentFile = cfg.environmentFile;
+      };
+    };
+
+    # Reports (DESIGN.md §14): polls the inbox into crawl.sqlite and serves the queue.
+    systemd.services.clover-search-admin = mkIf cfg.admin.enable {
+      description = "clover-search reports admin";
+      wantedBy = [ "multi-user.target" ];
+      after = [ "network.target" ];
+      serviceConfig = common // {
+        LoadCredential = "reports-key:${cfg.admin.keyFile}";
+        ExecStart = cli "admin" "--key %d/reports-key --listen ${cfg.admin.listen} ${nodeFlag}";
+        Restart = "on-failure";
+        RestartSec = "60s";
+      } // lib.optionalAttrs (cfg.environmentFile != null) {
+        # DEEPSEEK_API_KEY for LLM moderation, once it exists.
         EnvironmentFile = cfg.environmentFile;
       };
     };

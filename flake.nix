@@ -96,6 +96,7 @@
                       signingKeyFile = "/etc/clover-search/publisher.key";
                       environmentFile = "/etc/clover-search/env";
                       sentryDsn = "https://k@o1.ingest.sentry.io/1";
+                      admin = { enable = true; keyFile = "/etc/clover-search/reports.key"; };
                     };
                   }
                 ];
@@ -107,6 +108,7 @@
                 "clover-search-seed.service"
                 "clover-search-sources.service"
                 "clover-search-sources.timer"
+                "clover-search-admin.service"
               ];
               copy = n: "cp ${sys.config.systemd.units.${n}.unit}/${n} $out/${n}\n";
             in
@@ -120,6 +122,8 @@
               grep -q 'ExecStart=.*seed --grace 1d --refresh 10m' $out/clover-search-seed.service
               ! grep -q 'republish' $out/clover-search-publish.service
               grep -q 'SENTRY_DSN=https://k@o1.ingest.sentry.io/1' $out/clover-search-crawl.service
+              grep -q 'ExecStart=.*admin --key %d/reports-key --listen 127.0.0.1:6565' $out/clover-search-admin.service
+              grep -q 'LoadCredential=reports-key:/etc/clover-search/reports.key' $out/clover-search-admin.service
             '';
         };
 
