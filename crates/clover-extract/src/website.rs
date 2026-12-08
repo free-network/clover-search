@@ -414,11 +414,95 @@ fn page(
     let description = description.unwrap_or_default();
     let text = normalize(&format!("{description} {body}"));
     let mut d = doc(contract_id, path, title, text, noindex);
+    d.ts = date_of(&html);
     // A redirect page is an alias of its target: found by its own title, it links there.
     if let Some(link) = refresh.and_then(|t| redirect_link(contract_id, path, &t)) {
         d.link = link;
     }
     (d, description)
+}
+
+/// When a page says it was published (Unix ms): `article:published_time` /
+/// `og:published_time`, JSON-LD `datePublished` (also inside `@graph` and arrays),
+/// `itemprop="datePublished"`, `<time datetime>` inside `<article>`, then
+/// `<meta name="date">`, `DC.date` (`.issued`, `.created`) and `dcterms.created` /
+/// `.issued` / `.date`. Dates are parsed like feed dates ([`crate::feed::parse_date`]).
+pub fn page_date(html: &str) -> Option<u64> {
+    date_of(&Html::parse_document(html))
+}
+
+fn date_of(html: &Html) -> Option<u64> {
+    use crate::feed::parse_date_ms;
+    let (mut og, mut ld, mut itemprop, mut time, mut meta) = (None, None, None, None, None);
+    for node in html.tree.root().descendants() {
+        let Node::Element(el) = node.value() else {
+            continue;
+        };
+        match el.name() {
+            "meta" => {
+                let key = el
+                    .attr("property")
+                    .or_else(|| el.attr("name"))
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let content = el.attr("content").unwrap_or_default();
+                match key.as_str() {
+                    "article:published_time" | "og:published_time" if og.is_none() => {
+                        og = parse_date_ms(content)
+                    }
+                    "date" | "dc.date" | "dc.date.issued" | "dc.date.created" | "dcterms.created"
+                    | "dcterms.issued" | "dcterms.date"
+                        if meta.is_none() =>
+                    {
+                        meta = parse_date_ms(content)
+                    }
+                    _ => {}
+                }
+            }
+            "script"
+                if ld.is_none()
+                    && el
+                        .attr("type")
+                        .is_some_and(|t| t.trim().eq_ignore_ascii_case("application/ld+json")) =>
+            {
+                let text: String = ElementRef::wrap(node).unwrap().text().collect();
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                    ld = json_date_published(&v, 0).and_then(parse_date_ms);
+                }
+            }
+            "time"
+                if time.is_none()
+                    && node.ancestors().any(|a| {
+                        a.value().as_element().is_some_and(|e| e.name() == "article")
+                    }) =>
+            {
+                time = el.attr("datetime").and_then(parse_date_ms);
+            }
+            _ => {}
+        }
+        if itemprop.is_none() && el.attr("itemprop") == Some("datePublished") {
+            itemprop = el
+                .attr("content")
+                .or_else(|| el.attr("datetime"))
+                .and_then(parse_date_ms);
+        }
+    }
+    og.or(ld).or(itemprop).or(time).or(meta)
+}
+
+/// The first `datePublished` string in a JSON-LD value (objects, arrays, `@graph`).
+fn json_date_published(v: &serde_json::Value, depth: usize) -> Option<&str> {
+    if depth > 8 {
+        return None;
+    }
+    match v {
+        serde_json::Value::Object(m) => m
+            .get("datePublished")
+            .and_then(|d| d.as_str())
+            .or_else(|| m.values().find_map(|c| json_date_published(c, depth + 1))),
+        serde_json::Value::Array(a) => a.iter().find_map(|c| json_date_published(c, depth + 1)),
+        _ => None,
+    }
 }
 
 /// The URL of a `<meta http-equiv="refresh" content="0; url=…">`.
@@ -610,6 +694,55 @@ pub mod tests {
     const FREENET_ORG: &str = "E4m5WbaC4cdbpDjL82WfYUnrM9iMnfaaN8Tsn7UHPMjZ";
     const BLOG: &str = "CaK7kGohya2cLhoXQTLgBsrjDVLZKszD6ktexjRSaXCf";
     const ATLAS: &str = "771DvtPMwt2PumPyrFvsz7fpvU1gogcmb5qtS1yYEEH9";
+
+    #[test]
+    fn page_dates() {
+        let d = |h: &str| page_date(h);
+        // 2024-03-05T10:15:00Z
+        const T: u64 = 1709633700000;
+        assert_eq!(
+            d(r#"<meta property="article:published_time" content="2024-03-05T10:15:00+00:00">"#),
+            Some(T)
+        );
+        assert_eq!(
+            d(r#"<meta property="og:published_time" content="2024-03-05T11:15:00+01:00">"#),
+            Some(T)
+        );
+        assert_eq!(
+            d(r#"<script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"WebSite"},{"@type":"BlogPosting","datePublished":"2024-03-05T10:15:00Z"}]}</script>"#),
+            Some(T)
+        );
+        assert_eq!(
+            d(r#"<script type="application/ld+json">[{"@type":"Article","datePublished":"2024-03-05T10:15:00Z"}]</script>"#),
+            Some(T)
+        );
+        assert_eq!(
+            d(r#"<span itemprop="datePublished" content="2024-03-05T10:15:00Z"></span>"#),
+            Some(T)
+        );
+        assert_eq!(
+            d(r#"<article><h1>X</h1><time datetime="2024-03-05T10:15:00Z">5 March</time></article>"#),
+            Some(T)
+        );
+        // A <time> outside an article is not the page's date.
+        assert_eq!(d(r#"<footer><time datetime="2024-03-05T10:15:00Z"></time></footer>"#), None);
+        assert_eq!(d(r#"<meta name="DC.date" content="2024-03-05">"#), Some(1709596800000));
+        assert_eq!(d(r#"<meta name="dcterms.created" content="2024-03-05">"#), Some(1709596800000));
+        assert_eq!(d(r#"<meta name="date" content="2024-03-05T10:15:00Z">"#), Some(T));
+        // article:published_time wins over a later <meta name="date">.
+        assert_eq!(
+            d(r#"<meta name="date" content="2020-01-01"><meta property="article:published_time" content="2024-03-05T10:15:00Z">"#),
+            Some(T)
+        );
+        assert_eq!(d("<p>no date</p>"), None);
+
+        let state = container(&[(
+            "post.html",
+            r#"<html><head><title>P</title><meta property="article:published_time" content="2024-03-05T10:15:00Z"></head><body>x</body></html>"#.into(),
+        )]);
+        let out = extract(OWN, &state, None).unwrap();
+        assert_eq!(out.docs[0].ts, Some(T));
+    }
 
     #[test]
     fn redirect_pages_link_to_their_target() {
