@@ -240,7 +240,7 @@ pub struct Node {
     registered: Cell<u64>,
 }
 
-impl Fetch for Rc<Node> {
+impl Fetch for Node {
     async fn get(&self, _name: &str, id: ContractInstanceId) -> Result<Vec<u8>, String> {
         Ok(self.request(id, false).await?.state)
     }

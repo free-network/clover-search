@@ -49,6 +49,14 @@ pub trait Fetch {
     ) -> impl Future<Output = Result<Vec<u8>, String>>;
 }
 
+/// A shared transport fetches as the transport does (each app implements
+/// [`Fetch`] for its own node client and hands the engine an `Rc` of it).
+impl<T: Fetch> Fetch for Rc<T> {
+    fn get(&self, name: &str, id: ContractInstanceId) -> impl Future<Output = Result<Vec<u8>, String>> {
+        (**self).get(name, id)
+    }
+}
+
 /// The round trip a search is waiting on, with the number of chunks in it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {

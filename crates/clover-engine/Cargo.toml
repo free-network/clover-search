@@ -1,0 +1,22 @@
+[package]
+name = "clover-engine"
+edition.workspace = true
+version.workspace = true
+license = "MIT OR Apache-2.0"
+description = "clover-search's query path in the browser (DESIGN §6): verified shards, ranking, multi-index merge; shared by clover-ui and the search SDK"
+
+# Must not depend on clover-crawl (AGPL-3.0): this crate is MIT OR Apache-2.0.
+[dependencies]
+clover-index.workspace = true
+bs58 = "0.5"
+ed25519-dalek = { version = "2.1", default-features = false, features = ["std"] }
+freenet-stdlib = "0.12.2"
+futures = "0.3.31"
+serde.workspace = true
+serde_json = "1"
+# State parsing and signature check only (no `publisher`); version pinned by Cargo.lock.
+signed-shard-contract = { git = "https://github.com/free-network/freenet-shared", default-features = false }
+
+[dev-dependencies]
+clover-index = { workspace = true, features = ["build"] }
+futures = { version = "0.3.31", features = ["executor"] }

@@ -8,6 +8,8 @@ description = "clover-search's search UI: a Dioxus web app served from Freenet"
 # Must not depend on clover-crawl (AGPL-3.0): this crate is MIT OR Apache-2.0.
 [dependencies]
 clover-index.workspace = true
+# The query path (engine, shards, trust list, links), shared with the search SDK.
+clover-engine.workspace = true
 bs58 = "0.5"
 ed25519-dalek = { version = "2.1", default-features = false, features = ["std"] }
 freenet-stdlib = "0.12.2"

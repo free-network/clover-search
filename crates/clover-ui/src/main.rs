@@ -7,17 +7,15 @@
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
 mod content_report;
-mod engine;
+// The query path lives in clover-engine (shared with the search SDK); these keep
+// the `crate::engine::…` paths the app uses.
+#[cfg_attr(not(target_arch = "wasm32"), allow(unused_imports))]
+use clover_engine::{engine, link, multi, progress, trust};
 mod graph;
-mod link;
-mod multi;
 mod pager;
 mod preview;
-mod progress;
 mod settings;
-mod shard;
 mod suggest;
-mod trust;
 
 #[cfg(target_arch = "wasm32")]
 mod app;

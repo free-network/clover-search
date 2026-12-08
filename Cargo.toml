@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/clover-index", "crates/clover-settings", "crates/clover-crawl", "crates/clover-render", "crates/clover-extract", "crates/clover", "crates/clover-ui"]
+members = ["crates/clover-index", "crates/clover-settings", "crates/clover-crawl", "crates/clover-render", "crates/clover-extract", "crates/clover", "crates/clover-ui", "crates/clover-engine"]
 
 [workspace.package]
 edition = "2024"
@@ -8,6 +8,7 @@ version = "0.1.0"
 
 [workspace.dependencies]
 clover-index = { path = "crates/clover-index" }
+clover-engine = { path = "crates/clover-engine" }
 clover-crawl = { path = "crates/clover-crawl" }
 clover-render = { path = "crates/clover-render" }
 clover-extract = { path = "crates/clover-extract" }

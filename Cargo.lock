@@ -1201,6 +1201,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "clover-engine"
+version = "0.1.0"
+dependencies = [
+ "bs58",
+ "clover-index",
+ "ed25519-dalek 2.2.0",
+ "freenet-stdlib 0.12.2",
+ "futures",
+ "serde",
+ "serde_json",
+ "signed-shard-contract",
+]
+
+[[package]]
 name = "clover-extract"
 version = "0.1.0"
 dependencies = [
@@ -1315,6 +1329,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "clover-search-sdk"
+version = "0.1.0"
+dependencies = [
+ "bs58",
+ "clover-engine",
+ "clover-index",
+ "ed25519-dalek 2.2.0",
+ "freenet-stdlib 0.12.2",
+ "futures",
+ "js-sys",
+ "serde_json",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+]
+
+[[package]]
 name = "clover-settings"
 version = "0.1.0"
 dependencies = [
@@ -1329,6 +1360,7 @@ version = "0.1.0"
 dependencies = [
  "blurhash",
  "bs58",
+ "clover-engine",
  "clover-extract",
  "clover-index",
  "clover-settings",
