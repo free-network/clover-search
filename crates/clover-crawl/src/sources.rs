@@ -792,7 +792,9 @@ mod tests {
         let ids = store.assign_doc_ids(site, &["index.html".into()]).unwrap();
         {
             let mut w = index.writer().unwrap();
-            index.upsert(&w, ids[0], site, &doc, &[], &[], None).unwrap();
+            index
+                .upsert(&w, ids[0], site, &doc, &[], &[], None)
+                .unwrap();
             w.commit().unwrap();
         }
         store.record_ok(site, 0, 0).unwrap();

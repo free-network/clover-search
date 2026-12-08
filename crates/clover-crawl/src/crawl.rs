@@ -419,7 +419,9 @@ pub(crate) async fn crawl_with<F: Fetcher>(
         {
             wait_for_node(fetcher, &cause).await?;
         }
-        if outage.is_none() && Instant::now() >= next_refresh {
+        // Fetches in flight hold the node's connection slots and progress only when this
+        // loop polls them, so the refresh (which needs a slot) waits until they drained.
+        if outage.is_none() && in_flight.is_empty() && Instant::now() >= next_refresh {
             let store: &Store = c.store;
             through_outages(fetcher, move || seed_from_node(store, fetcher)).await?;
             next_refresh = Instant::now() + NODE_CACHE_REFRESH;
@@ -428,8 +430,9 @@ pub(crate) async fn crawl_with<F: Fetcher>(
             c.redo_rendered(unix_now())?;
             next_render_check = Instant::now() + RENDER_CHECK;
         }
+        let refresh_due = Instant::now() >= next_refresh;
         let free = opts.concurrency - in_flight.len();
-        if outage.is_none() && free > 0 && budget_left(started) {
+        if outage.is_none() && !refresh_due && free > 0 && budget_left(started) {
             for due in c.store.due(unix_now(), free + busy.len())? {
                 if in_flight.len() == opts.concurrency || !budget_left(started) {
                     break;
@@ -1913,6 +1916,10 @@ mod tests {
         /// Calls that still succeed before the outage of `down_for` starts.
         up_for: std::cell::Cell<usize>,
         probes: std::cell::Cell<usize>,
+        /// How long each GET takes; GETs in progress are counted in `pending`.
+        get_delay: Duration,
+        pending: std::cell::Cell<usize>,
+        refreshes: std::cell::Cell<usize>,
     }
 
     impl FakeNode {
@@ -1938,6 +1945,11 @@ mod tests {
         async fn get(&self, id: &str, with_code: bool) -> Result<Option<Fetched>> {
             self.down()?;
             self.calls.borrow_mut().push((id.to_string(), with_code));
+            if !self.get_delay.is_zero() {
+                self.pending.set(self.pending.get() + 1);
+                tokio::time::sleep(self.get_delay).await;
+                self.pending.set(self.pending.get() - 1);
+            }
             match self.states.get(id) {
                 None => bail!("connection reset"),
                 Some(None) => Ok(None),
@@ -1958,6 +1970,13 @@ mod tests {
 
         async fn hosted(&self) -> Result<Vec<String>> {
             self.down()?;
+            // A real node's GETs in flight hold its connection slots: asking now deadlocks.
+            assert_eq!(
+                self.pending.get(),
+                0,
+                "node cache refreshed with GETs in flight"
+            );
+            self.refreshes.set(self.refreshes.get() + 1);
             Ok(self.hosted.clone())
         }
 
@@ -2085,6 +2104,19 @@ mod tests {
                 .await
                 .unwrap()
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn node_cache_refresh_waits_for_fetches_in_flight() {
+        let mut e = env();
+        let mut node = fake_node();
+        node.get_delay = Duration::from_secs(60);
+        for n in 1..=100 {
+            e.store.add_seed(&id(n)).unwrap();
+            node.states.insert(id(n), Some(Vec::new()));
+        }
+        e.crawl(&node).await;
+        assert!(node.refreshes.get() >= 2, "{}", node.refreshes.get());
     }
 
     #[tokio::test]

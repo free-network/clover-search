@@ -251,7 +251,15 @@ pub(crate) fn add_doc(c: &Crawl, contract: &str, item_key: &str, text: &str) -> 
     let index = TextIndex::open(&c.index()).unwrap();
     let mut w = index.writer().unwrap();
     index
-        .upsert(&w, id, contract, &doc(item_key, "", text, None), &[], &[], None)
+        .upsert(
+            &w,
+            id,
+            contract,
+            &doc(item_key, "", text, None),
+            &[],
+            &[],
+            None,
+        )
         .unwrap();
     w.commit().unwrap();
     id as u32
