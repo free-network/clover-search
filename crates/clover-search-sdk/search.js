@@ -43,7 +43,8 @@ export function load() {
 /**
  * Searches Freenet. Resolves to `{ query, page, pages, total, totalExact,
  * approximate, words, hits }`; each hit is `{ title, link, href, external,
- * kind, ts, author, snippet: [{ text, match }], contract }`. `link` is the
+ * kind, ts, author, snippet: [{ text, match }], contract, contractKind }`.
+ * `contract` is the contract the doc lives in (a social post's feed). `link` is the
  * doc's own (`freenet:…` or a web URL); `href` is where it opens.
  */
 export async function search(query, { page = 1 } = {}) {

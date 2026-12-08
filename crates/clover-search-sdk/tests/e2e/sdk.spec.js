@@ -97,7 +97,12 @@ test('types keeps only results of those types', async ({ page }) => {
   }));
   expect(kinds.query).toBe('freenet type:freebird type:river');
   expect(kinds.hits.length).toBeGreaterThan(0);
-  for (const hit of kinds.hits) expect(hit.kind).not.toBe('page'); // no website pages
+  for (const hit of kinds.hits) {
+    expect(hit.kind).not.toBe('page'); // no website pages
+    // where the post lives, not the app site its link opens
+    expect(hit.contractKind).toMatch(/^(freebird|river)-/);
+    expect(hit.link).not.toContain(hit.contract);
+  }
 });
 
 /** A <clover-search> with results for `query` (only `types`, if given), in the UI's sandboxed page. */

@@ -86,7 +86,9 @@ const words = await complete("freen");   // ["freenet", …]</code></pre>
   <tr><td><code>hits[].href</code>, <code>external</code></td><td>Where it opens: a path on the node, or a web URL (<code>external</code>).</td></tr>
   <tr><td><code>hits[].kind</code>, <code>ts</code>, <code>author</code></td><td>What it is (<code>page</code>, <code>peep</code>, <code>room</code>, …), when (Unix ms), by whom.</td></tr>
   <tr><td><code>hits[].snippet</code></td><td><code>[{text, match}]</code> runs: mark up the matches yourself (never as HTML).</td></tr>
-  <tr><td><code>hits[].contract</code></td><td>The contract the doc is in.</td></tr>
+  <tr><td><code>hits[].contract</code>, <code>contractKind</code></td><td>The contract the doc lives in (for a
+    social post its feed, not the app site its link opens) and what kind of contract it is
+    (<code>website</code>, <code>freebird-feed</code>, <code>river-room</code>, …; <code>null</code> if the index doesn't say).</td></tr>
 </table>
 
 <h2>4. Style it</h2>

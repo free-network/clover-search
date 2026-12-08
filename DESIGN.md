@@ -1112,7 +1112,9 @@ or calls the API: `import { search, complete } from "/v1/contract/web/<UI contra
   only, retried like the UI's.
 * **What it returns.** `search(query, {page})` → `{query, page, pages, total,
   totalExact, approximate, words, hits}`; a hit is `{title, link, href, external,
-  kind, ts, author, snippet: [{text, match}], contract}`. `link` is the doc's
+  kind, ts, author, snippet: [{text, match}], contract, contractKind}`: `contract`
+  is where the doc lives (its `ReadRef`, so a social post's feed rather than the
+  app site its link opens; the link's contract without one). `link` is the doc's
   own (`freenet:…` or a web URL), `href` where it opens (a node path, or the web
   URL). Snippets come as runs, never markup.
 * **`<clover-search>`** draws a search form and results in a shadow root, with
