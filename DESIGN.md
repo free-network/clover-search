@@ -1866,8 +1866,8 @@ through `/search.js` in the UI's web container (§6 "Search SDK"): `search()`,
 `complete()` and a `<clover-search>` element over a small wasm module, with a
 permanent Playwright test. The query path moved from `clover-ui` into `clover-engine`,
 shared by both (the UI keeps its `crate::engine::…` paths through re-exports), and
-`deploy.toml`'s post-build step became `scripts/post-build.sh` (the SDK build, then the
-Sentry debug files as before).
+`deploy.toml`'s post-build step became `scripts/post-build.sh` (the Sentry debug files as
+before, then the SDK build).
 
 
 ## 12. Index v6 (as implemented, user decision 2026-11-30)
