@@ -10,7 +10,7 @@ use crate::calliope::{self, CalliopeKind};
 use crate::freebird::{self, FreebirdKind};
 use crate::pixie::{self, PixieKind};
 use crate::radica::{self, RadicaKind};
-use crate::{asocial, atlas, delta, freenames, river, website};
+use crate::{asocial, atlas, delta, feed, freenames, river, website};
 
 /// The app a code hash is attributed to (the crawler's app map, from `app_code`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +44,8 @@ pub enum Kind {
     RiverRoom,
     AtlasIndex,
     DeltaSite,
+    /// A bare state that is an RSS / Atom / JSON feed ([`feed::is_feed`]).
+    Feed,
     Unknown,
 }
 
@@ -53,7 +55,7 @@ pub use crate::kinds::*;
 /// when classification changes (a new kind, a new known code hash, a changed rule): every
 /// processed contract is then re-classified and re-extracted from its stored state and
 /// parameters, with no network GET (DESIGN.md §3, "Processor versions").
-pub const CLASSIFY_VERSION: u32 = 7;
+pub const CLASSIFY_VERSION: u32 = 8;
 
 // One version per extractor kind, below. Each covers the extractor module and its part of
 // `Crawler::extract` / `Crawler::apply` (crawl.rs); `extract/links.rs` and the link
@@ -111,11 +113,13 @@ pub const RIVER_ROOM_VERSION: u32 = 1;
 pub const ATLAS_INDEX_VERSION: u32 = 1;
 /// `delta::extract_site`. Bump when this extractor's output changes.
 pub const DELTA_SITE_VERSION: u32 = 1;
+/// `extract/feed.rs`. Bump when this extractor's output changes.
+pub const FEED_VERSION: u32 = 1;
 /// `extract/unknown.rs`. Bump when this extractor's output changes.
 pub const UNKNOWN_VERSION: u32 = 1;
 
 /// Every kind's stored name.
-pub const KIND_NAMES: [&str; 24] = [
+pub const KIND_NAMES: [&str; 25] = [
     RIVER_POINTER,
     ATLAS_POINTER,
     DELTA_POINTER,
@@ -139,6 +143,7 @@ pub const KIND_NAMES: [&str; 24] = [
     RIVER_ROOM,
     ATLAS_INDEX,
     DELTA_SITE,
+    FEED,
     UNKNOWN,
 ];
 
@@ -168,6 +173,7 @@ pub fn extractor_version(kind: &str) -> Result<u32> {
         RIVER_ROOM => RIVER_ROOM_VERSION,
         ATLAS_INDEX => ATLAS_INDEX_VERSION,
         DELTA_SITE => DELTA_SITE_VERSION,
+        FEED => FEED_VERSION,
         UNKNOWN => UNKNOWN_VERSION,
         other => bail!("unknown contract kind {other:?}"),
     })
@@ -221,6 +227,7 @@ impl Kind {
             Kind::RiverRoom => RIVER_ROOM,
             Kind::AtlasIndex => ATLAS_INDEX,
             Kind::DeltaSite => DELTA_SITE,
+            Kind::Feed => FEED,
             Kind::Unknown => UNKNOWN,
         }
     }
@@ -323,6 +330,10 @@ pub fn classify(
     if website::is_webapp(state) {
         return Ok(Kind::Website);
     }
+    // A feed published as a bare state; before the app map, which only knows app code.
+    if feed::is_feed(state) {
+        return Ok(Kind::Feed);
+    }
     Ok(match app()? {
         Some(App { site_id, label }) => Kind::AppOwned { site_id, label },
         None => Kind::Unknown,
@@ -366,6 +377,10 @@ mod tests {
         let mut web = 0u64.to_be_bytes().to_vec();
         web.extend_from_slice(&0u64.to_be_bytes());
         assert_eq!(c("X", "X", &web), Kind::Website);
+        let rss = b"<?xml version=\"1.0\"?><rss version=\"2.0\"><channel></channel></rss>";
+        assert_eq!(c("X", "X", rss), Kind::Feed);
+        // Known code hashes and the web container layout come first.
+        assert_eq!(c("X", "SITE", rss), Kind::DeltaSite);
 
         assert_eq!(c(river::ROOM_POINTER_ID, "X", b""), Kind::RiverPointer);
         assert_eq!(c(atlas::INDEX_POINTER_ID, "X", b""), Kind::AtlasPointer);

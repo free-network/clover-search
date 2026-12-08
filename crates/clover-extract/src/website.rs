@@ -450,8 +450,8 @@ fn date_of(html: &Html) -> Option<u64> {
                     "article:published_time" | "og:published_time" if og.is_none() => {
                         og = parse_date_ms(content)
                     }
-                    "date" | "dc.date" | "dc.date.issued" | "dc.date.created" | "dcterms.created"
-                    | "dcterms.issued" | "dcterms.date"
+                    "date" | "dc.date" | "dc.date.issued" | "dc.date.created"
+                    | "dcterms.created" | "dcterms.issued" | "dcterms.date"
                         if meta.is_none() =>
                     {
                         meta = parse_date_ms(content)
@@ -473,7 +473,9 @@ fn date_of(html: &Html) -> Option<u64> {
             "time"
                 if time.is_none()
                     && node.ancestors().any(|a| {
-                        a.value().as_element().is_some_and(|e| e.name() == "article")
+                        a.value()
+                            .as_element()
+                            .is_some_and(|e| e.name() == "article")
                     }) =>
             {
                 time = el.attr("datetime").and_then(parse_date_ms);
@@ -709,11 +711,15 @@ pub mod tests {
             Some(T)
         );
         assert_eq!(
-            d(r#"<script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"WebSite"},{"@type":"BlogPosting","datePublished":"2024-03-05T10:15:00Z"}]}</script>"#),
+            d(
+                r#"<script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"WebSite"},{"@type":"BlogPosting","datePublished":"2024-03-05T10:15:00Z"}]}</script>"#
+            ),
             Some(T)
         );
         assert_eq!(
-            d(r#"<script type="application/ld+json">[{"@type":"Article","datePublished":"2024-03-05T10:15:00Z"}]</script>"#),
+            d(
+                r#"<script type="application/ld+json">[{"@type":"Article","datePublished":"2024-03-05T10:15:00Z"}]</script>"#
+            ),
             Some(T)
         );
         assert_eq!(
@@ -721,17 +727,33 @@ pub mod tests {
             Some(T)
         );
         assert_eq!(
-            d(r#"<article><h1>X</h1><time datetime="2024-03-05T10:15:00Z">5 March</time></article>"#),
+            d(
+                r#"<article><h1>X</h1><time datetime="2024-03-05T10:15:00Z">5 March</time></article>"#
+            ),
             Some(T)
         );
         // A <time> outside an article is not the page's date.
-        assert_eq!(d(r#"<footer><time datetime="2024-03-05T10:15:00Z"></time></footer>"#), None);
-        assert_eq!(d(r#"<meta name="DC.date" content="2024-03-05">"#), Some(1709596800000));
-        assert_eq!(d(r#"<meta name="dcterms.created" content="2024-03-05">"#), Some(1709596800000));
-        assert_eq!(d(r#"<meta name="date" content="2024-03-05T10:15:00Z">"#), Some(T));
+        assert_eq!(
+            d(r#"<footer><time datetime="2024-03-05T10:15:00Z"></time></footer>"#),
+            None
+        );
+        assert_eq!(
+            d(r#"<meta name="DC.date" content="2024-03-05">"#),
+            Some(1709596800000)
+        );
+        assert_eq!(
+            d(r#"<meta name="dcterms.created" content="2024-03-05">"#),
+            Some(1709596800000)
+        );
+        assert_eq!(
+            d(r#"<meta name="date" content="2024-03-05T10:15:00Z">"#),
+            Some(T)
+        );
         // article:published_time wins over a later <meta name="date">.
         assert_eq!(
-            d(r#"<meta name="date" content="2020-01-01"><meta property="article:published_time" content="2024-03-05T10:15:00Z">"#),
+            d(
+                r#"<meta name="date" content="2020-01-01"><meta property="article:published_time" content="2024-03-05T10:15:00Z">"#
+            ),
             Some(T)
         );
         assert_eq!(d("<p>no date</p>"), None);

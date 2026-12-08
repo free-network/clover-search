@@ -114,7 +114,11 @@ pub fn discover(index_html: &str) -> Vec<String> {
         {
             continue;
         }
-        let ty = el.attr("type").unwrap_or_default().trim().to_ascii_lowercase();
+        let ty = el
+            .attr("type")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
         let feed_type = matches!(
             ty.as_str(),
             "application/rss+xml"
@@ -198,7 +202,11 @@ fn item(e: &model::Entry, base: &str, feed_author: Option<&str>) -> FeedItem {
         .map(|l| resolve(base, &l.href))
         .unwrap_or_default();
     // Content links resolve against the entry's own link, if it is absolute.
-    let content_base = if has_scheme(&link) { link.as_str() } else { base };
+    let content_base = if has_scheme(&link) {
+        link.as_str()
+    } else {
+        base
+    };
     let text = match (&e.content, &e.summary) {
         (Some(c), _) if c.body.as_deref().is_some_and(|b| !b.trim().is_empty()) => {
             let body = c.body.as_deref().unwrap_or_default();
@@ -238,7 +246,11 @@ fn item(e: &model::Entry, base: &str, feed_author: Option<&str>) -> FeedItem {
             attachments.push(url);
         }
     };
-    for l in e.links.iter().filter(|l| l.rel.as_deref() == Some("enclosure")) {
+    for l in e
+        .links
+        .iter()
+        .filter(|l| l.rel.as_deref() == Some("enclosure"))
+    {
         attach(&l.href);
     }
     for m in &e.media {
@@ -480,7 +492,13 @@ fn render(node: NodeRef, out: &mut String, base: &str, list_depth: usize) {
                     }
                     let quoted: Vec<String> = tidy(&inner)
                         .lines()
-                        .map(|l| if l.is_empty() { ">".into() } else { format!("> {l}") })
+                        .map(|l| {
+                            if l.is_empty() {
+                                ">".into()
+                            } else {
+                                format!("> {l}")
+                            }
+                        })
                         .collect();
                     out.push_str(&quoted.join("\n"));
                     block(out);
@@ -512,10 +530,9 @@ fn render(node: NodeRef, out: &mut String, base: &str, list_depth: usize) {
                         render(c, &mut inner, base, list_depth);
                     }
                     let inner = inner.trim().to_owned();
-                    let href = el
-                        .attr("href")
-                        .map(str::trim)
-                        .filter(|h| !h.is_empty() && !h.to_ascii_lowercase().starts_with("javascript:"));
+                    let href = el.attr("href").map(str::trim).filter(|h| {
+                        !h.is_empty() && !h.to_ascii_lowercase().starts_with("javascript:")
+                    });
                     match href {
                         Some(h) if !inner.is_empty() => {
                             push_inline(out, &format!("[{inner}](<{}>)", resolve(base, h)))
@@ -603,7 +620,10 @@ fn collapse(s: &str) -> String {
 fn escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
-        if matches!(c, '\\' | '*' | '_' | '[' | ']' | '`' | '<' | '>' | '#' | '|' | '~') {
+        if matches!(
+            c,
+            '\\' | '*' | '_' | '[' | ']' | '`' | '<' | '>' | '#' | '|' | '~'
+        ) {
             out.push('\\');
         }
         out.push(c);
@@ -777,41 +797,157 @@ const ZONES: &[(&str, &str)] = &[
 /// Month names (lowercase, no trailing dot) in en/de/fr/es/it/nl/pl/pt, by number.
 const MONTHS: &[(&str, u32)] = &[
     // en
-    ("jan", 1), ("january", 1), ("feb", 2), ("february", 2), ("mar", 3), ("march", 3),
-    ("apr", 4), ("april", 4), ("may", 5), ("jun", 6), ("june", 6), ("jul", 7), ("july", 7),
-    ("aug", 8), ("august", 8), ("sep", 9), ("sept", 9), ("september", 9), ("oct", 10),
-    ("october", 10), ("nov", 11), ("november", 11), ("dec", 12), ("december", 12),
+    ("jan", 1),
+    ("january", 1),
+    ("feb", 2),
+    ("february", 2),
+    ("mar", 3),
+    ("march", 3),
+    ("apr", 4),
+    ("april", 4),
+    ("may", 5),
+    ("jun", 6),
+    ("june", 6),
+    ("jul", 7),
+    ("july", 7),
+    ("aug", 8),
+    ("august", 8),
+    ("sep", 9),
+    ("sept", 9),
+    ("september", 9),
+    ("oct", 10),
+    ("october", 10),
+    ("nov", 11),
+    ("november", 11),
+    ("dec", 12),
+    ("december", 12),
     // de
-    ("januar", 1), ("jänner", 1), ("jän", 1), ("februar", 2), ("märz", 3), ("maerz", 3),
-    ("mär", 3), ("mai", 5), ("juni", 6), ("juli", 7), ("oktober", 10), ("okt", 10),
-    ("dezember", 12), ("dez", 12),
+    ("januar", 1),
+    ("jänner", 1),
+    ("jän", 1),
+    ("februar", 2),
+    ("märz", 3),
+    ("maerz", 3),
+    ("mär", 3),
+    ("mai", 5),
+    ("juni", 6),
+    ("juli", 7),
+    ("oktober", 10),
+    ("okt", 10),
+    ("dezember", 12),
+    ("dez", 12),
     // fr
-    ("janvier", 1), ("janv", 1), ("février", 2), ("fevrier", 2), ("févr", 2), ("fevr", 2),
-    ("fév", 2), ("mars", 3), ("avril", 4), ("avr", 4), ("juin", 6), ("juillet", 7),
-    ("juil", 7), ("août", 8), ("aout", 8), ("septembre", 9), ("octobre", 10),
-    ("novembre", 11), ("décembre", 12), ("decembre", 12), ("déc", 12),
+    ("janvier", 1),
+    ("janv", 1),
+    ("février", 2),
+    ("fevrier", 2),
+    ("févr", 2),
+    ("fevr", 2),
+    ("fév", 2),
+    ("mars", 3),
+    ("avril", 4),
+    ("avr", 4),
+    ("juin", 6),
+    ("juillet", 7),
+    ("juil", 7),
+    ("août", 8),
+    ("aout", 8),
+    ("septembre", 9),
+    ("octobre", 10),
+    ("novembre", 11),
+    ("décembre", 12),
+    ("decembre", 12),
+    ("déc", 12),
     // es
-    ("enero", 1), ("ene", 1), ("febrero", 2), ("marzo", 3), ("abril", 4), ("abr", 4),
-    ("mayo", 5), ("junio", 6), ("julio", 7), ("agosto", 8), ("ago", 8), ("septiembre", 9),
-    ("setiembre", 9), ("octubre", 10), ("noviembre", 11), ("diciembre", 12), ("dic", 12),
+    ("enero", 1),
+    ("ene", 1),
+    ("febrero", 2),
+    ("marzo", 3),
+    ("abril", 4),
+    ("abr", 4),
+    ("mayo", 5),
+    ("junio", 6),
+    ("julio", 7),
+    ("agosto", 8),
+    ("ago", 8),
+    ("septiembre", 9),
+    ("setiembre", 9),
+    ("octubre", 10),
+    ("noviembre", 11),
+    ("diciembre", 12),
+    ("dic", 12),
     // it
-    ("gennaio", 1), ("gen", 1), ("febbraio", 2), ("aprile", 4), ("maggio", 5), ("mag", 5),
-    ("giugno", 6), ("giu", 6), ("luglio", 7), ("lug", 7), ("settembre", 9), ("set", 9),
-    ("ottobre", 10), ("ott", 10), ("dicembre", 12),
+    ("gennaio", 1),
+    ("gen", 1),
+    ("febbraio", 2),
+    ("aprile", 4),
+    ("maggio", 5),
+    ("mag", 5),
+    ("giugno", 6),
+    ("giu", 6),
+    ("luglio", 7),
+    ("lug", 7),
+    ("settembre", 9),
+    ("set", 9),
+    ("ottobre", 10),
+    ("ott", 10),
+    ("dicembre", 12),
     // nl
-    ("januari", 1), ("februari", 2), ("maart", 3), ("mrt", 3), ("mei", 5), ("augustus", 8),
+    ("januari", 1),
+    ("februari", 2),
+    ("maart", 3),
+    ("mrt", 3),
+    ("mei", 5),
+    ("augustus", 8),
     // pl (nominative and genitive)
-    ("styczeń", 1), ("stycznia", 1), ("sty", 1), ("luty", 2), ("lutego", 2), ("lut", 2),
-    ("marzec", 3), ("marca", 3), ("kwiecień", 4), ("kwietnia", 4), ("kwi", 4), ("maj", 5),
-    ("maja", 5), ("czerwiec", 6), ("czerwca", 6), ("cze", 6), ("lipiec", 7), ("lipca", 7),
-    ("lip", 7), ("sierpień", 8), ("sierpnia", 8), ("sie", 8), ("wrzesień", 9),
-    ("września", 9), ("wrz", 9), ("październik", 10), ("października", 10), ("paź", 10),
-    ("listopad", 11), ("listopada", 11), ("lis", 11), ("grudzień", 12), ("grudnia", 12),
+    ("styczeń", 1),
+    ("stycznia", 1),
+    ("sty", 1),
+    ("luty", 2),
+    ("lutego", 2),
+    ("lut", 2),
+    ("marzec", 3),
+    ("marca", 3),
+    ("kwiecień", 4),
+    ("kwietnia", 4),
+    ("kwi", 4),
+    ("maj", 5),
+    ("maja", 5),
+    ("czerwiec", 6),
+    ("czerwca", 6),
+    ("cze", 6),
+    ("lipiec", 7),
+    ("lipca", 7),
+    ("lip", 7),
+    ("sierpień", 8),
+    ("sierpnia", 8),
+    ("sie", 8),
+    ("wrzesień", 9),
+    ("września", 9),
+    ("wrz", 9),
+    ("październik", 10),
+    ("października", 10),
+    ("paź", 10),
+    ("listopad", 11),
+    ("listopada", 11),
+    ("lis", 11),
+    ("grudzień", 12),
+    ("grudnia", 12),
     ("gru", 12),
     // pt
-    ("janeiro", 1), ("fevereiro", 2), ("fev", 2), ("março", 3), ("marco", 3), ("maio", 5),
-    ("junho", 6), ("julho", 7), ("setembro", 9), ("outubro", 10), ("out", 10),
-    ("novembro", 11), ("dezembro", 12),
+    ("janeiro", 1),
+    ("fevereiro", 2),
+    ("fev", 2),
+    ("março", 3),
+    ("marco", 3),
+    ("maio", 5),
+    ("junho", 6),
+    ("julho", 7),
+    ("setembro", 9),
+    ("outubro", 10),
+    ("out", 10),
+    ("novembro", 11),
+    ("dezembro", 12),
 ];
 
 const EN_MONTHS: [&str; 12] = [
@@ -833,7 +969,10 @@ fn loose(s: &str) -> Option<DateTime<Utc>> {
             parts.push(EN_MONTHS[m as usize - 1].to_owned());
         } else if let Some(&(_, off)) = ZONES.iter().find(|(n, _)| *n == lower) {
             zone = Some(off.to_owned());
-        } else if tok.starts_with(['+', '-']) && tok.len() >= 5 && tok[1..].chars().all(|c| c.is_ascii_digit() || c == ':') {
+        } else if tok.starts_with(['+', '-'])
+            && tok.len() >= 5
+            && tok[1..].chars().all(|c| c.is_ascii_digit() || c == ':')
+        {
             zone = Some(tok.replace(':', ""));
         } else if tok.chars().any(|c| c.is_ascii_digit()) {
             // "5." (German day), "10h30" (French time).
@@ -865,7 +1004,9 @@ fn loose(s: &str) -> Option<DateTime<Utc>> {
         }
     }
     // Date only: midnight UTC.
-    for f in ["%d %b %Y", "%b %d %Y", "%Y %b %d", "%Y/%m/%d", "%d/%m/%Y", "%d.%m.%Y"] {
+    for f in [
+        "%d %b %Y", "%b %d %Y", "%Y %b %d", "%Y/%m/%d", "%d/%m/%Y", "%d.%m.%Y",
+    ] {
         if let Ok(d) = NaiveDate::parse_from_str(&joined, f) {
             return d.and_hms_opt(0, 0, 0).map(|t| t.and_utc());
         }

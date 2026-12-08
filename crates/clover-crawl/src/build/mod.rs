@@ -421,6 +421,7 @@ fn builtin_app(kind: &str) -> Result<Option<&'static str>> {
         c::PIXIE_IMAGE | c::PIXIE_SEALED | c::PIXIE_ALBUM => "pixie",
         c::ASOCIAL_STORE => "asocial",
         c::DELTA_SITE => "delta",
+        c::FEED => "feed",
         c::FREENAMES_REGISTRY | c::FREENAMES_ZONE => "freenames",
         c::UNKNOWN | c::ATLAS_INDEX | c::RIVER_POINTER | c::ATLAS_POINTER | c::DELTA_POINTER => {
             return Ok(None);

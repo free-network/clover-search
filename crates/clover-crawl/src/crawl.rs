@@ -22,8 +22,8 @@ use crate::extract::freebird::{self, FreebirdKind};
 use crate::extract::pixie::{self, PixieKind};
 use crate::extract::radica::{self, RadicaKind};
 use crate::extract::{
-    Alias, Discovered, Doc, Extracted, asocial, atlas, delta, freenames, generic, links, river,
-    unknown, website,
+    Alias, Discovered, Doc, Extracted, asocial, atlas, delta, feed, freenames, generic, links,
+    river, unknown, website,
 };
 use crate::llm::{self, LLM_VERSION, Llm};
 use crate::node::{Fetched, Node, is_unavailable};
@@ -193,7 +193,7 @@ fn recrawl_interval(kind: &str) -> Result<i64> {
         // Also re-resolved at the start of every run.
         RIVER_POINTER | ATLAS_POINTER | DELTA_POINTER => DAY,
         FREENAMES_REGISTRY | FREENAMES_ZONE | FREEBIRD_FEED | FREEBIRD_DIRECTORY => HOUR,
-        ASOCIAL_STORE | RADICA_FEED | RADICA_LOG | CALLIOPE_BOARD | CALLIOPE_THREAD => HOUR,
+        ASOCIAL_STORE | RADICA_FEED | RADICA_LOG | CALLIOPE_BOARD | CALLIOPE_THREAD | FEED => HOUR,
         other => bail!("unknown contract kind {other:?}"),
     })
 }
@@ -329,6 +329,7 @@ pub(crate) fn extract_pure(
         Kind::Asocial => plain(asocial::extract(id, state, params)),
         Kind::DeltaSite => plain(delta::extract_site(id, code_hash, state)),
         Kind::Website => plain(website::extract(id, state, render)),
+        Kind::Feed => plain(feed::extract(id, state)),
         Kind::Unknown => plain(Ok(unknown::extract(id, state))),
         Kind::AppOwned { site_id, label } => plain(Ok(generic::extract(id, site_id, label, state))),
         Kind::FreenamesRegistry => plain(freenames::extract_registry(state).map(|(ex, _)| ex)),
@@ -1357,6 +1358,7 @@ impl<'a> Crawler<'a> {
             | Kind::Radica(_)
             | Kind::DeltaSite
             | Kind::Website
+            | Kind::Feed
             | Kind::Unknown
             | Kind::AppOwned { .. }
             | Kind::FreenamesRegistry => required(pure, kind)?.plain()?,

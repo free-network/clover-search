@@ -30,8 +30,16 @@ fn wordpress() {
     assert_eq!(
         keys(&f),
         [
-            ("https://garden.example.org/?p=123".into(), Some(1709633700000), Some(Published)),
-            ("https://garden.example.org/?p=122".into(), Some(1709535600000), Some(Published)),
+            (
+                "https://garden.example.org/?p=123".into(),
+                Some(1709633700000),
+                Some(Published)
+            ),
+            (
+                "https://garden.example.org/?p=122".into(),
+                Some(1709535600000),
+                Some(Published)
+            ),
         ]
     );
     let d = &f.items[0].doc;
@@ -89,7 +97,11 @@ fn jekyll_relative_links() {
     let f = parse_fixture("jekyll.xml", Some("https://blog.example.com/feed.xml"));
     assert_eq!(
         keys(&f),
-        [("/2024/02/28/hello".into(), Some(1709078400000), Some(Published))]
+        [(
+            "/2024/02/28/hello".into(),
+            Some(1709078400000),
+            Some(Published)
+        )]
     );
     let i = &f.items[0];
     assert_eq!(f.title, "Hello & Welcome");
@@ -124,7 +136,10 @@ fn mastodon_has_no_title_and_media() {
         d.text,
         r"Look at this \*cat\* [\#cats](<https://mastodon.social/tags/cats>)"
     );
-    assert_eq!(d.attachments, ["https://files.mastodon.social/media/cat.jpg"]);
+    assert_eq!(
+        d.attachments,
+        ["https://files.mastodon.social/media/cat.jpg"]
+    );
     assert_eq!(d.author.as_deref(), None);
 }
 
@@ -133,7 +148,11 @@ fn youtube_media_group() {
     let f = parse_fixture("youtube.xml", None);
     assert_eq!(
         keys(&f),
-        [("yt:video:abc123".into(), Some(1709827206000), Some(Published))]
+        [(
+            "yt:video:abc123".into(),
+            Some(1709827206000),
+            Some(Published)
+        )]
     );
     let i = &f.items[0];
     assert_eq!(i.updated, Some(1709859723000));
@@ -165,7 +184,10 @@ fn substack_quotes_lists_enclosure() {
         d.text,
         "### Intro\n\n> Quote one.\n>\n> Quote two.\n\n1. first\n2. second"
     );
-    assert_eq!(d.attachments, ["https://substackcdn.com/image/fetch/cover.png"]);
+    assert_eq!(
+        d.attachments,
+        ["https://substackcdn.com/image/fetch/cover.png"]
+    );
 }
 
 #[test]
@@ -173,9 +195,16 @@ fn podcast_enclosure_and_est() {
     let f = parse_fixture("podcast.xml", None);
     assert_eq!(
         keys(&f),
-        [("nightradio-ep7".into(), Some(1709895600000), Some(Published))]
+        [(
+            "nightradio-ep7".into(),
+            Some(1709895600000),
+            Some(Published)
+        )]
     );
-    assert_eq!(f.items[0].doc.attachments, ["https://cdn.example.com/ep7.mp3"]);
+    assert_eq!(
+        f.items[0].doc.attachments,
+        ["https://cdn.example.com/ep7.mp3"]
+    );
     assert_eq!(f.items[0].doc.text, "All about owls.");
 }
 
@@ -269,7 +298,9 @@ fn sniffing() {
     assert!(is_feed(
         b"\xef\xbb\xbf  <?xml version=\"1.0\"?>\n<!-- c --><!DOCTYPE rss><?xml-stylesheet href=\"x\"?>\n<rss version=\"2.0\">"
     ));
-    assert!(is_feed(b"<atom:feed xmlns:atom=\"http://www.w3.org/2005/Atom\">"));
+    assert!(is_feed(
+        b"<atom:feed xmlns:atom=\"http://www.w3.org/2005/Atom\">"
+    ));
     assert!(!is_feed(b"<!DOCTYPE html><html><head><title>x</title>"));
     assert!(!is_feed(b"{\"version\": 1, \"items\": []}"));
     assert!(!is_feed(b"\x89PNG\r\n"));
@@ -292,12 +323,27 @@ fn discovery() {
 
 #[test]
 fn resolving() {
-    assert_eq!(resolve("freenet:ID/blog/feed.xml", "post/a.html"), "freenet:ID/blog/post/a.html");
-    assert_eq!(resolve("freenet:ID/blog/feed.xml", "../x.html"), "freenet:ID/x.html");
-    assert_eq!(resolve("freenet:ID/blog/feed.xml", "/x.html"), "freenet:ID/x.html");
+    assert_eq!(
+        resolve("freenet:ID/blog/feed.xml", "post/a.html"),
+        "freenet:ID/blog/post/a.html"
+    );
+    assert_eq!(
+        resolve("freenet:ID/blog/feed.xml", "../x.html"),
+        "freenet:ID/x.html"
+    );
+    assert_eq!(
+        resolve("freenet:ID/blog/feed.xml", "/x.html"),
+        "freenet:ID/x.html"
+    );
     assert_eq!(resolve("freenet:ID", "x.html"), "freenet:ID/x.html");
-    assert_eq!(resolve("https://a.example/b/c", "d"), "https://a.example/b/d");
-    assert_eq!(resolve("https://a.example/b/c", "freenet:OTHER"), "freenet:OTHER");
+    assert_eq!(
+        resolve("https://a.example/b/c", "d"),
+        "https://a.example/b/d"
+    );
+    assert_eq!(
+        resolve("https://a.example/b/c", "freenet:OTHER"),
+        "freenet:OTHER"
+    );
     assert_eq!(resolve("", "rel/x"), "rel/x");
 }
 

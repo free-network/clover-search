@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::calliope::{self, CalliopeKind};
 use crate::kinds::*;
-use crate::{Doc, asocial, delta, freebird, freenames, generic, pixie, radica, river, website};
+use crate::{
+    Doc, asocial, delta, feed, freebird, freenames, generic, pixie, radica, river, website,
+};
 
 /// Every doc in contract `id` (base58 `code_hash`, `params`) of kind `kind` (a
 /// [`crate::kinds`] name): its extractor's docs, or for kinds without one (unknown
@@ -97,6 +99,7 @@ pub fn read_with_progress(
         ASOCIAL_STORE => asocial::extract(id, state, Some(need()?))?,
         RIVER_ROOM => river::extract_room(&river::owner_from_params(need()?)?, id, state)?,
         DELTA_SITE => delta::extract_site(id, code_hash, state)?,
+        FEED => feed::extract(id, state)?,
         RADICA_MEDIA | CALLIOPE_BLOB | PIXIE_SEALED => return Ok(vec![]),
         _ => generic::extract(id, id, "", state),
     };

@@ -24,4 +24,6 @@ pub const ASOCIAL_STORE: &str = "asocial-store";
 pub const RIVER_ROOM: &str = "river-room";
 pub const ATLAS_INDEX: &str = "atlas-index";
 pub const DELTA_SITE: &str = "delta-site";
+/// A contract whose whole state is an RSS / Atom / JSON feed.
+pub const FEED: &str = "feed";
 pub const UNKNOWN: &str = "unknown";

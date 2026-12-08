@@ -74,7 +74,7 @@ fn step(kind: &Kind) -> u8 {
         Kind::Freebird(FreebirdKind::Directory(_) | FreebirdKind::Inbox(_)) => 4,
         Kind::Freebird(FreebirdKind::Feed(_)) => 5,
         Kind::AtlasIndex => 6,
-        Kind::AppOwned { .. } | Kind::Unknown | Kind::DeltaSite => 7,
+        Kind::AppOwned { .. } | Kind::Unknown | Kind::DeltaSite | Kind::Feed => 7,
         // Needs only its own stored parameters.
         // Calliope reads the registry's stored state, not its processed data.
         Kind::Asocial | Kind::Radica(_) | Kind::Calliope(_) | Kind::Pixie(_) => 7,

@@ -344,7 +344,7 @@ How it is implemented:
 
 | Kind | Indexed | Links followed |
 |---|---|---|
-| **website** | One doc per HTML page: `<title>`, headings, visible text, `meta description`. Text files (`.md`, `.txt`) too. A Craftworks video reference (`.json` of type `application/vnd.craftworks.video+json`, FreenetTube's `video.json`): one doc (title, about, duration, size; author `by`), `type:video`, linking to the player page beside it | HTML `href`/`src`/`action`. In every file, including JS, CSS and wasm data sections: `freenet:<id>`, `freenet://<id>`, `/v1/contract/web/<id>`, `freenet.org/open#<id>`, plus bare base58 strings that decode to exactly 32 bytes (*candidates*, see below). Same-site links become page relations, not new contracts |
+| **website** | One doc per HTML page: `<title>`, headings, visible text, `meta description`, and its time from the page itself (`website::page_date`: `article:published_time` / `og:published_time`, JSON-LD `datePublished`, `itemprop="datePublished"`, `<time datetime>` in `<article>`, `date` / `DC.date` / `dcterms.*` metas). Text files (`.md`, `.txt`) too. A Craftworks video reference (`.json` of type `application/vnd.craftworks.video+json`, FreenetTube's `video.json`): one doc (title, about, duration, size; author `by`), `type:video`, linking to the player page beside it | HTML `href`/`src`/`action`. In every file, including JS, CSS and wasm data sections: `freenet:<id>`, `freenet://<id>`, `/v1/contract/web/<id>`, `freenet.org/open#<id>`, plus bare base58 strings that decode to exactly 32 bytes (*candidates*, see below). Same-site links become page relations, not new contracts |
 | **river room** | **Room name and description only**, and only for public rooms. Messages are never read or indexed. Private rooms are encrypted and skipped | Links in the description. Room keys come from the owner verifying key, found in River invite links/codes in other indexed content, using `river-core`'s derivation and the current room code hash from the `river.room-contract` pointer |
 | **freebird feed** | One doc per peep (`PostV1.content`, time, author), one per profile (`ProfileV1`) | Follows (`FollowsV1`) turn into the followed authors' feed and inbox keys. A reply's `in_reply_to.author` turns into that author's feed. Links in peep text |
 | **freebird inbox** | Nothing | Each reply's `PostRef.author` becomes a feed key |
@@ -364,6 +364,7 @@ How it is implemented:
 | **delta site** | One `Page` doc per page: title, visible text of the page's markdown (GFM; raw HTML left out, `[[page]]` links as their text), `updated_at`. Link `freenet:EqJ5…/#<prefix>/<page id>/<slug>`, Delta's own share route | Links in titles and markdown (same patterns as websites); links into other Delta sites (`EqJ5…/#<prefix>` anywhere, relative `#<prefix>` in a page) → their site ids |
 | **asocial store** (kind by the store's parameters) | Works store: one `Page` per listed work (title; kind word, description, tags; link `#work/<slot>`), unlisted works noindex, withdrawn ones nothing. Own store: the profile (`Profile`: name, about, public fields) and each playlist (`Page`: title, description). Discussion: one `Peep` per comment (text, author key, time), on works and on person pages alike, except deleted comments and those the page owner hid (with their answers). Directories, direct messages (`mailbox\0…`, never read) and other stores: nothing | Directory pointers, trusts and follows, comment authors, mentions and quotes, playlist works, linked works (downloads, trailers, moves, `asocial://` links) → each person's own store, page discussion and works stores, each work's discussion and sites. Links in every text |
 | **app-owned** (code hash in the app map, see below) | Kind `App`. The state is decoded as JSON or CBOR, and JSON embedded in strings is walked too. A collection of records (the root, or the dominant nested collection) becomes **one doc per record**, every record with all its text (no cap on records or text, user decision 2026-11-30); anything else becomes one doc. The title is the app name plus the first title-like string; field names like title/name/subject are used as hints. If nothing decodes, UTF-8 text runs of 4+ words are used. The link is the app's site | Link patterns found in the state |
+| **feed** (a bare state that sniffs as RSS 0.9x/1.0/2.0, Atom or JSON Feed; after the web container layout, before the app map) | One `Page` per entry (`clover_extract::feed`, parsed by `feed-rs`): title, content (else summary) as Markdown, author (entry, else feed), link made absolute (`xml:base`, the feed's link, then `freenet:<id>`), enclosures / `media:content` / thumbnails as attachments. Key: guid / `atom:id`, else hex BLAKE3 of link and title. Time: published, else updated; dates parsed leniently (zone abbreviations, no zone = UTC, month names in de/fr/es/it/nl/pl/pt) | Link patterns found in the state |
 | **unknown** | Nothing | Byte scan for the same link patterns as websites |
 
 **Id literals.** Contract wasm code is scanned for link patterns and
@@ -1803,6 +1804,13 @@ link to their target, so their title works as an alias of it (extractor v4).
 sliding hour on LLM requests, priced from each response's token usage and kept in a
 table so it survives restarts. The queue gives every contract its first docs before more
 of any one, ordered by PageRank.
+
+**Feed kind and page timestamps, for rss-reader (2026-12-08, user decision).** The
+feed reader in `~/rss-reader` reuses this crate's extractors, so feed parsing lives here:
+a `feed` kind for bare states that are RSS / Atom / JSON feeds (`clover_extract::feed`,
+`FEED_VERSION` 1, classification v8), and website pages get the date the page states
+(extractor v5). `feed::parse` also takes feed files read out of web containers, which
+this crawler does not index separately.
 
 ## 12. Index v6 (as implemented, user decision 2026-11-30)
 
