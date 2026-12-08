@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Embed clover-search on your Freenet site</title>
+<style>
+  :root { --accent: #c8323e; --fg: #1d1d1f; --muted: #5f5f66; --line: #e4e1da; --bg: #fbfaf7; --code: #f1efe9; }
+  @media (prefers-color-scheme: dark) {
+    :root { --fg: #ececef; --muted: #a1a1aa; --line: #2e2e33; --bg: #18181b; --code: #232327; }
+  }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.55 system-ui, sans-serif; }
+  main { max-width: 860px; margin: 0 auto; padding: 32px 20px 64px; }
+  h1 { font-size: 2em; margin: 0 0 8px; }
+  h2 { margin-top: 40px; border-bottom: 1px solid var(--line); padding-bottom: 4px; }
+  a { color: var(--accent); }
+  code { background: var(--code); padding: 1px 5px; border-radius: 4px; font-size: .92em; }
+  pre { background: var(--code); padding: 12px 14px; border-radius: 8px; overflow-x: auto; }
+  pre code { background: none; padding: 0; }
+  table { border-collapse: collapse; width: 100%; font-size: .95em; }
+  th, td { text-align: left; vertical-align: top; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+  .lead { color: var(--muted); font-size: 1.1em; }
+  .demo { border: 1px solid var(--line); border-radius: 10px; padding: 16px; margin: 16px 0;
+    --clover-search-bg: var(--bg); --clover-search-fg: var(--fg); --clover-search-muted: var(--muted);
+    --clover-search-border: var(--line); }
+  .note { border-left: 3px solid var(--accent); padding: 4px 12px; color: var(--muted); }
+</style>
+</head>
+<body>
+<main>
+<h1>Embed clover-search on your Freenet site</h1>
+<p class="lead">Full-text search of Freenet, on your own site, in two lines. It searches the same
+signed index as <a href="./">clover-search</a>, through each visitor's own node.</p>
+
+<div class="demo">
+  <clover-search id="demo" query="river chat" placeholder="Try it: search Freenet"></clover-search>
+</div>
+
+<h2>1. Add the element</h2>
+<p>Every Freenet site is served by the visitor's own node, so load the script by its path on
+the node (not a full <code>http://127.0.0.1:…</code> URL, whose port differs between nodes):</p>
+<pre><code>&lt;script type="module" src="<span class="path">/v1/contract/web/…/</span>search.js"&gt;&lt;/script&gt;
+&lt;clover-search placeholder="Search Freenet"&gt;&lt;/clover-search&gt;</code></pre>
+
+<table>
+  <tr><th>Attribute</th><th>Meaning</th></tr>
+  <tr><td><code>query</code></td><td>Search for this right away (and again whenever it changes).</td></tr>
+  <tr><td><code>placeholder</code></td><td>The search field's placeholder.</td></tr>
+  <tr><td><code>limit</code></td><td>Results shown (default 10); a "more results" link opens clover-search.</td></tr>
+  <tr><td><code>target</code></td><td>Where results open (default <code>_blank</code>: a new tab leaves your page's
+    sandbox and the node opens the result in its own shell).</td></tr>
+</table>
+<p>The query syntax is clover-search's: words, <code>"phrases"</code>, <code>type:peep</code>, …
+(<a href="./#help">search tips</a>).</p>
+
+<h2>2. Decide what a click does</h2>
+<p>Set <code>onSearchSelect</code> to handle a click on a result yourself; the link then doesn't
+open (return <code>true</code> to open it anyway):</p>
+<pre><code>const search = document.querySelector("clover-search");
+search.onSearchSelect = (hit, event) =&gt; {
+  showPreview(hit.title, hit.link);   // your code
+};</code></pre>
+<p>Or listen for the <code>clover-search-select</code> event (<code>event.detail.hit</code>); it is
+cancelable, and <code>preventDefault()</code> keeps the link from opening:</p>
+<pre><code>search.addEventListener("clover-search-select", (e) =&gt; {
+  if (e.detail.hit.external) e.preventDefault();   // e.g. stay inside Freenet
+});</code></pre>
+<p>Also: <code>clover-search-results</code> (<code>detail</code>: the result below) and
+<code>clover-search-error</code> (<code>detail</code>: the message).</p>
+
+<h2>3. Or use the API</h2>
+<pre><code>import { search, complete } from "<span class="path">/v1/contract/web/…/</span>search.js";
+
+const result = await search("freenet blog", { page: 1 });
+for (const hit of result.hits) console.log(hit.title, hit.href);
+const words = await complete("freen");   // ["freenet", …]</code></pre>
+<table>
+  <tr><th>Result field</th><th>Meaning</th></tr>
+  <tr><td><code>total</code>, <code>totalExact</code></td><td>Matching docs; an upper bound unless <code>totalExact</code>.</td></tr>
+  <tr><td><code>page</code>, <code>pages</code></td><td>The page returned (1-based) and how many there are.</td></tr>
+  <tr><td><code>words</code></td><td>The words to highlight.</td></tr>
+  <tr><td><code>hits[].title</code></td><td>The doc's title.</td></tr>
+  <tr><td><code>hits[].link</code></td><td>The doc's own link: <code>freenet:&lt;contract&gt;/…</code> or a web URL.</td></tr>
+  <tr><td><code>hits[].href</code>, <code>external</code></td><td>Where it opens: a path on the node, or a web URL (<code>external</code>).</td></tr>
+  <tr><td><code>hits[].kind</code>, <code>ts</code>, <code>author</code></td><td>What it is (<code>page</code>, <code>peep</code>, <code>room</code>, …), when (Unix ms), by whom.</td></tr>
+  <tr><td><code>hits[].snippet</code></td><td><code>[{text, match}]</code> runs: mark up the matches yourself (never as HTML).</td></tr>
+  <tr><td><code>hits[].contract</code></td><td>The contract the doc is in.</td></tr>
+</table>
+
+<h2>4. Style it</h2>
+<p>CSS custom properties: <code>--clover-search-accent</code>, <code>--clover-search-fg</code>,
+<code>--clover-search-muted</code>, <code>--clover-search-bg</code>, <code>--clover-search-border</code>,
+<code>--clover-search-font</code>. Parts, for <code>clover-search::part(…)</code>: <code>form</code>,
+<code>input</code>, <code>button</code>, <code>status</code>, <code>results</code>, <code>result</code>,
+<code>title</code>, <code>meta</code>, <code>snippet</code>, <code>more</code>.</p>
+<pre><code>clover-search { --clover-search-accent: #2563eb; }
+clover-search::part(result) { padding: 12px 0; }</code></pre>
+
+<h2>5. What you are trusting</h2>
+<p class="note">The script runs with your page's powers: its node connection and its
+delegates. It changes whenever clover-search is redeployed. To freeze a version, copy
+<code>search.js</code> and the <code>sdk/</code> folder into your own site and load your copy: it
+finds its <code>sdk/</code> next to itself. (An <code>integrity</code> attribute on the script tag
+pins <code>search.js</code> only, not the files it loads.)</p>
+
+<p><a href="./">Back to clover-search</a></p>
+</main>
+<script type="module" src="search.js"></script>
+<script>
+  // the snippets name the path this page is served from
+  const here = new URL(".", location.href).pathname;
+  for (const span of document.querySelectorAll(".path")) span.textContent = here;
+</script>
+</body>
+</html>

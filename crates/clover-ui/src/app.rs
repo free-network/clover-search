@@ -2598,6 +2598,9 @@ fn Footer(
                 " · "
                 a { "data-freenet-no-intercept": "true", href: "{top_href}", onclick: move |e| on_top.call(e), "Top sites" }
                 " · "
+                // a page of this site: the node's shell opens it (DESIGN §6 "Search SDK")
+                a { href: "sdk.html", "Embed search on your site" }
+                " · "
                 a {
                     href: "https://github.com/free-network/clover-search",
                     target: "_blank",

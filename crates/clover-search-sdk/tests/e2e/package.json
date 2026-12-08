@@ -1,0 +1,8 @@
+{
+  "name": "clover-search-sdk-e2e",
+  "private": true,
+  "type": "module",
+  "description": "The search SDK against the live index through your node; run through scripts/sdk-e2e.sh",
+  "scripts": { "test": "playwright test" },
+  "devDependencies": { "@playwright/test": "1.65.2" }
+}

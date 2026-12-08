@@ -71,6 +71,8 @@ Workspace crates (Rust; River and Freebird provide Rust types):
 | `clover-crawl` | Frontier, fetcher, extractors, SQLite stores (crawl and processed), tantivy (doc text, BM25) |
 | `clover-search` (bin, in `crates/clover`) | `crawl`, `reprocess`, `migrate-layout`, `build`, `publish`, `seed`, `query` (local), `seeds`, `sources`, `blobs`; run as services by the NixOS module in `nix/module.nix` (§5 "Operations") |
 | `clover-ui` | Dioxus search UI, deployed with `deploy-tool` from `~/freenet-shared` (`type = "dioxus"`) |
+| `clover-engine` | The browser's query path (engine, shard verification, trust list, multi-index merge, links), shared by `clover-ui` and the SDK |
+| `clover-search-sdk` | Embeddable search for other Freenet sites (§6 "Search SDK"): a small wasm module and `search.js`, deployed inside the UI's web container |
 | `signed-shard-contract`, `chunk-contract` | Live in `~/freenet-shared`; reusable by other publishers |
 
 ## 3. Crawler
@@ -1086,6 +1088,53 @@ contract is drawn 50 docs at a time.
 With the "Reader side by side" setting, windows at least 1100 px wide show the
 results left and the reader right (narrower ones show the reader alone).
 
+### Search SDK
+
+Other Freenet sites can embed clover-search. The UI's web container also holds
+`/search.js` and `/sdk/` (the `clover-search-sdk` wasm and its wasm-bindgen
+glue), built into every UI deploy by `scripts/post-build.sh` →
+`scripts/build-sdk.sh`. Every site is served by the visitor's own node and the
+node's sandbox CSP allows any path on that node, so a site embeds it by path:
+
+```html
+<script type="module" src="/v1/contract/web/<UI contract>/search.js"></script>
+<clover-search placeholder="Search Freenet"></clover-search>
+```
+
+or calls the API: `import { search, complete } from "/v1/contract/web/<UI contract>/search.js"`.
+
+* **The engine is the UI's.** `clover-engine` holds the query path the UI runs
+  (manifest, chunks verified by hash, ranking, multi-index merge), so the SDK
+  ranks exactly like the UI. It searches the built-in index (the compiled-in
+  publisher, as the UI's default trust list) with `Mode::Exact`.
+* **The node is the visitor's.** The SDK opens its own WebSocket to the node
+  with the embedding page's auth token (`window.__FREENET_AUTH_TOKEN__`), GETs
+  only, retried like the UI's.
+* **What it returns.** `search(query, {page})` → `{query, page, pages, total,
+  totalExact, approximate, words, hits}`; a hit is `{title, link, href, external,
+  kind, ts, author, snippet: [{text, match}], contract}`. `link` is the doc's
+  own (`freenet:…` or a web URL), `href` where it opens (a node path, or the web
+  URL). Snippets come as runs, never markup.
+* **`<clover-search>`** draws a search form and results in a shadow root, with
+  `textContent` only (no index text is parsed as HTML). Attributes `query`,
+  `placeholder`, `limit`, `target` (default `_blank`: a new tab escapes the
+  page's sandbox and the node opens the result in its own shell); events
+  `clover-search-results` and `clover-search-error`; CSS custom properties
+  `--clover-search-*` and `::part`s for styling; a "more results" link to the UI.
+  A click on a result fires the cancelable `clover-search-select` (detail
+  `{hit}`), then calls `element.onSearchSelect(hit, event)` if set; either takes
+  the click over (the handler returns `true` to let the link open).
+* **Docs.** `/sdk.html`, next to `search.js` and linked from the UI's footer
+  ("Embed search on your site"), documents all of this with a live demo, its
+  snippets naming the contract path the page is served from.
+* **Trust.** Loaded code runs with the embedding page's powers (its node
+  connection, token and delegates), and the file changes with every UI deploy:
+  sites that care pin it with `integrity`.
+* **Tests.** `scripts/sdk-e2e.sh <dist>` runs the Playwright test in
+  `crates/clover-search-sdk/tests/e2e` inside the UI's own sandboxed page on the
+  user's node against the live index, serving a fresh build in place of the
+  deployed files; without an argument it tests the deployed `/search.js`.
+
 ### Settings
 
 Settings are kept on the user's node by the settings delegate (`clover-settings`), a
@@ -1811,6 +1860,15 @@ a `feed` kind for bare states that are RSS / Atom / JSON feeds (`clover_extract:
 `FEED_VERSION` 1, classification v8), and website pages get the date the page states
 (extractor v5). `feed::parse` also takes feed files read out of web containers, which
 this crawler does not index separately.
+
+**Search SDK (2026-12-08, user request).** Other Freenet sites embed clover-search
+through `/search.js` in the UI's web container (§6 "Search SDK"): `search()`,
+`complete()` and a `<clover-search>` element over a small wasm module, with a
+permanent Playwright test. The query path moved from `clover-ui` into `clover-engine`,
+shared by both (the UI keeps its `crate::engine::…` paths through re-exports), and
+`deploy.toml`'s post-build step became `scripts/post-build.sh` (the SDK build, then the
+Sentry debug files as before).
+
 
 ## 12. Index v6 (as implemented, user decision 2026-11-30)
 

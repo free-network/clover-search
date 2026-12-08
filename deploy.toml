@@ -9,6 +9,7 @@ package-id = "clover-ui"
 # DWARF for Sentry: split off and uploaded below, never published.
 debug-symbols = true
 
-# The wasm's debug info to Sentry (needs the `sentry` CLI logged in), then stripped.
+# The search SDK (search.js, sdk/) into the built UI, then the wasm's debug info
+# to Sentry (needs the `sentry` CLI logged in), then stripped: scripts/post-build.sh.
 [build]
-post-build = ["env", "SENTRY_ORG=free-network", "SENTRY_PROJECT=clover-search-frontend", "sentry-wasm-debug-files"]
+post-build = ["scripts/post-build.sh"]

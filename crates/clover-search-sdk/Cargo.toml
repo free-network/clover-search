@@ -1,0 +1,32 @@
+[package]
+name = "clover-search-sdk"
+edition.workspace = true
+version.workspace = true
+license = "MIT OR Apache-2.0"
+description = "Embeddable clover-search for Freenet sites: the query path as a small wasm module, served with search.js from the search UI's contract"
+# The same build-time configuration as the UI: the publisher key and the shard
+# and chunk contract code hashes (CLOVER_PUBLISHER_VK, CLOVER_SHARD_CODE_HASH,
+# CLOVER_CHUNK_CODE_HASH), required for wasm builds.
+build = "../clover-ui/build.rs"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+# Must not depend on clover-crawl (AGPL-3.0): this crate is MIT OR Apache-2.0.
+[dependencies]
+clover-engine.workspace = true
+clover-index.workspace = true
+serde_json = "1"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+ed25519-dalek = { version = "2.1", default-features = false, features = ["std"] }
+freenet-stdlib = { version = "0.12.2", features = ["net"] }
+futures = "0.3.31"
+# Pinned to the wasm-bindgen-cli in flake.nix, as clover-ui.
+wasm-bindgen = "=0.2.118"
+wasm-bindgen-futures = "=0.4.68"
+js-sys = "=0.3.95"
+web-sys = { version = "=0.3.95", features = ["console", "Location", "WebSocket", "Window"] }
+
+[build-dependencies]
+bs58 = "0.5"
