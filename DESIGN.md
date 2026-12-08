@@ -1117,7 +1117,8 @@ or calls the API: `import { search, complete } from "/v1/contract/web/<UI contra
   URL). Snippets come as runs, never markup.
 * **`<clover-search>`** draws a search form and results in a shadow root, with
   `textContent` only (no index text is parsed as HTML). Attributes `query`,
-  `placeholder`, `limit`, `target` (default `_blank`: a new tab escapes the
+  `placeholder`, `limit`, `types` (space-separated; each search adds a `type:`
+  filter per type, so only docs of one of them match), `target` (default `_blank`: a new tab escapes the
   page's sandbox and the node opens the result in its own shell); events
   `clover-search-results` and `clover-search-error`; CSS custom properties
   `--clover-search-*` and `::part`s for styling; a "more results" link to the UI.

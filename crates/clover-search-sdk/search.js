@@ -15,7 +15,7 @@
 // the file changes when clover-search is redeployed.
 //
 // Element attributes: `query` (initial search), `placeholder`, `limit` (rows
-// shown), `target` (where results open, default `_blank`: a new tab escapes the
+// shown), `types` (space-separated: only docs of one of these types), `target` (where results open, default `_blank`: a new tab escapes the
 // page's sandbox and the node opens the result in its own shell). Events:
 // `clover-search-results` (detail: the result), `clover-search-error` (detail:
 // the message), `clover-search-select` (detail: `{ hit }`, cancelable: a click on
@@ -135,7 +135,9 @@ class CloverSearch extends HTMLElement {
     this.list.replaceChildren();
     this.more.hidden = true;
     try {
-      const result = await search(query);
+      // `types`: only docs of these types (the query's `type:` filters, OR-ed)
+      const types = (this.getAttribute("types") ?? "").split(/\s+/).filter(Boolean);
+      const result = await search([query, ...types.map((t) => `type:${t}`)].join(" "));
       if (run !== this.runs) return; // a newer search started
       this.render(result);
       this.dispatchEvent(new CustomEvent("clover-search-results", { detail: result, bubbles: true }));

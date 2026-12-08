@@ -89,16 +89,28 @@ test('<clover-search> renders results with highlighted snippets', async ({ page 
   await expect(f.locator('#sdk-under-test .status')).toContainText('results');
 });
 
-/** A <clover-search> with results for `query`, in the UI's sandboxed page. */
-async function element(page, query) {
+test('types keeps only results of those types', async ({ page }) => {
+  const f = await element(page, 'freenet', 'freebird river');
+  const kinds = await f.locator('#sdk-under-test').evaluate((el) => new Promise((resolve) => {
+    el.addEventListener('clover-search-results', (e) => resolve(e.detail), { once: true });
+    el.run('freenet');
+  }));
+  expect(kinds.query).toBe('freenet type:freebird type:river');
+  expect(kinds.hits.length).toBeGreaterThan(0);
+  for (const hit of kinds.hits) expect(hit.kind).not.toBe('page'); // no website pages
+});
+
+/** A <clover-search> with results for `query` (only `types`, if given), in the UI's sandboxed page. */
+async function element(page, query, types) {
   const f = await frame(page);
-  await f.locator('body').evaluate(async (body, [src, q]) => {
+  await f.locator('body').evaluate(async (body, [src, q, types]) => {
     await import(src);
     const el = document.createElement('clover-search');
     el.id = 'sdk-under-test';
+    if (types) el.setAttribute('types', types);
     el.setAttribute('query', q);
     body.prepend(el);
-  }, [`${SDK_PATH}search.js`, query]);
+  }, [`${SDK_PATH}search.js`, query, types]);
   await expect(f.locator('#sdk-under-test a.title').first()).toBeVisible();
   return f;
 }
