@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns:media="http://search.yahoo.com/mrss/" xmlns="http://www.w3.org/2005/Atom">
+ <link rel="self" href="http://www.youtube.com/feeds/videos.xml?channel_id=UC123"/>
+ <id>yt:channel:UC123</id>
+ <yt:channelId>UC123</yt:channelId>
+ <title>Woodshop</title>
+ <link rel="alternate" href="https://www.youtube.com/channel/UC123"/>
+ <author><name>Woodshop</name><uri>https://www.youtube.com/channel/UC123</uri></author>
+ <published>2015-01-01T00:00:00+00:00</published>
+ <entry>
+  <id>yt:video:abc123</id>
+  <yt:videoId>abc123</yt:videoId>
+  <yt:channelId>UC123</yt:channelId>
+  <title>Building a bench</title>
+  <link rel="alternate" href="https://www.youtube.com/watch?v=abc123"/>
+  <author><name>Woodshop</name><uri>https://www.youtube.com/channel/UC123</uri></author>
+  <published>2024-03-07T16:00:06+00:00</published>
+  <updated>2024-03-08T01:02:03+00:00</updated>
+  <media:group>
+   <media:title>Building a bench</media:title>
+   <media:content url="https://www.youtube.com/v/abc123?version=3" type="application/x-shockwave-flash" width="640" height="390"/>
+   <media:thumbnail url="https://i1.ytimg.com/vi/abc123/hqdefault.jpg" width="480" height="360"/>
+   <media:description>Oak, glue and patience.</media:description>
+  </media:group>
+ </entry>
+</feed>

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:webfeeds="http://webfeeds.org/rss/1.0" xmlns:media="http://search.yahoo.com/mrss/">
+  <channel>
+    <title>Bob</title>
+    <description>Public posts from @bob@mastodon.social</description>
+    <link>https://mastodon.social/@bob</link>
+    <lastBuildDate>Wed, 06 Mar 2024 14:22:05 +0000</lastBuildDate>
+    <item>
+      <guid isPermaLink="true">https://mastodon.social/@bob/111222333</guid>
+      <link>https://mastodon.social/@bob/111222333</link>
+      <pubDate>Wed, 06 Mar 2024 14:22:05 +0000</pubDate>
+      <description>&lt;p&gt;Look at this *cat* &lt;a href="https://mastodon.social/tags/cats" class="mention hashtag" rel="tag"&gt;#&lt;span&gt;cats&lt;/span&gt;&lt;/a&gt;&lt;/p&gt;</description>
+      <media:content url="https://files.mastodon.social/media/cat.jpg" type="image/jpeg" fileSize="12345" medium="image">
+        <media:rating scheme="urn:simple">nonadult</media:rating>
+      </media:content>
+    </item>
+  </channel>
+</rss>

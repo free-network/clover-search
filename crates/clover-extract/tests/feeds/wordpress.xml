@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"
+	xmlns:content="http://purl.org/rss/1.0/modules/content/"
+	xmlns:wfw="http://wellformedweb.org/CommentAPI/"
+	xmlns:dc="http://purl.org/dc/elements/1.1/"
+	xmlns:atom="http://www.w3.org/2005/Atom"
+	xmlns:sy="http://purl.org/rss/1.0/modules/syndication/">
+<channel>
+	<title>Garden Notes</title>
+	<atom:link href="https://garden.example.org/feed/" rel="self" type="application/rss+xml" />
+	<link>https://garden.example.org</link>
+	<description>Notes from a small garden</description>
+	<lastBuildDate>Tue, 05 Mar 2024 10:20:00 +0000</lastBuildDate>
+	<language>en-US</language>
+	<generator>https://wordpress.org/?v=6.4.3</generator>
+	<item>
+		<title>Planting tulips &#8211; late but fine</title>
+		<link>https://garden.example.org/2024/03/05/tulips/</link>
+		<dc:creator><![CDATA[alice]]></dc:creator>
+		<pubDate>Tue, 05 Mar 2024 10:15:00 +0000</pubDate>
+		<category><![CDATA[Bulbs]]></category>
+		<guid isPermaLink="false">https://garden.example.org/?p=123</guid>
+		<description><![CDATA[Tulips can still go in. [&#8230;]]]></description>
+		<content:encoded><![CDATA[<p>Tulips can <strong>still</strong> go in, see <a href="/guides/bulbs/">the bulb guide</a>.</p>
+<figure><img src="https://garden.example.org/wp-content/uploads/tulip.jpg" alt="red tulip"/></figure>
+<ul><li>Dig 15 cm</li><li>Point up</li></ul>
+<script>alert(1)</script>]]></content:encoded>
+	</item>
+	<item>
+		<title>Compost update</title>
+		<link>https://garden.example.org/2024/03/04/compost/</link>
+		<dc:creator><![CDATA[bob]]></dc:creator>
+		<pubDate>Mon, 04 Mar 2024 08:00:00 +0100</pubDate>
+		<guid isPermaLink="false">https://garden.example.org/?p=122</guid>
+		<description><![CDATA[<p>It is warm.</p>]]></description>
+	</item>
+</channel>
+</rss>

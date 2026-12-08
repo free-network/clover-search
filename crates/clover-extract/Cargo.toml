@@ -44,6 +44,11 @@ image = { version = "0.25.10", default-features = false, features = ["png", "jpe
 blurhash = { version = "0.2.3", optional = true }
 xz2 = { version = "0.1", optional = true }
 ammonia = "4"
+# Feeds (src/feed.rs): RSS, Atom, JSON Feed; dates via chrono.
+feed-rs = "2.4"
+chrono = "0.4"
+url = "2"
+ego-tree = "0.11"
 
 [dev-dependencies]
 # Tests against a live node and through the crawler's processing path.
@@ -54,3 +59,8 @@ tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "macros", "ti
 tokio-tungstenite = "0.27"
 futures = "0.3.34"
 xz2 = "0.1"
+
+# feed-rs depends on uuid (v4), which on wasm32-unknown-unknown needs a randomness
+# source to compile. Our feed parser never draws one (its own id generator).
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+uuid = { version = "1", features = ["js"] }

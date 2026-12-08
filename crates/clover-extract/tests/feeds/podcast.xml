@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">
+<channel>
+<title>Night Radio</title>
+<link>https://nightradio.example.com</link>
+<itunes:author>Frank</itunes:author>
+<item>
+<title>Episode 7: Owls</title>
+<guid>nightradio-ep7</guid>
+<pubDate>Fri, 8 Mar 2024 6:00:00 EST</pubDate>
+<enclosure url="https://cdn.example.com/ep7.mp3" length="31234567" type="audio/mpeg"/>
+<itunes:duration>00:42:10</itunes:duration>
+<description>All about owls.</description>
+</item>
+</channel>
+</rss>

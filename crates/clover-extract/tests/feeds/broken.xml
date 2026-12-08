@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+<channel>
+<title>Broken Dates</title>
+<link>https://broken.example.com/</link>
+<item><guid>de-cest</guid><title>German</title><pubDate>Di, 12 Mär 2024 10:00:00 CEST</pubDate></item>
+<item><guid>fr-h</guid><title>French</title><pubDate>mardi 12 mars 2024 10h30</pubDate></item>
+<item><guid>es-de</guid><title>Spanish</title><pubDate>5 de marzo de 2024</pubDate></item>
+<item><guid>no-tz</guid><title>No zone</title><pubDate>2024-03-05 10:00:00</pubDate></item>
+<item><guid>long-pst</guid><title>Long names</title><pubDate>Tuesday, 05 March 2024 10:00:00 PST</pubDate></item>
+<item><guid>it</guid><title>Italian</title><pubDate>14 marzo 2024 09:15 CET</pubDate></item>
+<item><guid>pl</guid><title>Polish</title><pubDate>15 marca 2024</pubDate></item>
+<item><guid>nl-pt</guid><title>Dutch</title><pubDate>16 mrt 2024 18:00 EET</pubDate></item>
+<item><guid>garbage</guid><title>Garbage</title><pubDate>sometime soon</pubDate></item>
+<item><title>No guid, no date</title><link>/posts/nodate</link><description>Plain text body</description></item>
+</channel>
+</rss>

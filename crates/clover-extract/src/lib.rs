@@ -8,6 +8,7 @@ pub mod calliope;
 pub mod classify;
 pub mod craftworks;
 pub mod delta;
+pub mod feed;
 pub mod freebird;
 pub mod freenames;
 pub mod pixie;

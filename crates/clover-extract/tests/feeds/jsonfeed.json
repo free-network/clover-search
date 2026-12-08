@@ -1,0 +1,23 @@
+{
+  "version": "https://jsonfeed.org/version/1.1",
+  "title": "JSON Journal",
+  "home_page_url": "https://json.example.com/",
+  "feed_url": "https://json.example.com/feed.json",
+  "authors": [{"name": "Hana"}],
+  "items": [
+    {
+      "id": "1",
+      "url": "https://json.example.com/1",
+      "title": "First",
+      "content_html": "<p>Hello <em>world</em></p>",
+      "date_published": "2024-03-10T11:00:00Z",
+      "attachments": [{"url": "https://json.example.com/1.mp3", "mime_type": "audio/mpeg"}]
+    },
+    {
+      "id": "2",
+      "url": "https://json.example.com/2",
+      "content_text": "Edited note",
+      "date_modified": "2024-03-11T09:00:00Z"
+    }
+  ]
+}
