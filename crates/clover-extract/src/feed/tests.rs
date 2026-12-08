@@ -363,3 +363,46 @@ fn extract_scans_links() {
     assert!(ex.discovered.iter().any(|d| d.id == other && !d.candidate));
     assert!(extract(id, b"not a feed").is_err());
 }
+
+const BLOG: &str = "CaK7kGohya2cLhoXQTLgBsrjDVLZKszD6ktexjRSaXCf";
+
+#[test]
+fn gateway_links_become_freenet_links() {
+    let id = BLOG;
+    assert_eq!(
+        gateway_to_freenet(&format!("http://127.0.0.1:7509/v1/contract/web/{id}/posts/a/?x#y")),
+        Some(format!("freenet:{id}/posts/a/"))
+    );
+    assert_eq!(
+        gateway_to_freenet(&format!("https://gw.example/v1/contract/web/{id}")),
+        Some(format!("freenet:{id}"))
+    );
+    // not a contract id, not the gateway path, not http
+    assert_eq!(gateway_to_freenet("http://127.0.0.1:7509/v1/contract/web/nope/x"), None);
+    assert_eq!(gateway_to_freenet(&format!("http://h/web/{id}/x")), None);
+    assert_eq!(gateway_to_freenet(&format!("freenet:{id}/x")), None);
+    assert_eq!(
+        resolve(&format!("http://127.0.0.1:7509/v1/contract/web/{id}/"), "posts/b/"),
+        format!("freenet:{id}/posts/b/")
+    );
+}
+
+/// The Freenet blog's real feed (Hugo), read through a node's gateway: its links carry
+/// the publisher's gateway URL.
+#[test]
+fn freenet_blog() {
+    let f = parse_fixture("freenet-blog.xml", Some(&format!("freenet:{BLOG}/index.xml")));
+    assert_eq!(f.title, "Freenet Blog");
+    assert_eq!(f.items.len(), 5);
+    for i in &f.items {
+        assert!(
+            i.doc.link.starts_with(&format!("freenet:{BLOG}/posts/")),
+            "{}",
+            i.doc.link
+        );
+        assert_eq!(i.ts_source, Some(Published), "{}", i.doc.title);
+        assert!(i.doc.ts.is_some_and(|t| t > 1_700_000_000_000));
+        assert!(!i.doc.text.contains("127.0.0.1:7509/v1/contract/web"), "{}", i.doc.text);
+    }
+    assert_eq!(f.items[0].doc.ts, Some(1_796_515_200_000)); // Sun, 06 Dec 2026 00:00:00 +0000
+}

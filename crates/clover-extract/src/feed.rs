@@ -336,8 +336,31 @@ fn has_scheme(s: &str) -> bool {
 }
 
 /// `href` made absolute against `base` (`http(s)://…` or `freenet:<id>[/path]`); as is
-/// when it already is, or when there is nothing to resolve against.
+/// when it already is, or when there is nothing to resolve against. A link into some
+/// node's web gateway (`http://127.0.0.1:7509/v1/contract/web/<id>/…`, as static site
+/// generators bake in their publisher's base URL) becomes `freenet:<id>/…`: the gateway
+/// is the publisher's own node, not the reader's.
 pub fn resolve(base: &str, href: &str) -> String {
+    let r = resolve_raw(base, href);
+    gateway_to_freenet(&r).unwrap_or(r)
+}
+
+/// `http(s)://<any host>/v1/contract/web/<contract id>/<path>` → `freenet:<id>/<path>`
+/// (query and fragment dropped).
+pub fn gateway_to_freenet(url: &str) -> Option<String> {
+    let u = url::Url::parse(url).ok()?;
+    if !matches!(u.scheme(), "http" | "https") {
+        return None;
+    }
+    let rest = u.path().strip_prefix("/v1/contract/web/")?;
+    let (id, path) = rest.split_once('/').unwrap_or((rest, ""));
+    if bs58::decode(id).into_vec().ok()?.len() != 32 {
+        return None;
+    }
+    Some(if path.is_empty() { format!("freenet:{id}") } else { format!("freenet:{id}/{path}") })
+}
+
+fn resolve_raw(base: &str, href: &str) -> String {
     let href = href.trim();
     if href.is_empty() || has_scheme(href) || href.starts_with('#') && base.is_empty() {
         return href.to_owned();
