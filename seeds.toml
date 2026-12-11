@@ -83,7 +83,7 @@ what = "FreenetTube (Craftworks demo/tube): a video reference beside its player"
 found_in = "Craftworks .claude/feature-progress.md (DkG6Jqkc…) + crawl"
 
 [[contract]]
-id = "B9yiawF7J2p7tPoRDickzgRFxFafeZHtkaGCgJBJQYZ7"
+id = "96nKb99ypu3A9qRF8r2DKhUzpMSpDsFaULZc2SUbMwCe"
 what = "Radica directory log (every persona's hello -> feeds)"
 found_in = "derived: Radica log code hash + radica/directory|<app path> (extract::radica::directory_id)"
 

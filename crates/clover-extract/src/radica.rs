@@ -39,9 +39,14 @@ pub const ASSETS_ID: &str = "2WZYMmNt4TfwVG9y7hsMSTenLgTdwYpQKDXg3fT7KC3t";
 /// The app path every feed and log is bound to (`ui/src/whoiam.ts` `RADICA_APP_PATH`).
 const APP_PATH: &str = "/v1/contract/web/Ex88TLL48HQPA6CuYQuhc2zKFjcEdUeHbreNBrfVL2Sw/";
 
-/// `CURRENT.feed` and `CURRENT.log` (hex BLAKE3 of the wasm).
-const FEED_CODE_HASH: &str = "e2809fdacbeeccd70a43a9651d6d59b8591a2d35ca0581ef709dd02f17a53367";
-const LOG_CODE_HASH: &str = "1435c72b0274a050c127e452cb84659516d025c29d2a605053ef1297563e956f";
+/// `CURRENT.feed` and `CURRENT.log` in `ui/src/legacy.ts` (hex BLAKE3 of the wasm).
+/// A new build moves every feed and log to a new key; Radica's UI carries a
+/// persona's feed forward only when they next open it.
+const FEED_CODE_HASH: &str = "1de9075bc1c26691d00dccfc15bccb11a8a6aea13424d2eab1de835b6a581bce";
+const LOG_CODE_HASH: &str = "8fcda219199793fe05925782cd973175af513834eb5b7d18f39dfe81b5508458";
+/// `LEGACY.feed[0]`: where a persona who has not opened Radica since keeps their posts.
+const PREVIOUS_FEED_CODE_HASH: &str =
+    "e2809fdacbeeccd70a43a9651d6d59b8591a2d35ca0581ef709dd02f17a53367";
 /// `CURRENT.media`: one post image, content-addressed (params = BLAKE3 of the bytes).
 const MEDIA_CODE_HASH: &str = "393faa96c8109d08700643c3bc419266dce25a0f380db6e16ce4ee6a125d0762";
 
@@ -65,6 +70,8 @@ fn b58_of_hex(h: &str) -> String {
 }
 
 static FEED_B58: LazyLock<String> = LazyLock::new(|| b58_of_hex(FEED_CODE_HASH));
+static PREVIOUS_FEED_B58: LazyLock<String> =
+    LazyLock::new(|| b58_of_hex(PREVIOUS_FEED_CODE_HASH));
 static LOG_B58: LazyLock<String> = LazyLock::new(|| b58_of_hex(LOG_CODE_HASH));
 static MEDIA_B58: LazyLock<String> = LazyLock::new(|| b58_of_hex(MEDIA_CODE_HASH));
 
@@ -93,9 +100,18 @@ fn instance_id(code_b58: &str, params: Vec<u8>) -> String {
 
 /// The feed id of the persona with this hex public key, `None` if it is not 32 bytes of hex.
 pub fn feed_id(pubkey_hex: &str) -> Option<String> {
+    feed_id_under(&FEED_B58, pubkey_hex)
+}
+
+/// The persona's feed under the previous feed contract build (see [`feed_id`]).
+pub fn previous_feed_id(pubkey_hex: &str) -> Option<String> {
+    feed_id_under(&PREVIOUS_FEED_B58, pubkey_hex)
+}
+
+fn feed_id_under(code_b58: &str, pubkey_hex: &str) -> Option<String> {
     let mut params = hex::decode(pubkey_hex).ok().filter(|k| k.len() == 32)?;
     params.extend_from_slice(APP_PATH.as_bytes());
-    Some(instance_id(&FEED_B58, params))
+    Some(instance_id(code_b58, params))
 }
 
 /// The id of the log named `name`.
@@ -304,10 +320,16 @@ pub fn post_edits(state: &[u8]) -> anyhow::Result<PostEdits> {
 
 /// Log state → each entry author's feed. Nothing is indexed.
 pub fn extract_log(id: &str, state: &[u8]) -> anyhow::Result<Extracted> {
-    let s: LogState = serde_json::from_slice(state).context("decoding Radica log state")?;
     let mut out = Extracted::default();
-    add_feeds(&mut out, id, s.entries.values().map(|e| e.author.as_str()));
+    add_feeds(&mut out, id, log_authors(state)?.iter().map(String::as_str));
     Ok(out)
+}
+
+/// Log state → its entries' authors (hex keys, as written), each once.
+pub fn log_authors(state: &[u8]) -> anyhow::Result<Vec<String>> {
+    let s: LogState = serde_json::from_slice(state).context("decoding Radica log state")?;
+    let authors: BTreeSet<String> = s.entries.into_values().map(|e| e.author).collect();
+    Ok(authors.into_iter().collect())
 }
 
 /// A comment's text without its trailing `radica-reply:<author hex>:<comment id>` line
@@ -409,7 +431,9 @@ pub fn extract_feed_edited(
 ) -> anyhow::Result<Extracted> {
     let s: FeedState = serde_json::from_slice(state).context("decoding Radica feed state")?;
     let pk = s.owner.to_ascii_lowercase();
-    if self::feed_id(&pk).as_deref() != Some(feed_id) {
+    if self::feed_id(&pk).as_deref() != Some(feed_id)
+        && previous_feed_id(&pk).as_deref() != Some(feed_id)
+    {
         bail!("{feed_id} is not the Radica feed of its stated owner {pk:?}");
     }
     let noindex = s
@@ -573,15 +597,16 @@ mod tests {
 
     #[test]
     fn ids_match_radica() {
-        // Checked against the network (2026-12-01): both exist, under these code hashes.
+        // Checked against the network (2026-12-11): the directory exists under this code hash.
         assert_eq!(
             directory_id(),
-            "B9yiawF7J2p7tPoRDickzgRFxFafeZHtkaGCgJBJQYZ7"
+            "96nKb99ypu3A9qRF8r2DKhUzpMSpDsFaULZc2SUbMwCe"
         );
         assert_eq!(
-            feed_id(ALICE).unwrap(),
+            previous_feed_id(ALICE).unwrap(),
             "5WJxqQyWJeJPpYSzPrmgSvDhHVoTGQphsbmMmT8D5J9M"
         );
+        assert_ne!(feed_id(ALICE), previous_feed_id(ALICE));
         // The directory log and a feed, as Radica's UI derives them.
         assert_eq!(kind_of(&FEED_B58), Some(RadicaKind::Feed));
         assert_eq!(kind_of(&LOG_B58), Some(RadicaKind::Log));
@@ -765,6 +790,8 @@ mod tests {
     fn a_feed_must_be_its_owners() {
         let state = serde_json::to_vec(&feed(ALICE)).unwrap();
         assert!(extract_feed(&feed_id(BOB).unwrap(), &state).is_err());
+        // A persona's feed under the previous build is still theirs.
+        assert!(extract_feed(&previous_feed_id(ALICE).unwrap(), &state).is_ok());
     }
 
     #[test]
