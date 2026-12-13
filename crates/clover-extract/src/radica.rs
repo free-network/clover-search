@@ -36,8 +36,19 @@ pub const WEBAPP_ID: &str = "Ex88TLL48HQPA6CuYQuhc2zKFjcEdUeHbreNBrfVL2Sw";
 /// (`ui/freenet-assets.json` `key`, `ui/src/heavyAssets.ts`).
 pub const ASSETS_ID: &str = "2WZYMmNt4TfwVG9y7hsMSTenLgTdwYpQKDXg3fT7KC3t";
 
-/// The app path every feed and log is bound to (`ui/src/whoiam.ts` `RADICA_APP_PATH`).
-const APP_PATH: &str = "/v1/contract/web/Ex88TLL48HQPA6CuYQuhc2zKFjcEdUeHbreNBrfVL2Sw/";
+/// The app path every feed and log of the published Radica is bound to
+/// (`ui/src/whoiam.ts` `RADICA_APP_PATH`). Another build (a testnet's) binds
+/// its own: the `*_in` functions take it, and [`app_path_of_log`] reads it
+/// from a log's parameters.
+pub const APP_PATH: &str = "/v1/contract/web/Ex88TLL48HQPA6CuYQuhc2zKFjcEdUeHbreNBrfVL2Sw/";
+
+/// The app path a Radica log's parameters (`radica/<name>|<app path>`) name.
+pub fn app_path_of_log(params: &[u8]) -> Option<&str> {
+    let s = std::str::from_utf8(params).ok()?;
+    let (name, path) = s.strip_prefix("radica/")?.split_once('|')?;
+    let id = path.strip_prefix("/v1/contract/web/")?.strip_suffix('/')?;
+    (!name.is_empty() && !id.is_empty() && !id.contains('/')).then_some(path)
+}
 
 /// `CURRENT.feed` and `CURRENT.log` in `ui/src/legacy.ts` (hex BLAKE3 of the wasm).
 /// A new build moves every feed and log to a new key; Radica's UI carries a
@@ -70,8 +81,7 @@ fn b58_of_hex(h: &str) -> String {
 }
 
 static FEED_B58: LazyLock<String> = LazyLock::new(|| b58_of_hex(FEED_CODE_HASH));
-static PREVIOUS_FEED_B58: LazyLock<String> =
-    LazyLock::new(|| b58_of_hex(PREVIOUS_FEED_CODE_HASH));
+static PREVIOUS_FEED_B58: LazyLock<String> = LazyLock::new(|| b58_of_hex(PREVIOUS_FEED_CODE_HASH));
 static LOG_B58: LazyLock<String> = LazyLock::new(|| b58_of_hex(LOG_CODE_HASH));
 static MEDIA_B58: LazyLock<String> = LazyLock::new(|| b58_of_hex(MEDIA_CODE_HASH));
 
@@ -100,23 +110,38 @@ fn instance_id(code_b58: &str, params: Vec<u8>) -> String {
 
 /// The feed id of the persona with this hex public key, `None` if it is not 32 bytes of hex.
 pub fn feed_id(pubkey_hex: &str) -> Option<String> {
-    feed_id_under(&FEED_B58, pubkey_hex)
+    feed_id_in(APP_PATH, pubkey_hex)
+}
+
+/// [`feed_id`] in the Radica served at `app_path`.
+pub fn feed_id_in(app_path: &str, pubkey_hex: &str) -> Option<String> {
+    feed_id_under(&FEED_B58, app_path, pubkey_hex)
 }
 
 /// The persona's feed under the previous feed contract build (see [`feed_id`]).
 pub fn previous_feed_id(pubkey_hex: &str) -> Option<String> {
-    feed_id_under(&PREVIOUS_FEED_B58, pubkey_hex)
+    previous_feed_id_in(APP_PATH, pubkey_hex)
 }
 
-fn feed_id_under(code_b58: &str, pubkey_hex: &str) -> Option<String> {
+/// [`previous_feed_id`] in the Radica served at `app_path`.
+pub fn previous_feed_id_in(app_path: &str, pubkey_hex: &str) -> Option<String> {
+    feed_id_under(&PREVIOUS_FEED_B58, app_path, pubkey_hex)
+}
+
+fn feed_id_under(code_b58: &str, app_path: &str, pubkey_hex: &str) -> Option<String> {
     let mut params = hex::decode(pubkey_hex).ok().filter(|k| k.len() == 32)?;
-    params.extend_from_slice(APP_PATH.as_bytes());
+    params.extend_from_slice(app_path.as_bytes());
     Some(instance_id(code_b58, params))
 }
 
 /// The id of the log named `name`.
 pub fn log_id(name: &str) -> String {
-    instance_id(&LOG_B58, format!("radica/{name}|{APP_PATH}").into_bytes())
+    log_id_in(APP_PATH, name)
+}
+
+/// [`log_id`] in the Radica served at `app_path`.
+pub fn log_id_in(app_path: &str, name: &str) -> String {
+    instance_id(&LOG_B58, format!("radica/{name}|{app_path}").into_bytes())
 }
 
 /// The media contracts a post's `media_uri` names (space-separated; `data:` URIs of older
@@ -279,7 +304,12 @@ fn add_feeds<'a>(out: &mut Extracted, own_id: &str, authors: impl IntoIterator<I
 /// The id of the log of post edits: Radica keeps a post as first published and applies
 /// the newest edit by its author from here (`foldPostEdits` in its `shared/roomFold.js`).
 pub fn post_edits_id() -> String {
-    log_id("post-edits")
+    post_edits_id_in(APP_PATH)
+}
+
+/// [`post_edits_id`] in the Radica served at `app_path`.
+pub fn post_edits_id_in(app_path: &str) -> String {
+    log_id_in(app_path, "post-edits")
 }
 
 /// Post edits by `(author hex, post id)`: the newest caption.
@@ -613,6 +643,31 @@ mod tests {
         assert!(feed_id("abc").is_none());
         assert_ne!(feed_id(ALICE), feed_id(BOB));
         assert_ne!(directory_id(), log_id("handles"));
+    }
+
+    #[test]
+    fn other_builds_bind_their_own_path() {
+        let testnet = "/v1/contract/web/9y6dAXDaEwWqQN2K7DrLk2HKLNumkymZXgMGqKoUCBYm/";
+        let params = format!("radica/directory|{testnet}");
+        assert_eq!(app_path_of_log(params.as_bytes()), Some(testnet));
+        assert_eq!(
+            app_path_of_log(format!("radica/directory|{APP_PATH}").as_bytes()),
+            Some(APP_PATH)
+        );
+        for bad in [
+            "radica/directory",
+            "radica/|/v1/contract/web/x/",
+            "other/x|/v1/contract/web/x/",
+            "radica/d|/v1/contract/web//",
+        ] {
+            assert_eq!(app_path_of_log(bad.as_bytes()), None, "{bad}");
+        }
+        assert_eq!(log_id_in(APP_PATH, "directory"), directory_id());
+        assert_eq!(feed_id_in(APP_PATH, ALICE), feed_id(ALICE));
+        assert_eq!(post_edits_id_in(APP_PATH), post_edits_id());
+        assert_ne!(log_id_in(testnet, "directory"), directory_id());
+        assert_ne!(feed_id_in(testnet, ALICE), feed_id(ALICE));
+        assert_ne!(previous_feed_id_in(testnet, ALICE), previous_feed_id(ALICE));
     }
 
     #[test]
