@@ -287,9 +287,19 @@ struct LogState {
 /// The derived feeds of `authors` (confirmed links), skipping `own_id` and keys that are
 /// not 32 bytes of hex.
 fn add_feeds<'a>(out: &mut Extracted, own_id: &str, authors: impl IntoIterator<Item = &'a str>) {
+    add_feeds_in(APP_PATH, out, own_id, authors);
+}
+
+/// [`add_feeds`] with the feeds of the Radica served at `app_path`.
+fn add_feeds_in<'a>(
+    app_path: &str,
+    out: &mut Extracted,
+    own_id: &str,
+    authors: impl IntoIterator<Item = &'a str>,
+) {
     let mut seen: BTreeSet<String> = out.discovered.iter().map(|d| d.id.clone()).collect();
     seen.insert(own_id.to_owned());
-    for id in authors.into_iter().filter_map(feed_id) {
+    for id in authors.into_iter().filter_map(|a| feed_id_in(app_path, a)) {
         if seen.insert(id.clone()) {
             out.discovered.push(Discovered {
                 id,
@@ -459,10 +469,22 @@ pub fn extract_feed_edited(
     state: &[u8],
     edits: &PostEdits,
 ) -> anyhow::Result<Extracted> {
+    extract_feed_edited_in(APP_PATH, feed_id, state, edits)
+}
+
+/// [`extract_feed_edited`] for a feed of the Radica served at `app_path` (a testnet's,
+/// see [`app_path_of_log`]): the feed's id, a repost's target and the feeds it names
+/// are that build's.
+pub fn extract_feed_edited_in(
+    app_path: &str,
+    feed_id: &str,
+    state: &[u8],
+    edits: &PostEdits,
+) -> anyhow::Result<Extracted> {
     let s: FeedState = serde_json::from_slice(state).context("decoding Radica feed state")?;
     let pk = s.owner.to_ascii_lowercase();
-    if self::feed_id(&pk).as_deref() != Some(feed_id)
-        && previous_feed_id(&pk).as_deref() != Some(feed_id)
+    if feed_id_in(app_path, &pk).as_deref() != Some(feed_id)
+        && previous_feed_id_in(app_path, &pk).as_deref() != Some(feed_id)
     {
         bail!("{feed_id} is not the Radica feed of its stated owner {pk:?}");
     }
@@ -512,7 +534,7 @@ pub fn extract_feed_edited(
         let (caption, repost_of) = match repost(&caption) {
             Some((words, author, id)) => {
                 shared_authors.insert(author.to_owned());
-                let shared = self::feed_id(author).map(|f| format!("{f}/post/{id}"));
+                let shared = feed_id_in(app_path, author).map(|f| format!("{f}/post/{id}"));
                 (words, shared)
             }
             None => (caption, None),
@@ -590,7 +612,8 @@ pub fn extract_feed_edited(
             });
         }
     }
-    add_feeds(
+    add_feeds_in(
+        app_path,
         &mut out,
         feed_id,
         s.following
@@ -847,6 +870,71 @@ mod tests {
         assert!(extract_feed(&feed_id(BOB).unwrap(), &state).is_err());
         // A persona's feed under the previous build is still theirs.
         assert!(extract_feed(&previous_feed_id(ALICE).unwrap(), &state).is_ok());
+    }
+
+    #[test]
+    fn a_testnet_feed_reads_under_its_own_path() {
+        let testnet = "/v1/contract/web/9y6dAXDaEwWqQN2K7DrLk2HKLNumkymZXgMGqKoUCBYm/";
+        let mut f = feed(ALICE);
+        let shared = format!("/v1/contract/web/{WEBAPP_ID}/#post=post_1_ab-c&author={BOB}");
+        f["posts"]["p4"] = serde_json::json!({"id": "p4", "author": ALICE, "caption": shared, "timestamp": 9, "sig": "x"});
+        let state = serde_json::to_vec(&f).unwrap();
+        let none = PostEdits::new();
+        let id = feed_id_in(testnet, ALICE).unwrap();
+        // The published path refuses the testnet's feed, the testnet's path takes it.
+        assert!(extract_feed_edited(&id, &state, &none).is_err());
+        let ex = extract_feed_edited_in(testnet, &id, &state, &none).unwrap();
+        // The previous build's id under that path, too; another owner's or the published one not.
+        let previous = previous_feed_id_in(testnet, ALICE).unwrap();
+        assert!(extract_feed_edited_in(testnet, &previous, &state, &none).is_ok());
+        assert!(extract_feed_edited_in(testnet, &feed_id(ALICE).unwrap(), &state, &none).is_err());
+        assert!(
+            extract_feed_edited_in(testnet, &feed_id_in(testnet, BOB).unwrap(), &state, &none)
+                .is_err()
+        );
+        // A repost names the shared post in the testnet's feed, and follows are its feeds.
+        let p4 = ex.docs.iter().find(|d| d.item_key == "post/p4").unwrap();
+        let bob = feed_id_in(testnet, BOB).unwrap();
+        assert_eq!(p4.repost_of, Some(format!("{bob}/post/post_1_ab-c")));
+        assert!(ex.discovered.iter().any(|d| d.id == bob));
+        assert!(
+            !ex.discovered
+                .iter()
+                .any(|d| Some(&d.id) == feed_id(BOB).as_ref())
+        );
+    }
+
+    #[test]
+    fn the_published_path_reads_as_before() {
+        let mut f = feed(ALICE);
+        let shared = format!("/v1/contract/web/{WEBAPP_ID}/#post=post_1_ab-c&author={BOB}");
+        f["posts"]["p4"] = serde_json::json!({"id": "p4", "author": ALICE, "caption": shared, "timestamp": 9, "sig": "x"});
+        let state = serde_json::to_vec(&f).unwrap();
+        let none = PostEdits::new();
+        let id = feed_id(ALICE).unwrap();
+        let a = extract_feed_edited(&id, &state, &none).unwrap();
+        let b = extract_feed_edited_in(APP_PATH, &id, &state, &none).unwrap();
+        let key = |ex: &Extracted| {
+            (
+                ex.docs
+                    .iter()
+                    .map(|d| (d.item_key.clone(), d.repost_of.clone(), d.text.clone()))
+                    .collect::<Vec<_>>(),
+                ex.discovered
+                    .iter()
+                    .map(|d| d.id.clone())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(key(&a), key(&b));
+        assert_eq!(
+            a.docs
+                .iter()
+                .find(|d| d.item_key == "post/p4")
+                .unwrap()
+                .repost_of,
+            Some(format!("{}/post/post_1_ab-c", feed_id(BOB).unwrap()))
+        );
     }
 
     #[test]
