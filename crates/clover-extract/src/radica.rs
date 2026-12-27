@@ -53,10 +53,13 @@ pub fn app_path_of_log(params: &[u8]) -> Option<&str> {
 /// `CURRENT.feed` and `CURRENT.log` in `ui/src/legacy.ts` (hex BLAKE3 of the wasm).
 /// A new build moves every feed and log to a new key; Radica's UI carries a
 /// persona's feed forward only when they next open it.
-const FEED_CODE_HASH: &str = "1de9075bc1c26691d00dccfc15bccb11a8a6aea13424d2eab1de835b6a581bce";
-const LOG_CODE_HASH: &str = "8fcda219199793fe05925782cd973175af513834eb5b7d18f39dfe81b5508458";
-/// `LEGACY.feed[0]`: where a persona who has not opened Radica since keeps their posts.
+const FEED_CODE_HASH: &str = "b3a184f386cdb88fcb2ff2b021c807652a6c1ddaf05e72db34470d725b3ab121"; // v5 (TASK-148)
+const LOG_CODE_HASH: &str = "84efb902b685e88766d01113c6d734bf33a619a925ecc203f418f2dfd7218e23"; // v4 (TASK-148)
+/// `LEGACY.feed[0]` (v4): where a persona who has not opened Radica since keeps their posts.
 const PREVIOUS_FEED_CODE_HASH: &str =
+    "1de9075bc1c26691d00dccfc15bccb11a8a6aea13424d2eab1de835b6a581bce";
+/// Feed v3: stable item-key prefix used by fedlink so bridged Mastodon posts survive re-keys.
+const ITEM_KEY_FEED_CODE_HASH: &str =
     "e2809fdacbeeccd70a43a9651d6d59b8591a2d35ca0581ef709dd02f17a53367";
 /// `CURRENT.media`: one post image, content-addressed (params = BLAKE3 of the bytes).
 const MEDIA_CODE_HASH: &str = "393faa96c8109d08700643c3bc419266dce25a0f380db6e16ce4ee6a125d0762";
@@ -82,6 +85,7 @@ fn b58_of_hex(h: &str) -> String {
 
 static FEED_B58: LazyLock<String> = LazyLock::new(|| b58_of_hex(FEED_CODE_HASH));
 static PREVIOUS_FEED_B58: LazyLock<String> = LazyLock::new(|| b58_of_hex(PREVIOUS_FEED_CODE_HASH));
+static ITEM_KEY_FEED_B58: LazyLock<String> = LazyLock::new(|| b58_of_hex(ITEM_KEY_FEED_CODE_HASH));
 static LOG_B58: LazyLock<String> = LazyLock::new(|| b58_of_hex(LOG_CODE_HASH));
 static MEDIA_B58: LazyLock<String> = LazyLock::new(|| b58_of_hex(MEDIA_CODE_HASH));
 
@@ -126,6 +130,16 @@ pub fn previous_feed_id(pubkey_hex: &str) -> Option<String> {
 /// [`previous_feed_id`] in the Radica served at `app_path`.
 pub fn previous_feed_id_in(app_path: &str, pubkey_hex: &str) -> Option<String> {
     feed_id_under(&PREVIOUS_FEED_B58, app_path, pubkey_hex)
+}
+
+/// Stable feed id from feed v3 (`e2809fda…`) used as an external item-key prefix across re-keys.
+pub fn item_key_feed_id(pubkey_hex: &str) -> Option<String> {
+    item_key_feed_id_in(APP_PATH, pubkey_hex)
+}
+
+/// [`item_key_feed_id`] in the Radica served at `app_path`.
+pub fn item_key_feed_id_in(app_path: &str, pubkey_hex: &str) -> Option<String> {
+    feed_id_under(&ITEM_KEY_FEED_B58, app_path, pubkey_hex)
 }
 
 fn feed_id_under(code_b58: &str, app_path: &str, pubkey_hex: &str) -> Option<String> {
@@ -485,6 +499,7 @@ pub fn extract_feed_edited_in(
     let pk = s.owner.to_ascii_lowercase();
     if feed_id_in(app_path, &pk).as_deref() != Some(feed_id)
         && previous_feed_id_in(app_path, &pk).as_deref() != Some(feed_id)
+        && item_key_feed_id_in(app_path, &pk).as_deref() != Some(feed_id)
     {
         bail!("{feed_id} is not the Radica feed of its stated owner {pk:?}");
     }
@@ -650,16 +665,17 @@ mod tests {
 
     #[test]
     fn ids_match_radica() {
-        // Checked against the network (2026-12-11): the directory exists under this code hash.
+        // log.wasm v4 directory id (TASK-148); feed v3 stays as the stable item-key prefix.
         assert_eq!(
             directory_id(),
-            "96nKb99ypu3A9qRF8r2DKhUzpMSpDsFaULZc2SUbMwCe"
+            "C1YAvpMCrMzAwKYdzFyaVF5nZTuGF1Y2nt1kgXPGgUP2"
         );
         assert_eq!(
-            previous_feed_id(ALICE).unwrap(),
+            item_key_feed_id(ALICE).unwrap(),
             "5WJxqQyWJeJPpYSzPrmgSvDhHVoTGQphsbmMmT8D5J9M"
         );
         assert_ne!(feed_id(ALICE), previous_feed_id(ALICE));
+        assert_ne!(previous_feed_id(ALICE), item_key_feed_id(ALICE));
         // The directory log and a feed, as Radica's UI derives them.
         assert_eq!(kind_of(&FEED_B58), Some(RadicaKind::Feed));
         assert_eq!(kind_of(&LOG_B58), Some(RadicaKind::Log));
@@ -868,8 +884,10 @@ mod tests {
     fn a_feed_must_be_its_owners() {
         let state = serde_json::to_vec(&feed(ALICE)).unwrap();
         assert!(extract_feed(&feed_id(BOB).unwrap(), &state).is_err());
-        // A persona's feed under the previous build is still theirs.
+        assert!(extract_feed(&feed_id(ALICE).unwrap(), &state).is_ok());
+        // A persona's feed under the previous build (v4) or item-key build (v3) is still theirs.
         assert!(extract_feed(&previous_feed_id(ALICE).unwrap(), &state).is_ok());
+        assert!(extract_feed(&item_key_feed_id(ALICE).unwrap(), &state).is_ok());
     }
 
     #[test]
